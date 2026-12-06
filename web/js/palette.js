@@ -10,8 +10,9 @@ let cursor = 0;
 
 const COMMANDS = [
     // Navigation
-    { label: 'Switch file…', icon: 'file-text', keys: 'Ctrl+O', section: 'Navigation', run: () => openPaletteMode('files') },
-    { label: 'Switch note…', icon: 'folder', section: 'Navigation', run: () => openPaletteMode('notes') },
+    { label: 'Switch file…', icon: 'file-text', keys: 'Ctrl+Shift+O', section: 'Navigation', run: () => openPaletteMode('files') },
+    { label: 'Switch note…', icon: 'folder', keys: 'Ctrl+Shift+G', section: 'Navigation', run: () => openPaletteMode('notes') },
+    { label: 'Search markdown files…', icon: 'search', keys: 'Ctrl+Shift+F', section: 'Navigation', run: () => focusFileSearch() },
 
     // Files & Notes
     { label: 'New file', icon: 'file-plus', admin: true, section: 'Files & Notes', run: () => createFile() },
@@ -166,6 +167,8 @@ function score(item, needle) {
     return -1;
 }
 
+const PALETTE_MODES = ['commands', 'files', 'notes'];
+
 function updateModeLabels() {
     const { input, empty } = parts();
     if (!input) return;
@@ -186,6 +189,13 @@ function updateModeLabels() {
     input.placeholder = placeholder;
     input.setAttribute('aria-label', placeholder);
     if (empty) empty.textContent = emptyText;
+
+    const tabs = document.querySelectorAll('#palette-tabs .palette-tab');
+    tabs.forEach(tab => {
+        const active = tab.dataset.mode === currentMode;
+        tab.classList.toggle('active', active);
+        tab.setAttribute('aria-selected', String(active));
+    });
 }
 
 function render(query) {
@@ -248,7 +258,11 @@ globalThis.closeCommandPalette = function closeCommandPalette() {
     currentMode = 'commands';
 };
 
-globalThis.openPaletteMode = function openPaletteMode(mode = 'commands', fromHistory = false) {
+globalThis.getPaletteMode = function getPaletteMode() {
+    return currentMode;
+};
+
+globalThis.openPaletteMode = function openPaletteMode(mode = 'commands', fromHistory = false, preserveQuery = false) {
     const { overlay, input } = parts();
     if (!overlay || !input) return;
     if (!fromHistory && currentMode !== mode) {
@@ -256,16 +270,31 @@ globalThis.openPaletteMode = function openPaletteMode(mode = 'commands', fromHis
     }
     currentMode = mode;
     overlay.classList.remove('hidden');
-    input.value = '';
+    if (!preserveQuery) input.value = '';
     cursor = 0;
     updateModeLabels();
-    render('');
+    render(input.value);
     input.focus();
+};
+
+globalThis.switchPaletteTab = function switchPaletteTab(mode) {
+    if (!PALETTE_MODES.includes(mode)) return;
+    openPaletteMode(mode, true, true);
 };
 
 globalThis.openCommandPalette = function openCommandPalette() {
     modeHistory = [];
     openPaletteMode('commands', true);
+};
+
+globalThis.openSwitchFile = function openSwitchFile() {
+    modeHistory = [];
+    openPaletteMode('files', true);
+};
+
+globalThis.openSwitchNote = function openSwitchNote() {
+    modeHistory = [];
+    openPaletteMode('notes', true);
 };
 
 globalThis.openQuickOpen = function openQuickOpen() {
@@ -296,6 +325,14 @@ export function initPalette() {
     if (!overlay || !input) return;
     input.addEventListener('input', () => { cursor = 0; render(input.value); });
     input.addEventListener('keydown', event => {
+        if (event.key === 'Tab') {
+            event.preventDefault();
+            const idx = PALETTE_MODES.indexOf(currentMode);
+            const step = event.shiftKey ? -1 : 1;
+            const nextIdx = idx === -1 ? 0 : (idx + step + PALETTE_MODES.length) % PALETTE_MODES.length;
+            openPaletteMode(PALETTE_MODES[nextIdx], true, true);
+            return;
+        }
         if (event.key === 'ArrowDown') {
             event.preventDefault();
             move(1);

@@ -15,6 +15,7 @@ import './scroll-sync.js';
 import './preview.js';
 import './models.js';
 import './search.js';
+import './file-search.js';
 import './files.js';
 import './status.js';
 import './panels.js';

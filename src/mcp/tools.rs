@@ -798,6 +798,7 @@ mod tests {
             mcp_sessions: crate::mcp::mcp_session::McpSessionStore::new(),
             provider_registry: Arc::new(RwLock::new(crate::provider::ProviderRegistry::new())),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         }
     }
 

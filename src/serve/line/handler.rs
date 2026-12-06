@@ -1046,6 +1046,7 @@ mod tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         }
     }
 

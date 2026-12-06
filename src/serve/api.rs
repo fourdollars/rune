@@ -3478,6 +3478,377 @@ pub async fn notes_list_json_handler(
     Json(serde_json::json!({ "ok": true, "notes": notes }))
 }
 
+const DEFAULT_NOTES_SEARCH_LIMIT: usize = 100;
+const MAX_NOTES_SEARCH_LIMIT: usize = 200;
+const MAX_NOTES_SEARCH_MATCHES_PER_FILE: usize = 10;
+const MAX_NOTES_SEARCH_QUERY_CHARS: usize = 256;
+const MAX_NOTES_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_NOTES_SEARCH_FILES_SCANNED: usize = 2_000;
+const MAX_NOTES_SEARCH_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
+const NOTES_SEARCH_SNIPPET_CHARS: usize = 120;
+
+#[derive(Debug, Deserialize)]
+pub struct NotesSearchQuery {
+    pub q: String,
+    pub note: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct NotesSearchMatch {
+    pub line: usize,
+    pub snippet: String,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct NotesSearchFileResult {
+    pub note_id: String,
+    pub note_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note_icon: Option<String>,
+    pub filename: String,
+    pub matches: Vec<NotesSearchMatch>,
+}
+
+struct SearchCancelGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for SearchCancelGuard {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Find the first case-insensitive match of `query_lower` in `line` and return
+/// a UTF-8-safe centered snippet window (max `NOTES_SEARCH_SNIPPET_CHARS` chars).
+fn extract_match_snippet(line: &str, query_lower: &[char]) -> Option<String> {
+    if query_lower.is_empty() {
+        return None;
+    }
+    let line_trimmed = line.trim_end_matches(['\r', '\n']);
+    if line_trimmed.is_empty() {
+        return None;
+    }
+
+    let mut lower_chars = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (byte_idx, ch) in line_trimmed.char_indices() {
+        let byte_end = byte_idx + ch.len_utf8();
+        for lc in ch.to_lowercase() {
+            lower_chars.push(lc);
+            spans.push((byte_idx, byte_end));
+        }
+    }
+
+    let pos = lower_chars
+        .windows(query_lower.len())
+        .position(|w| w == query_lower)?;
+    let match_start_byte = spans[pos].0;
+    let match_end_byte = spans[pos + query_lower.len() - 1].1;
+
+    let total_chars = line_trimmed.chars().count();
+    let match_start_char = line_trimmed[..match_start_byte].chars().count();
+    let match_char_len = line_trimmed[match_start_byte..match_end_byte]
+        .chars()
+        .count();
+
+    if total_chars <= NOTES_SEARCH_SNIPPET_CHARS {
+        return Some(line_trimmed.trim_start().to_string());
+    }
+
+    let context_budget = NOTES_SEARCH_SNIPPET_CHARS.saturating_sub(match_char_len);
+    let before = context_budget / 2;
+    let mut window_start = match_start_char.saturating_sub(before);
+    let mut window_end = (window_start + NOTES_SEARCH_SNIPPET_CHARS).min(total_chars);
+    if window_end - window_start < NOTES_SEARCH_SNIPPET_CHARS {
+        window_start = window_end.saturating_sub(NOTES_SEARCH_SNIPPET_CHARS);
+    }
+    if window_start > match_start_char {
+        window_start = match_start_char;
+        window_end = (window_start + NOTES_SEARCH_SNIPPET_CHARS).min(total_chars);
+    }
+
+    let byte_start = line_trimmed
+        .char_indices()
+        .nth(window_start)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let byte_end = line_trimmed
+        .char_indices()
+        .nth(window_end)
+        .map(|(i, _)| i)
+        .unwrap_or(line_trimmed.len());
+
+    let slice = &line_trimmed[byte_start..byte_end];
+    if window_start == 0 {
+        let trimmed = slice.trim_start();
+        if window_end < total_chars {
+            Some(format!("{}…", trimmed))
+        } else {
+            Some(trimmed.to_string())
+        }
+    } else {
+        let suffix = if window_end < total_chars { "…" } else { "" };
+        Some(format!("…{}{}", slice, suffix))
+    }
+}
+
+struct SearchNoteTarget {
+    note: crate::serve::db::NoteRecord,
+    md_dir: std::path::PathBuf,
+    public_files: Option<std::collections::HashSet<String>>,
+}
+
+fn scan_markdown_notes_blocking(
+    targets: Vec<SearchNoteTarget>,
+    query_lower: Vec<char>,
+    limit: usize,
+    cancel_flag: Arc<std::sync::atomic::AtomicBool>,
+) -> (Vec<NotesSearchFileResult>, usize, bool) {
+    use std::io::{BufRead, BufReader};
+
+    let mut results = Vec::new();
+    let mut total_matches = 0usize;
+    let mut truncated = false;
+    let mut files_scanned = 0usize;
+    let mut bytes_scanned = 0u64;
+    let mut line_buf = String::new();
+
+    'outer: for target in targets {
+        if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&target.md_dir) else {
+            continue;
+        };
+        let mut filenames: Vec<String> = rd
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let ft = e.file_type().ok()?;
+                if !ft.is_file() {
+                    return None;
+                }
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.ends_with(".md")
+                    && !name.contains("..")
+                    && !name.contains('/')
+                    && !name.contains('\\')
+                {
+                    Some(name)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        filenames.sort();
+
+        for fname in filenames {
+            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                break 'outer;
+            }
+            if let Some(ref allowed) = target.public_files {
+                if !allowed.contains(&fname) {
+                    continue;
+                }
+            }
+            if files_scanned >= MAX_NOTES_SEARCH_FILES_SCANNED
+                || bytes_scanned >= MAX_NOTES_SEARCH_TOTAL_BYTES
+            {
+                truncated = true;
+                break 'outer;
+            }
+
+            let path = target.md_dir.join(&fname);
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if meta.len() > MAX_NOTES_SEARCH_FILE_BYTES {
+                continue;
+            }
+            files_scanned += 1;
+            bytes_scanned = bytes_scanned.saturating_add(meta.len());
+
+            let Ok(file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            let mut reader = BufReader::new(file);
+            let mut file_matches = Vec::new();
+            let mut line_num = 0usize;
+
+            loop {
+                if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    break 'outer;
+                }
+                line_buf.clear();
+                match reader.read_line(&mut line_buf) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        line_num += 1;
+                        if let Some(snippet) = extract_match_snippet(&line_buf, &query_lower) {
+                            file_matches.push(NotesSearchMatch {
+                                line: line_num,
+                                snippet,
+                            });
+                            total_matches += 1;
+                            if total_matches >= limit {
+                                truncated = true;
+                                break;
+                            }
+                            if file_matches.len() >= MAX_NOTES_SEARCH_MATCHES_PER_FILE {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        // Skip non-UTF-8 or unreadable files gracefully.
+                        file_matches.clear();
+                        break;
+                    }
+                }
+            }
+
+            if !file_matches.is_empty() {
+                results.push(NotesSearchFileResult {
+                    note_id: target.note.id.clone(),
+                    note_name: target.note.name.clone(),
+                    note_icon: target.note.icon.clone(),
+                    filename: fname,
+                    matches: file_matches,
+                });
+            }
+
+            if truncated {
+                break 'outer;
+            }
+        }
+    }
+
+    (results, total_matches, truncated)
+}
+
+/// GET /api/notes/search — full-text search across accessible markdown note files.
+pub async fn notes_search_handler(
+    State(state): State<ServerState>,
+    Query(params): Query<NotesSearchQuery>,
+    req_ext: Option<axum::extract::Extension<crate::serve::AuthenticatedUser>>,
+) -> impl IntoResponse {
+    let query = params.q.trim().to_string();
+    if query.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Empty query" })),
+        );
+    }
+    if query.chars().count() > MAX_NOTES_SEARCH_QUERY_CHARS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Query too long" })),
+        );
+    }
+
+    let _permit = match tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        state.search_semaphore.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        _ => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "Too many concurrent searches, please try again shortly"
+                })),
+            );
+        }
+    };
+
+    let is_guest = req_ext
+        .as_ref()
+        .map(|e| e.role == crate::serve::oauth::Role::Guest)
+        .unwrap_or(false);
+    let preferred_note = params.note.filter(|s| !s.is_empty());
+    let limit = params
+        .limit
+        .unwrap_or(DEFAULT_NOTES_SEARCH_LIMIT)
+        .clamp(1, MAX_NOTES_SEARCH_LIMIT);
+
+    // Fetch note metadata and guest visibility sets once up front so disk scanning never holds ChatDb's Mutex.
+    let db = state.chat_db.clone();
+    let data_dir = state.data_dir.clone();
+    let targets = match tokio::task::spawn_blocking(move || {
+        let mut notes = db.list_notes().unwrap_or_default();
+        if is_guest {
+            notes.retain(|n| n.public);
+        }
+        notes.sort_by(|a, b| {
+            let a_pref = preferred_note.as_deref() == Some(a.id.as_str());
+            let b_pref = preferred_note.as_deref() == Some(b.id.as_str());
+            b_pref
+                .cmp(&a_pref)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        notes
+            .into_iter()
+            .map(|note| {
+                let public_files = if is_guest {
+                    Some(
+                        db.list_public_files(&note.id)
+                            .into_iter()
+                            .collect::<std::collections::HashSet<String>>(),
+                    )
+                } else {
+                    None
+                };
+                let md_dir = data_dir.join("notes").join(&note.id).join("markdown");
+                SearchNoteTarget {
+                    note,
+                    md_dir,
+                    public_files,
+                }
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    {
+        Ok(t) => t,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": format!("Search failed: {}", e) })),
+            );
+        }
+    };
+
+    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _cancel_guard = SearchCancelGuard(cancel_flag.clone());
+    let query_lower: Vec<char> = query.chars().flat_map(|c| c.to_lowercase()).collect();
+
+    let scan_res = tokio::task::spawn_blocking(move || {
+        scan_markdown_notes_blocking(targets, query_lower, limit, cancel_flag)
+    })
+    .await;
+
+    match scan_res {
+        Ok((results, total_matches, truncated)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "query": query,
+                "total_matches": total_matches,
+                "truncated": truncated,
+                "results": results,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": format!("Search failed: {}", e) })),
+        ),
+    }
+}
+
 /// GET /api/me — return current authenticated user info from session cookie or Bearer token.
 pub async fn me_handler(
     State(state): State<ServerState>,
@@ -5023,6 +5394,7 @@ mod tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         }
     }
 }
@@ -5062,6 +5434,7 @@ mod integration_tests {
                 "/api/notes",
                 get(notes_list_json_handler).post(note_create_handler),
             )
+            .route("/api/notes/search", get(notes_search_handler))
             .route(
                 "/api/notes/{note}",
                 patch(note_patch_handler).delete(note_delete_handler),
@@ -5131,6 +5504,7 @@ mod integration_tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         }
     }
 
@@ -5862,6 +6236,245 @@ mod integration_tests {
     }
 
     #[tokio::test]
+    async fn test_notes_search_matches_across_notes() {
+        let (app, _tmp) = test_app();
+        post_json(&app, "/api/notes", json!({"name": "Alpha"})).await;
+        post_json(&app, "/api/notes", json!({"name": "Beta"})).await;
+        post_json(&app, "/api/notes/Alpha/files", json!({"name": "one.md"})).await;
+        post_json(&app, "/api/notes/Beta/files", json!({"name": "two.md"})).await;
+
+        request_json(
+            &app,
+            "PUT",
+            "/api/notes/Alpha/files/one.md",
+            Some(json!({ "content": "# Title\nFirst OAuth line\nAnother line\n" })),
+        )
+        .await;
+        request_json(
+            &app,
+            "PUT",
+            "/api/notes/Beta/files/two.md",
+            Some(json!({ "content": "Intro\nSecond oauth mention here\n" })),
+        )
+        .await;
+
+        let (status, body) =
+            request_json(&app, "GET", "/api/notes/search?q=OAUTH&note=Beta", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["total_matches"], 2);
+        assert_eq!(body["truncated"], false);
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        // Preferred note "Beta" is sorted first
+        assert_eq!(results[0]["note_id"], "Beta");
+        assert_eq!(results[0]["filename"], "two.md");
+        assert_eq!(results[0]["matches"][0]["line"], 2);
+        assert!(results[0]["matches"][0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("Second oauth mention"));
+        assert_eq!(results[1]["note_id"], "Alpha");
+        assert_eq!(results[1]["filename"], "one.md");
+        assert_eq!(results[1]["matches"][0]["line"], 2);
+    }
+
+    #[tokio::test]
+    async fn test_notes_search_unicode_snippets() {
+        let (app, _tmp) = test_app();
+        post_json(&app, "/api/notes", json!({"name": "UnicodeNote"})).await;
+        post_json(
+            &app,
+            "/api/notes/UnicodeNote/files",
+            json!({"name": "cjk.md"}),
+        )
+        .await;
+
+        let prefix = "中文測試資料".repeat(25);
+        let suffix = "更多後續文字🚀🎉".repeat(20);
+        let long_line = format!("{}關鍵字Token{} İstanbul ß", prefix, suffix);
+        request_json(
+            &app,
+            "PUT",
+            "/api/notes/UnicodeNote/files/cjk.md",
+            Some(json!({ "content": format!("{}\nİstanbul match\n", long_line) })),
+        )
+        .await;
+
+        let (status, body) = request_json(
+            &app,
+            "GET",
+            "/api/notes/search?q=%E9%97%9C%E9%8D%B5%E5%AD%97token",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["total_matches"], 1);
+        let snippet = body["results"][0]["matches"][0]["snippet"]
+            .as_str()
+            .unwrap();
+        assert!(snippet.contains("關鍵字Token"));
+        assert!(snippet.starts_with('…'));
+        assert!(snippet.ends_with('…'));
+        assert!(snippet.chars().count() <= NOTES_SEARCH_SNIPPET_CHARS + 2);
+    }
+
+    #[tokio::test]
+    async fn test_notes_search_empty_query() {
+        let (app, _tmp) = test_app();
+        let (status, body) = request_json(&app, "GET", "/api/notes/search?q=%20%20", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["ok"], false);
+        assert!(body["error"].as_str().unwrap().contains("Empty"));
+    }
+
+    #[tokio::test]
+    async fn test_notes_search_limit_and_truncation() {
+        let (app, _tmp) = test_app();
+        post_json(&app, "/api/notes", json!({"name": "LimitNote"})).await;
+        post_json(
+            &app,
+            "/api/notes/LimitNote/files",
+            json!({"name": "many.md"}),
+        )
+        .await;
+
+        let content = (1..=10)
+            .map(|i| format!("line {} needle match", i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        request_json(
+            &app,
+            "PUT",
+            "/api/notes/LimitNote/files/many.md",
+            Some(json!({ "content": content })),
+        )
+        .await;
+
+        let (status, body) =
+            request_json(&app, "GET", "/api/notes/search?q=needle&limit=3", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["total_matches"], 3);
+        assert_eq!(body["truncated"], true);
+        assert_eq!(body["results"][0]["matches"].as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_notes_search_guest_rbac() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(&tmp);
+        state
+            .chat_db
+            .create_note("PublicNote", "PublicNote", None)
+            .unwrap();
+        state.chat_db.set_note_public("PublicNote", true).unwrap();
+        state
+            .chat_db
+            .create_note("PrivateNote", "PrivateNote", None)
+            .unwrap();
+        state.chat_db.set_note_public("PrivateNote", false).unwrap();
+
+        let pub_dir = state.note_markdown_dir("PublicNote");
+        let priv_dir = state.note_markdown_dir("PrivateNote");
+        std::fs::create_dir_all(&pub_dir).unwrap();
+        std::fs::create_dir_all(&priv_dir).unwrap();
+        std::fs::write(pub_dir.join("pub.md"), "secret token visible\n").unwrap();
+        std::fs::write(pub_dir.join("priv.md"), "secret token hidden\n").unwrap();
+        std::fs::write(priv_dir.join("other.md"), "secret token private note\n").unwrap();
+        state
+            .chat_db
+            .set_file_public("PublicNote", "pub.md", true)
+            .unwrap();
+        state
+            .chat_db
+            .set_file_public("PublicNote", "priv.md", false)
+            .unwrap();
+
+        let guest_ext = Some(axum::extract::Extension(crate::serve::AuthenticatedUser {
+            login: "guest".to_string(),
+            role: crate::serve::oauth::Role::Guest,
+        }));
+        let resp = notes_search_handler(
+            State(state),
+            Query(NotesSearchQuery {
+                q: "secret".to_string(),
+                note: None,
+                limit: None,
+            }),
+            guest_ext,
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["total_matches"], 1);
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["note_id"], "PublicNote");
+        assert_eq!(results[0]["filename"], "pub.md");
+    }
+
+    #[tokio::test]
+    async fn test_notes_search_concurrency_limit_and_cancel() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = test_state(&tmp);
+        state.search_semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        state.chat_db.create_note("S1", "S1", None).unwrap();
+        let dir = state.note_markdown_dir("S1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.md"), "hello world\n").unwrap();
+
+        // Hold the sole search permit to force 429 Too Many Requests.
+        let held_permit = state
+            .search_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let resp = notes_search_handler(
+            State(state.clone()),
+            Query(NotesSearchQuery {
+                q: "hello".to_string(),
+                note: None,
+                limit: None,
+            }),
+            None,
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        drop(held_permit);
+
+        // Verify cancel_flag stops scanning early.
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let target = SearchNoteTarget {
+            note: crate::serve::db::NoteRecord {
+                id: "S1".into(),
+                name: "S1".into(),
+                created_at: 0,
+                created_by: None,
+                public: false,
+                model_override: None,
+                icon: None,
+            },
+            md_dir: dir,
+            public_files: None,
+        };
+        let (results, total, _) = scan_markdown_notes_blocking(
+            vec![target],
+            vec!['h', 'e', 'l', 'l', 'o'],
+            100,
+            cancel_flag,
+        );
+        assert!(results.is_empty());
+        assert_eq!(total, 0);
+    }
+
+    #[tokio::test]
     async fn test_session_rename_endpoint() {
         let (app, tmp) = test_app();
         let db_path = tmp.path().join("test.db");
@@ -6094,6 +6707,7 @@ mod integration_tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
 
         // Subscribe to note-a's room BEFORE triggering visibility change on note-b
@@ -6182,6 +6796,7 @@ mod isolation_tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
         (state, tmp)
     }
@@ -6263,6 +6878,7 @@ mod isolation_tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
         let active_model = state.effective_model("note-x").await;
         assert_eq!(active_model, model_id);
@@ -6561,6 +7177,7 @@ mod isolation_tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
 
         // Create note in DB so room can be created
@@ -6630,6 +7247,7 @@ mod isolation_tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
 
         let session = crate::serve::oauth::Session {
@@ -6706,6 +7324,7 @@ mod isolation_tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
 
         let session = crate::serve::oauth::Session {
@@ -6780,6 +7399,7 @@ mod isolation_tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
 
         let session = crate::serve::oauth::Session {
@@ -6876,6 +7496,7 @@ mod isolation_tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
 
         let app = Router::new()
@@ -6956,6 +7577,7 @@ mod isolation_tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
 
         let app = Router::new()
@@ -7026,6 +7648,7 @@ mod isolation_tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
 
         let app = Router::new()
@@ -7082,6 +7705,7 @@ mod isolation_tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
 
         let app = Router::new()
@@ -7165,6 +7789,7 @@ mod isolation_tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
 
         let app = Router::new()
@@ -7328,6 +7953,7 @@ mod isolation_tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
 
         let app = Router::new()
@@ -7398,6 +8024,7 @@ mod isolation_tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
 
         let app = Router::new()
@@ -7468,6 +8095,7 @@ mod isolation_tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
 
         use axum::routing::{delete, put};
@@ -7580,6 +8208,7 @@ mod isolation_tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
 
         let session = crate::serve::oauth::Session {
@@ -7666,6 +8295,7 @@ mod isolation_tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
 
         let session = crate::serve::oauth::Session {

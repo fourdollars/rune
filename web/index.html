@@ -544,7 +544,10 @@
                 <span class="toggle-icon" aria-hidden="true">›</span>
             </div>
             <div class="panel-content">
-                <input type="text" id="file-search-input" class="file-search-input" placeholder="Search markdown files..." autocomplete="off" aria-label="Search markdown files">
+                <div class="file-search-box">
+                    <input type="text" id="file-search-input" class="file-search-input" placeholder="Search markdown files..." title="Search markdown files (Ctrl+Shift+F)" autocomplete="off" aria-label="Search markdown files" aria-keyshortcuts="Control+Shift+F Meta+Shift+F">
+                    <button type="button" id="btn-clear-file-search" class="file-search-clear hidden" data-action="clear-file-search" data-icon="x" title="Clear search" aria-label="Clear search"></button>
+                </div>
                 <div class="note-tree" id="note-tree"></div>
                 <div class="explorer-actions">
                     <div class="explorer-actions-group">
@@ -698,6 +701,12 @@
                 <input type="text" id="command-palette-input" class="palette-input" placeholder="Type a command or search files, notes…"
                        autocomplete="off" role="combobox" aria-expanded="true" aria-controls="command-palette-list"
                        aria-label="Search commands, files, notes">
+            </div>
+            <div id="palette-tabs" class="palette-tabs" role="tablist" aria-label="Palette mode">
+                <button type="button" class="palette-tab active" role="tab" aria-selected="true" data-action="switch-palette-mode" data-mode="commands">Commands</button>
+                <button type="button" class="palette-tab" role="tab" aria-selected="false" data-action="switch-palette-mode" data-mode="files">Files</button>
+                <button type="button" class="palette-tab" role="tab" aria-selected="false" data-action="switch-palette-mode" data-mode="notes">Notes</button>
+                <span class="palette-tabs-hint">Tab to switch</span>
             </div>
             <div id="command-palette-list" class="palette-list" role="listbox" aria-label="Commands"></div>
             <div id="command-palette-empty" class="palette-empty hidden">No matching command, file, or note</div>

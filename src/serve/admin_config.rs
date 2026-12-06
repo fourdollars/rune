@@ -1467,6 +1467,7 @@ mod tests {
             oauth_tokens: crate::serve::oauth_pkce::OAuthTokenStore::new(),
             oauth_providers: Arc::new(RwLock::new(HashMap::new())),
             running_cron_jobs: Arc::new(RwLock::new(HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         }
     }
 

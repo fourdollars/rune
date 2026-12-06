@@ -2266,6 +2266,13 @@ pre.hljs-pre:hover .copy-btn {
 
 
 /* ─── File search / filter input in Notes panel ─── */
+.file-search-box {
+    position: relative;
+    display: flex;
+    align-items: center;
+    flex-shrink: 0;
+    margin-bottom: 6px;
+}
 .file-search-input {
     width: 100%;
     background: var(--bg-surface);
@@ -2273,15 +2280,176 @@ pre.hljs-pre:hover .copy-btn {
     border-radius: 5px;
     color: var(--text);
     font-size: 12px;
-    padding: 5px 10px;
+    padding: 5px 26px 5px 10px;
     outline: none;
     transition: border-color 0.15s;
     box-sizing: border-box;
     flex-shrink: 0;
-    margin-bottom: 6px;
 }
 .file-search-input:focus {
     border-color: var(--accent);
+}
+.file-search-clear {
+    position: absolute;
+    right: 4px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 18px;
+    height: 18px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    border-radius: 3px;
+    cursor: pointer;
+    padding: 0;
+}
+.file-search-clear:hover {
+    color: var(--text-primary);
+    background: var(--bg-hover, rgba(255,255,255,0.08));
+}
+.file-search-clear.hidden {
+    display: none;
+}
+.file-search-summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 4px 8px 6px;
+    font-size: 11px;
+    color: var(--text-muted);
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 4px;
+}
+.file-search-summary-clear {
+    border: none;
+    background: transparent;
+    color: var(--accent);
+    font-size: 11px;
+    cursor: pointer;
+    padding: 1px 4px;
+    border-radius: 3px;
+    flex-shrink: 0;
+}
+.file-search-summary-clear:hover {
+    text-decoration: underline;
+    background: var(--bg-hover, rgba(255,255,255,0.06));
+}
+.file-search-status {
+    padding: 12px 10px;
+    font-size: 12px;
+    color: var(--text-muted);
+    text-align: center;
+}
+.file-search-group {
+    margin-bottom: 6px;
+}
+.file-search-file-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    cursor: pointer;
+    border-radius: 3px;
+    font-size: 12px;
+    color: var(--text-primary);
+}
+.file-search-file-row:hover {
+    background: var(--bg-hover, rgba(255,255,255,0.05));
+}
+.file-search-file-row .icon {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+.file-search-file-title {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.file-search-note-tag {
+    color: var(--text-muted);
+    font-size: 11px;
+}
+.file-search-count-badge {
+    font-size: 10px;
+    color: var(--text-muted);
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 0 5px;
+    line-height: 15px;
+    flex-shrink: 0;
+}
+.file-search-match {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    padding: 3px 8px 3px 22px;
+    cursor: pointer;
+    border-radius: 3px;
+    font-size: 12px;
+    line-height: 1.4;
+}
+.file-search-match:hover {
+    background: var(--bg-hover, rgba(255,255,255,0.05));
+}
+.file-search-line {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 10px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+    min-width: 26px;
+}
+.file-search-snippet {
+    color: var(--text-secondary, var(--text-primary));
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    word-break: break-word;
+}
+.file-search-snippet mark {
+    background: rgba(250, 219, 20, 0.35);
+    color: inherit;
+    border-radius: 2px;
+    padding: 0 1px;
+}
+mark.preview-search-hit {
+    background: rgba(250, 219, 20, 0.32);
+    color: inherit;
+    border-radius: 2px;
+    padding: 0 2px;
+}
+mark.preview-search-hit.active {
+    background: rgba(250, 173, 20, 0.72);
+    color: #111;
+    box-shadow: 0 0 0 2px rgba(250, 173, 20, 0.42);
+}
+@media (prefers-color-scheme: dark) {
+    mark.preview-search-hit {
+        background: rgba(250, 204, 21, 0.28);
+    }
+    mark.preview-search-hit.active {
+        background: rgba(250, 204, 21, 0.85);
+        color: #111;
+        box-shadow: 0 0 0 2px rgba(250, 204, 21, 0.45);
+    }
+}
+@keyframes rune-preview-flash {
+    0% { background: rgba(250, 204, 21, 0.28); }
+    100% { background: transparent; }
+}
+.preview-line-flash {
+    border-radius: 4px;
+    animation: rune-preview-flash 1.8s ease-out;
 }
 
 /* ─── VSCode Explorer ─── */
@@ -3392,6 +3560,38 @@ body.tree-open #app-scrim {
     font-family: inherit;
     font-size: 15px;
     outline: none;
+}
+.palette-tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-surface);
+}
+.palette-tab {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 12px;
+    font-weight: 500;
+    padding: 3px 9px;
+    border-radius: 5px;
+    cursor: pointer;
+}
+.palette-tab:hover {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+}
+.palette-tab.active {
+    color: var(--accent);
+    background: var(--accent-dim);
+    border-color: var(--accent-dim);
+}
+.palette-tabs-hint {
+    margin-left: auto;
+    font-size: 11px;
+    color: var(--text-muted);
 }
 .palette-list { overflow-y: auto; padding: 6px; }
 .palette-item {

@@ -61,6 +61,8 @@ const actions = {
     'copy-code': element => copyCodeBlock(element),
     'copy-search': element => copySearchResult(element),
     'restore-search': element => restoreSearchResult(element),
+    'clear-file-search': () => clearFileSearch(),
+    'open-search-match': element => openSearchMatch(element.dataset.note, element.dataset.file, Number(element.dataset.line || 1)),
     'switch-model': element => { switchModel(element.dataset.model); hideModelDialog(); },
     'toggle-note': element => toggleNoteRow(element),
     'toggle-fold-all': () => toggleFoldAllNotes(),
@@ -86,6 +88,7 @@ const actions = {
     'toggle-quota-popover': () => toggleQuotaPopover(),
     'row-menu': element => toggleRowMenu(element),
     'open-command-palette': () => openCommandPalette(),
+    'switch-palette-mode': element => switchPaletteTab(element.dataset.mode),
     'run-command': element => runCommand(element),
     'show-admin-settings': () => showAdminSettings(),
     'hide-admin-settings': () => hideAdminSettings(),
@@ -126,7 +129,10 @@ export function initActions() {
         if (event.target.id === 'chat-input') {
             if (typeof updateChatActionBtn === 'function') updateChatActionBtn();
         }
-        if (event.target.id === 'file-search-input') renderNoteList();
+        if (event.target.id === 'file-search-input') {
+            if (typeof clearFileContentSearchState === 'function') clearFileContentSearchState();
+            renderNoteList();
+        }
         if (event.target.id === 'model-search-input') filterModels(event.target.value);
         if (event.target.id === 'emoji-search-input') filterEmojis(event.target.value);
         if (event.target.id === 'session-modal-search-input') renderSessionModal(event.target.value);
@@ -134,10 +140,26 @@ export function initActions() {
     });
     document.addEventListener('keydown', event => {
         if (event.key === 'Escape') {
+            if (event.target.id === 'file-search-input') {
+                const hasQuery = event.target.value.length > 0;
+                const hasContentResults = typeof hasActiveFileContentSearch === 'function' && hasActiveFileContentSearch();
+                if (hasQuery || hasContentResults) {
+                    event.preventDefault();
+                    event.stopImmediatePropagation();
+                    if (typeof clearFileSearch === 'function') clearFileSearch();
+                    return;
+                }
+            }
             if (typeof closeOnlineUsers === 'function') closeOnlineUsers();
             if (typeof closeQuotaPopover === 'function') closeQuotaPopover();
         }
         if (event.key !== 'Enter') return;
+        if (event.target.id === 'file-search-input') {
+            if (event.isComposing || event.keyCode === 229) return;
+            event.preventDefault();
+            if (typeof searchMarkdownFiles === 'function') searchMarkdownFiles(event.target.value);
+            return;
+        }
         if (event.target.id === 'emoji-search-input') {
             event.preventDefault();
             if (typeof commitEmojiSearch === 'function') commitEmojiSearch(event.target.value);

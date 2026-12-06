@@ -53,6 +53,7 @@ static ASSETS: LazyLock<HashMap<&'static str, StaticAsset>> = LazyLock::new(|| {
         "js/editor.js",
         "js/emoji-data.js",
         "js/emoji.js",
+        "js/file-search.js",
         "js/files.js",
         "js/format.js",
         "js/icons.js",
@@ -92,6 +93,7 @@ static ASSETS: LazyLock<HashMap<&'static str, StaticAsset>> = LazyLock::new(|| {
             "js/editor.js" => zst_asset!("js/editor.js"),
             "js/emoji-data.js" => zst_asset!("js/emoji-data.js"),
             "js/emoji.js" => zst_asset!("js/emoji.js"),
+            "js/file-search.js" => zst_asset!("js/file-search.js"),
             "js/files.js" => zst_asset!("js/files.js"),
             "js/format.js" => zst_asset!("js/format.js"),
             "js/icons.js" => zst_asset!("js/icons.js"),
@@ -516,6 +518,97 @@ mod tests {
         assert!(html.contains("archive-modal"), "missing archive-modal");
         assert!(html.contains("search-modal"), "missing search-modal");
         assert!(html.contains("search-input"), "missing search-input");
+    }
+
+    #[test]
+    fn test_notes_file_content_search_ui_and_js() {
+        let html = get("index.html").unwrap();
+        assert!(
+            html.contains("file-search-input"),
+            "missing file-search-input"
+        );
+        assert!(
+            html.contains("btn-clear-file-search"),
+            "missing btn-clear-file-search"
+        );
+
+        let actions = get("js/actions.js").unwrap();
+        assert!(
+            actions.contains("searchMarkdownFiles"),
+            "actions.js missing searchMarkdownFiles Enter handler"
+        );
+        assert!(
+            actions.contains("clear-file-search"),
+            "actions.js missing clear-file-search"
+        );
+        assert!(
+            actions.contains("open-search-match"),
+            "actions.js missing open-search-match"
+        );
+
+        let file_search = get("js/file-search.js").unwrap();
+        assert!(
+            file_search.contains("/api/notes/search"),
+            "file-search.js missing /api/notes/search call"
+        );
+        assert!(
+            file_search.contains("renderFileSearchResults"),
+            "file-search.js missing renderFileSearchResults"
+        );
+        assert!(
+            file_search.contains("openSearchMatch"),
+            "file-search.js missing openSearchMatch"
+        );
+        assert!(
+            file_search.contains("focusFileSearch"),
+            "file-search.js missing focusFileSearch"
+        );
+        assert!(
+            file_search.contains("applyPreviewSearchHighlight"),
+            "file-search.js missing applyPreviewSearchHighlight"
+        );
+
+        let preview = get("js/preview.js").unwrap();
+        assert!(
+            preview.contains("applyPreviewSearchHighlight"),
+            "preview.js missing applyPreviewSearchHighlight hook"
+        );
+
+        let keyboard = get("js/keyboard.js").unwrap();
+        assert!(
+            keyboard.contains("isSearchFilesChord"),
+            "keyboard.js missing isSearchFilesChord"
+        );
+        assert!(
+            keyboard.contains("isSwitchFileChord"),
+            "keyboard.js missing isSwitchFileChord"
+        );
+        assert!(
+            keyboard.contains("isSwitchNoteChord"),
+            "keyboard.js missing isSwitchNoteChord"
+        );
+        assert!(
+            keyboard.contains("focusFileSearch"),
+            "keyboard.js missing focusFileSearch call"
+        );
+
+        let palette = get("js/palette.js").unwrap();
+        assert!(
+            palette.contains("Ctrl+Shift+F"),
+            "palette.js missing Ctrl+Shift+F shortcut"
+        );
+        assert!(
+            palette.contains("Ctrl+Shift+O"),
+            "palette.js missing Ctrl+Shift+O shortcut"
+        );
+        assert!(
+            palette.contains("Ctrl+Shift+G"),
+            "palette.js missing Ctrl+Shift+G shortcut"
+        );
+        assert!(
+            html.contains("palette-tabs"),
+            "index.html missing palette-tabs"
+        );
     }
 
     #[test]

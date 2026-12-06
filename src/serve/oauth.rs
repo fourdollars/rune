@@ -1817,6 +1817,7 @@ mod tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
 
         let response = logout_handler(
@@ -1869,6 +1870,7 @@ mod tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
 
         let target = "https://extension-id.chromiumapp.org/callback";
@@ -1952,6 +1954,7 @@ mod tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
 
         let mut headers = HeaderMap::new();
@@ -2000,6 +2003,7 @@ mod tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
 
         let mut headers = HeaderMap::new();
@@ -2054,6 +2058,7 @@ mod tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
 
         let req = LocalLoginRequest {

@@ -125,6 +125,8 @@ function emptyTree(tree) {
     tree.appendChild(empty);
     const search = document.getElementById('file-search-input');
     if (search) search.style.display = 'none';
+    const clearBtn = document.getElementById('btn-clear-file-search');
+    if (clearBtn) clearBtn.classList.add('hidden');
 }
 
 function fileRow(note, fname) {
@@ -186,6 +188,12 @@ globalThis.renderNoteList = function renderNoteList() {
 
     const searchInput = document.getElementById('file-search-input');
     if (searchInput) searchInput.style.display = '';
+    if (typeof updateFileSearchClearButton === 'function') updateFileSearchClearButton();
+    if (typeof hasActiveFileContentSearch === 'function' && hasActiveFileContentSearch()) {
+        if (typeof renderFileSearchResults === 'function') renderFileSearchResults();
+        updateFoldAllButton(getFoldedNotes());
+        return;
+    }
     const query = searchInput ? searchInput.value.toLowerCase().trim() : '';
     const foldedNotes = getFoldedNotes();
     updateFoldAllButton(foldedNotes);

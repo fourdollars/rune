@@ -48,6 +48,9 @@ globalThis.renderPreview = function renderPreview() {
     } else {
         preview.textContent = specContent;
     }
+    if (typeof applyPreviewSearchHighlight === 'function') {
+        applyPreviewSearchHighlight();
+    }
 }
 
 globalThis.attachCodeCopyButtons = function attachCodeCopyButtons(container) {

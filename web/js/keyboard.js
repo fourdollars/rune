@@ -53,18 +53,27 @@ function isSwapEditorPreviewChord(event) {
     return (event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey;
 }
 
+function isSearchFilesChord(event) {
+    if (event.key !== 'f' && event.key !== 'F') return false;
+    return (event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey;
+}
+
 // CodeMirror owns Ctrl-K inside the editor (insert link); everywhere else
-// Ctrl+K opens the command palette, Ctrl+O opens quick open.
+// Ctrl+K opens the command palette. Ctrl+Shift+O / Ctrl+Shift+G switch files / notes everywhere.
 function isCommandPaletteChord(event) {
     if (event.key !== 'k' && event.key !== 'K') return false;
     if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return false;
     return !inEditor(event.target);
 }
 
-function isQuickOpenChord(event) {
+function isSwitchFileChord(event) {
     if (event.key !== 'o' && event.key !== 'O') return false;
-    if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return false;
-    return !inEditor(event.target);
+    return (event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey;
+}
+
+function isSwitchNoteChord(event) {
+    if (event.key !== 'g' && event.key !== 'G') return false;
+    return (event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey;
 }
 
 function activatesLikeButton(target) {
@@ -96,16 +105,27 @@ export function initKeyboard() {
             if (typeof swapEditorPreview === 'function') swapEditorPreview();
             return;
         }
+        if (isSearchFilesChord(event)) {
+            event.preventDefault();
+            if (typeof focusFileSearch === 'function') focusFileSearch();
+            return;
+        }
         if (isCommandPaletteChord(event)) {
             event.preventDefault();
-            if (isCommandPaletteOpen()) closeCommandPalette();
+            if (isCommandPaletteOpen() && getPaletteMode() === 'commands') closeCommandPalette();
             else openCommandPalette();
             return;
         }
-        if (isQuickOpenChord(event)) {
+        if (isSwitchFileChord(event)) {
             event.preventDefault();
-            if (isCommandPaletteOpen()) closeCommandPalette();
-            else openQuickOpen();
+            if (isCommandPaletteOpen() && getPaletteMode() === 'files') closeCommandPalette();
+            else openSwitchFile();
+            return;
+        }
+        if (isSwitchNoteChord(event)) {
+            event.preventDefault();
+            if (isCommandPaletteOpen() && getPaletteMode() === 'notes') closeCommandPalette();
+            else openSwitchNote();
             return;
         }
         if (event.key !== 'Enter' && event.key !== ' ') return;

@@ -175,6 +175,8 @@ pub struct ServerState {
     pub oauth_providers: Arc<RwLock<HashMap<String, crate::serve::oauth::ResolvedOAuthProvider>>>,
     /// Currently executing cron jobs (job_id set) to prevent concurrent duplicate execution.
     pub running_cron_jobs: Arc<tokio::sync::RwLock<std::collections::HashSet<String>>>,
+    /// Concurrency limiter for full-text markdown note searches.
+    pub search_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl ServerState {
@@ -701,6 +703,7 @@ pub async fn run(config: RuneConfig, opts: NotesOptions) {
         mcp_sessions: crate::mcp::mcp_session::McpSessionStore::new(),
         provider_registry,
         running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+        search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
     };
 
     // Session sweep (every 5 minutes, removes expired sessions)
@@ -918,6 +921,7 @@ pub async fn run(config: RuneConfig, opts: NotesOptions) {
             "/api/notes",
             get(api::notes_list_json_handler).post(api::note_create_handler),
         )
+        .route("/api/notes/search", get(api::notes_search_handler))
         .route(
             "/api/notes/{note}",
             patch(api::note_patch_handler).delete(api::note_delete_handler),
@@ -1315,7 +1319,14 @@ async fn login_handler(State(state): State<ServerState>) -> impl IntoResponse {
 /// Serve the main SPA (index.html).
 async fn index_handler() -> impl IntoResponse {
     match static_files::get("index.html") {
-        Some(content) => Html(content).into_response(),
+        Some(content) => {
+            let mut resp = Html(content).into_response();
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("no-store, max-age=0"),
+            );
+            resp
+        }
         None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -1335,7 +1346,7 @@ fn mime_for(path: &str) -> &'static str {
     }
 }
 
-const STATIC_CACHE_CONTROL: &str = "public, max-age=3600, must-revalidate";
+const STATIC_CACHE_CONTROL: &str = "public, max-age=0, must-revalidate";
 
 fn accepts_zstd(headers: &axum::http::HeaderMap) -> bool {
     headers
@@ -1723,6 +1734,7 @@ mod tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         }
     }
 
@@ -2310,6 +2322,7 @@ mod tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
 
         assert_eq!(*state.global_default_model.read().await, first_model);
@@ -2351,6 +2364,7 @@ mod tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
 
         assert_eq!(*state.active_file.read().await, "main.md");
@@ -2386,6 +2400,7 @@ mod tests {
                 crate::provider::ProviderRegistry::new(),
             )),
             running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
 
         // Verify per-room broadcast channel is functional
