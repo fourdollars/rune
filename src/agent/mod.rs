@@ -16,8 +16,34 @@ use tokio::sync::{Mutex as TokioMutex, RwLock};
 
 use tracing::{debug, info, warn};
 
+/// User decision returned by an interactive approval handler (e.g. TUI modal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    AllowOnce,
+    AllowAlways,
+    Deny,
+}
+
+/// Structured lifecycle events emitted by `Agent` for non-line-based frontends (e.g. TUI).
+#[derive(Debug, Clone)]
+pub enum AgentEvent {
+    TextToken(String),
+    ThinkingToken(String),
+    ToolStart {
+        name: String,
+        arguments_preview: String,
+    },
+    ToolEnd {
+        name: String,
+        is_error: bool,
+        output_preview: String,
+    },
+    ConnectionLost(crate::markdown_store::StoreError),
+    Done(StopReason),
+}
+
 /// Agent's stop reason.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum StopReason {
     FinalAnswer(String),
     MaxSteps,
@@ -114,8 +140,27 @@ pub struct Agent {
     pub chat_archive_dir: Option<std::path::PathBuf>,
     /// Session ID used by search_chat.
     pub chat_note_id: Option<String>,
-    /// Per-session markdown directory for file operations.
+    /// Per-session markdown directory for file operations (legacy serve mode).
     pub markdown_dir: Option<std::path::PathBuf>,
+    /// Backend-agnostic markdown store for workspace mode (local dir or remote rune notes).
+    pub markdown_store: Option<Arc<dyn crate::markdown_store::MarkdownStore>>,
+    /// Callback fired when a remote markdown store fails due to lost connection or expired auth.
+    pub connection_error_callback:
+        Option<Arc<dyn Fn(&crate::markdown_store::StoreError) + Send + Sync>>,
+    /// Structured event callback for TUI / custom frontends.
+    pub event_callback: Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
+    /// Rich approval callback supporting AllowOnce / AllowAlways / Deny (for TUI).
+    pub approval_decision_callback: Option<
+        Arc<
+            dyn Fn(
+                    String,
+                    String,
+                    serde_json::Value,
+                ) -> futures::future::BoxFuture<'static, ApprovalDecision>
+                + Send
+                + Sync,
+        >,
+    >,
     /// Display name of the current user (for multi-user chat).
     pub user_name: Option<String>,
     /// Callback fired after a markdown file is written/created (for serve mode).
@@ -251,6 +296,10 @@ impl Agent {
             chat_archive_dir: None,
             chat_note_id: None,
             markdown_dir: None,
+            markdown_store: None,
+            connection_error_callback: None,
+            event_callback: None,
+            approval_decision_callback: None,
             user_name: None,
             file_list_callback: None,
             file_content_callback: None,
@@ -345,6 +394,17 @@ impl Agent {
     /// Enable serve-mode tools (search_chat, list/read/write_markdown).
     pub fn set_serve_mode(&mut self, enabled: bool) {
         self.tools.set_serve_mode(enabled);
+    }
+
+    /// Attach a workspace `MarkdownStore` and enable all 5 workspace markdown tools.
+    pub fn set_markdown_workspace(&mut self, store: Arc<dyn crate::markdown_store::MarkdownStore>) {
+        self.markdown_store = Some(store);
+        self.tools.set_markdown_workspace_mode(true);
+    }
+
+    /// Set or clear the active workspace working directory for local tool execution.
+    pub fn set_work_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        self.tools.set_work_dir(dir);
     }
 
     /// Enable general agent tools (read_file, write_file, execute_cmd, etc.) in serve mode.
@@ -444,6 +504,35 @@ impl Agent {
         }
     }
 
+    /// Replace non-system conversation messages with saved `(role, content)` turns.
+    /// Preserves the leading system message if present.
+    pub fn replace_conversation_history(&mut self, turns: Vec<(String, String)>) {
+        self.clear_conversation_history();
+        for (role, content) in turns {
+            self.messages.push(LlmMessage {
+                role,
+                name: None,
+                content: Some(content),
+                tool_calls: None,
+                tool_call_id: None,
+                content_parts: None,
+            });
+        }
+    }
+
+    /// Clear all non-system conversation messages while keeping the active system prompt.
+    pub fn clear_conversation_history(&mut self) {
+        let system_msg = self
+            .messages
+            .first()
+            .filter(|m| m.role == "system")
+            .cloned();
+        self.messages.clear();
+        if let Some(sys) = system_msg {
+            self.messages.push(sys);
+        }
+    }
+
     pub fn set_system_prompt(&mut self, prompt: &str) {
         if self
             .messages
@@ -488,6 +577,11 @@ impl Agent {
         self.step_count
     }
 
+    /// List available models from the active LLM provider.
+    pub async fn list_models(&self) -> anyhow::Result<Vec<crate::provider::ModelInfo>> {
+        self.provider.list_models().await
+    }
+
     pub fn is_interactive(&self) -> bool {
         self.interactive
     }
@@ -509,6 +603,14 @@ impl Agent {
     }
 
     /// Get estimated context size in chars.
+    /// Estimate total token count across all messages currently in context (CJK-aware).
+    pub fn context_tokens(&self) -> usize {
+        self.messages
+            .iter()
+            .map(|m| m.content.as_deref().map(estimate_tokens).unwrap_or(0))
+            .sum()
+    }
+
     pub fn context_chars(&self) -> usize {
         self.messages
             .iter()
@@ -1184,16 +1286,23 @@ impl Agent {
                         serde_json::from_str(&tc_mapped.function.arguments)
                             .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
 
-                    eprintln!(
-                        "  {} {}",
-                        "⚙".dimmed(),
-                        format!(
-                            "{}({})",
-                            tc.function.name,
-                            Self::truncate_middle(&tc.function.arguments, 80)
-                        )
-                        .dimmed()
-                    );
+                    if let Some(ref ev_cb) = self.event_callback {
+                        ev_cb(AgentEvent::ToolStart {
+                            name: tc.function.name.clone(),
+                            arguments_preview: Self::truncate_middle(&tc.function.arguments, 120),
+                        });
+                    } else {
+                        eprintln!(
+                            "  {} {}",
+                            "⚙".dimmed(),
+                            format!(
+                                "{}({})",
+                                tc.function.name,
+                                Self::truncate_middle(&tc.function.arguments, 80)
+                            )
+                            .dimmed()
+                        );
+                    }
 
                     if let Some(ref mut t) = self.trace {
                         t.record(StepKind::ToolCall {
@@ -1253,8 +1362,14 @@ impl Agent {
                     let tc_name = &dispatch_list[i].1;
                     let content_preview = redact(&char_preview(&output.content, 200));
 
-                    // Only show errors inline for immediate feedback
-                    if output.is_error {
+                    if let Some(ref ev_cb) = self.event_callback {
+                        ev_cb(AgentEvent::ToolEnd {
+                            name: tc_name.clone(),
+                            is_error: output.is_error,
+                            output_preview: Self::truncate_middle(&output.content, 160),
+                        });
+                    } else if output.is_error {
+                        // Only show errors inline for immediate feedback
                         eprintln!("  {} {}", "✗".red(), output.content.dimmed());
                     }
                     self.tool_calls_log.push(ToolCallRecord {
@@ -1323,7 +1438,9 @@ impl Agent {
                                 other => format!("{:?}", other),
                             };
                             // Show errors inline for immediate feedback
-                            eprintln!("  {} {}", "✗".red(), err_msg.dimmed());
+                            if self.event_callback.is_none() {
+                                eprintln!("  {} {}", "✗".red(), err_msg.dimmed());
+                            }
                             self.messages.push(LlmMessage {
                                 role: "tool".to_string(),
                                 name: None,
@@ -1566,14 +1683,74 @@ impl Agent {
         }
     }
 
-    /// Handle markdown tools (list_markdown / read_markdown / write_markdown) for serve mode.
-    /// Returns Some(output) if handled, None if not a markdown tool.
-    /// All operations are disk-based per-session (no shared in-memory map).
+    /// Handle markdown tools (`list_markdown`, `read_markdown`, `write_markdown`,
+    /// and in workspace mode `delete_markdown`, `search_markdown`).
+    /// Returns Some(output) if handled, None if not a markdown tool or no store is attached.
     async fn handle_markdown_tool(&self, name: &str, args: &serde_json::Value) -> Option<String> {
-        let md_dir = self.markdown_dir.as_ref()?;
-
-        if name != "list_markdown" && name != "read_markdown" && name != "write_markdown" {
+        let is_extended = matches!(name, "delete_markdown" | "search_markdown");
+        let is_core = matches!(name, "list_markdown" | "read_markdown" | "write_markdown");
+        if !is_core && !is_extended {
             return None;
+        }
+        if is_extended && self.markdown_store.is_none() && !self.tools.is_markdown_workspace_mode()
+        {
+            return None;
+        }
+
+        let store: Arc<dyn crate::markdown_store::MarkdownStore> =
+            if let Some(ref s) = self.markdown_store {
+                s.clone()
+            } else if let Some(ref md_dir) = self.markdown_dir {
+                Arc::new(crate::markdown_store::LocalDirStore::new(md_dir.clone()))
+            } else {
+                return None;
+            };
+
+        let format_store_err = |err: crate::markdown_store::StoreError| -> String {
+            if err.is_connection_error() {
+                if let Some(ref cb) = self.connection_error_callback {
+                    cb(&err);
+                }
+                if let Some(ref ev_cb) = self.event_callback {
+                    ev_cb(AgentEvent::ConnectionLost(err.clone()));
+                }
+                return format!(
+                    "Error: {}. Please ask the user to reconnect or re-authenticate.",
+                    err
+                );
+            }
+            format!("Error: {}", err)
+        };
+
+        // search_markdown takes 'query' rather than 'filename'
+        if name == "search_markdown" {
+            let query = match args.get("query").and_then(|v| v.as_str()) {
+                Some(q) if !q.trim().is_empty() => q.trim(),
+                _ => {
+                    return Some("Error: search_markdown requires a non-empty 'query'".to_string())
+                }
+            };
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|n| n.clamp(1, 200) as usize)
+                .unwrap_or(50);
+            return match store.search(query, limit).await {
+                Ok(hits) if hits.is_empty() => Some(format!("No matches found for '{}'.", query)),
+                Ok(hits) => {
+                    let lines: Vec<String> = hits
+                        .iter()
+                        .map(|h| format!("{}:{}: {}", h.filename, h.line, h.snippet))
+                        .collect();
+                    Some(format!(
+                        "Matches ({}) in {}:\n{}",
+                        hits.len(),
+                        store.label(),
+                        lines.join("\n")
+                    ))
+                }
+                Err(e) => Some(format_store_err(e)),
+            };
         }
 
         // Reject 'path' or other path-based parameter names immediately
@@ -1585,78 +1762,51 @@ impl Agent {
         }
 
         if name == "list_markdown" {
-            let mut names = Vec::new();
-            if let Ok(mut rd) = tokio::fs::read_dir(md_dir).await {
-                while let Ok(Some(entry)) = rd.next_entry().await {
-                    let n = entry.file_name().to_string_lossy().to_string();
-                    if n.ends_with(".md") {
-                        names.push(n);
-                    }
-                }
-            }
-            names.sort();
-            return Some(format!("Files: {}", names.join(", ")));
+            return match store.list().await {
+                Ok(names) => Some(format!("Files: {}", names.join(", "))),
+                Err(e) => Some(format_store_err(e)),
+            };
         }
 
-        // Resolve filename: use 'filename' arg if provided, else first .md file in notebook
+        // Resolve filename: use 'filename' arg if provided (required for delete_markdown),
+        // else first .md file in workspace.
         let fname_arg = args
             .get("filename")
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_string());
 
         let fname = if let Some(f) = fname_arg {
-            if f.is_empty() {
-                return Some("Error: filename cannot be empty".to_string());
-            }
-            if f.contains('/') || f.contains('\\') {
-                return Some(
-                    "Error: filename cannot contain path prefixes or separators. Use a bare .md filename only (e.g. 'notes.md')."
-                        .to_string(),
-                );
-            }
-            if !f.ends_with(".md") {
-                return Some(format!(
-                    "Error: '{}' is not a markdown file. filename must end with .md (e.g. 'notes.md').",
-                    f
-                ));
+            if let Err(e) = crate::markdown_store::validate_md_filename(&f) {
+                return Some(format!("Error: {}", e));
             }
             f
+        } else if name == "delete_markdown" {
+            return Some("Error: delete_markdown requires 'filename'".to_string());
         } else {
-            // Find first .md file as default
-            let mut default_name = String::new();
-            if let Ok(mut rd) = tokio::fs::read_dir(md_dir).await {
-                while let Ok(Some(entry)) = rd.next_entry().await {
-                    let n = entry.file_name().to_string_lossy().to_string();
-                    if n.ends_with(".md") {
-                        default_name = n;
-                        break;
+            match store.list().await {
+                Ok(names) => match names.into_iter().next() {
+                    Some(first) => first,
+                    None => {
+                        return Some("Error: no markdown files in this session".to_string());
                     }
-                }
+                },
+                Err(e) => return Some(format_store_err(e)),
             }
-            if default_name.is_empty() {
-                return Some("Error: no markdown files in this session".to_string());
-            }
-            default_name
         };
 
         match name {
-            "read_markdown" => {
-                let file_path = md_dir.join(&fname);
-                match tokio::fs::read_to_string(&file_path).await {
-                    Ok(c) => Some(c),
-                    Err(_) => Some(format!("Error: file not found: {}", fname)),
-                }
-            }
+            "read_markdown" => match store.read(&fname).await {
+                Ok(c) => Some(c),
+                Err(e) => Some(format_store_err(e)),
+            },
             "write_markdown" => {
                 let new_content = args.get("content").and_then(|v| v.as_str());
                 let search = args.get("search").and_then(|v| v.as_str());
                 let replace = args.get("replace").and_then(|v| v.as_str());
-                let file_path = md_dir.join(&fname);
 
                 if let Some(full_content) = new_content {
-                    if let Err(e) = crate::tools::atomic_write_file(&file_path, full_content).await
-                    {
-                        return Some(format!("Error writing {}: {}", fname, e));
+                    if let Err(e) = store.write(&fname, full_content).await {
+                        return Some(format_store_err(e));
                     }
                     if let Some(cb) = &self.file_list_callback {
                         cb();
@@ -1666,14 +1816,12 @@ impl Agent {
                     }
                     Some(format!("{} updated (full replace)", fname))
                 } else if let (Some(search_str), Some(replace_str)) = (search, replace) {
-                    match tokio::fs::read_to_string(&file_path).await {
+                    match store.read(&fname).await {
                         Ok(current) => {
                             if current.contains(search_str) {
                                 let updated = current.replacen(search_str, replace_str, 1);
-                                if let Err(e) =
-                                    crate::tools::atomic_write_file(&file_path, &updated).await
-                                {
-                                    return Some(format!("Error writing {}: {}", fname, e));
+                                if let Err(e) = store.write(&fname, &updated).await {
+                                    return Some(format_store_err(e));
                                 }
                                 if let Some(cb) = &self.file_list_callback {
                                     cb();
@@ -1690,12 +1838,21 @@ impl Agent {
                                 Some(format!("Error: search text not found in {}", fname))
                             }
                         }
-                        Err(_) => Some(format!("Error: file not found: {}", fname)),
+                        Err(e) => Some(format_store_err(e)),
                     }
                 } else {
                     Some("Error: write_markdown requires either 'content' (full replace) or 'search'+'replace' (targeted edit)".to_string())
                 }
             }
+            "delete_markdown" => match store.delete(&fname).await {
+                Ok(()) => {
+                    if let Some(cb) = &self.file_list_callback {
+                        cb();
+                    }
+                    Some(format!("{} deleted", fname))
+                }
+                Err(e) => Some(format_store_err(e)),
+            },
             _ => None,
         }
     }
@@ -1795,16 +1952,18 @@ impl Agent {
         let mapped_args: serde_json::Value = serde_json::from_str(&tc_mapped.function.arguments)
             .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
 
-        eprintln!(
-            "  {} {}",
-            "⚙".dimmed(),
-            format!(
-                "{}({})",
-                tc.function.name,
-                Self::truncate_middle(&tc.function.arguments, 80)
-            )
-            .dimmed()
-        );
+        if self.event_callback.is_none() {
+            eprintln!(
+                "  {} {}",
+                "⚙".dimmed(),
+                format!(
+                    "{}({})",
+                    tc.function.name,
+                    Self::truncate_middle(&tc.function.arguments, 80)
+                )
+                .dimmed()
+            );
+        }
 
         // Confirm mode: ask user before executing dangerous tools
         // Trace tool call
@@ -1836,8 +1995,20 @@ impl Agent {
             && !self.auto_approve
             && !already_allowed
         {
+            // TUI rich approval callback (supports AllowOnce / AllowAlways / Deny)
+            if let Some(ref cb) = self.approval_decision_callback {
+                let id = format!("{}-{}", tc.function.name, uuid_approval());
+                match cb(id, tc.function.name.clone(), args.clone()).await {
+                    ApprovalDecision::AllowOnce => {}
+                    ApprovalDecision::AllowAlways => {
+                        self.record_allow_always(&tc.function.name, &args);
+                    }
+                    ApprovalDecision::Deny => {
+                        return Ok("DENIED: user rejected tool execution".to_string());
+                    }
+                }
             // WebUI serve mode: use approval_callback
-            if let Some(ref cb) = self.approval_callback {
+            } else if let Some(ref cb) = self.approval_callback {
                 let id = format!("{}-{}", tc.function.name, uuid_approval());
                 let detail = format!(
                     "{} {}",
@@ -1853,7 +2024,9 @@ impl Agent {
                     "non-interactive mode requires --yes (or a non-confirm policy) before executing {}",
                     tc.function.name
                 );
-                eprintln!("  {} {}", "✗".red(), msg.dimmed());
+                if self.event_callback.is_none() {
+                    eprintln!("  {} {}", "✗".red(), msg.dimmed());
+                }
                 return Err(StopReason::Error(msg));
             } else if Self::has_tty() {
                 eprint!(
@@ -1882,7 +2055,9 @@ impl Agent {
                     "BLOCKED by skill policy: tool '{}' is not in tools_allow",
                     tc.function.name
                 );
-                eprintln!("  {} {}", "✗".red(), msg.dimmed());
+                if self.event_callback.is_none() {
+                    eprintln!("  {} {}", "✗".red(), msg.dimmed());
+                }
                 return Ok(msg);
             }
         }
@@ -1892,14 +2067,31 @@ impl Agent {
                     "BLOCKED by skill policy: tool '{}' is in tools_deny",
                     tc.function.name
                 );
-                eprintln!("  {} {}", "✗".red(), msg.dimmed());
+                if self.event_callback.is_none() {
+                    eprintln!("  {} {}", "✗".red(), msg.dimmed());
+                }
                 return Ok(msg);
             }
+        }
+
+        if let Some(ref ev_cb) = self.event_callback {
+            ev_cb(AgentEvent::ToolStart {
+                name: tc.function.name.clone(),
+                arguments_preview: Self::truncate_middle(&tc.function.arguments, 120),
+            });
         }
 
         let mut output = self
             .execute_tool_backend(&tc_mapped.function.name, &mapped_args)
             .await;
+
+        if let Some(ref ev_cb) = self.event_callback {
+            ev_cb(AgentEvent::ToolEnd {
+                name: tc.function.name.clone(),
+                is_error: output.is_error,
+                output_preview: Self::truncate_middle(&output.content, 160),
+            });
+        }
 
         loop {
             if !output.is_error {
@@ -1908,7 +2100,11 @@ impl Agent {
 
             // Check if it's a domain block we can interactively resolve
             if let Some(domain) = Self::extract_blocked_domain(&output.content) {
-                if self.interactive && Self::has_tty() && self.config.policy.mode == "confirm" {
+                if self.interactive
+                    && Self::has_tty()
+                    && self.config.policy.mode == "confirm"
+                    && self.approval_decision_callback.is_none()
+                {
                     eprint!(
                         "\n  {} Add '{}' to allowed_domains? [Y/n] ",
                         "🔓".yellow(),
@@ -1965,7 +2161,11 @@ impl Agent {
 
             // Check if it's a command block we can interactively resolve
             if let Some(command) = Self::extract_blocked_command(&output.content) {
-                if self.interactive && Self::has_tty() && self.config.policy.mode == "confirm" {
+                if self.interactive
+                    && Self::has_tty()
+                    && self.config.policy.mode == "confirm"
+                    && self.approval_decision_callback.is_none()
+                {
                     eprint!(
                         "\n  {} Add '{}' to allowed_commands? [Y/n] ",
                         "🔓".yellow(),
@@ -2022,7 +2222,11 @@ impl Agent {
 
             // Check if it's a network error we can resolve by adding a domain
             if let Some(domain) = Self::extract_network_blocked_domain(&output.content) {
-                if self.interactive && Self::has_tty() && self.config.policy.mode == "confirm" {
+                if self.interactive
+                    && Self::has_tty()
+                    && self.config.policy.mode == "confirm"
+                    && self.approval_decision_callback.is_none()
+                {
                     eprint!(
                         "\n  {} Network blocked for '{}'. Add to allowed_domains? [Y/n] ",
                         "🔓".yellow(),
@@ -2054,7 +2258,11 @@ impl Agent {
 
             // Check if it's a file/binary permission error — use strace probing
             if contains_permission_denied(&output.content) {
-                if self.interactive && Self::has_tty() && self.config.policy.mode == "confirm" {
+                if self.interactive
+                    && Self::has_tty()
+                    && self.config.policy.mode == "confirm"
+                    && self.approval_decision_callback.is_none()
+                {
                     // Extract the original command from args for strace re-run
                     let cmd_for_strace = mapped_args
                         .get("cmd")
@@ -2208,11 +2416,13 @@ impl Agent {
         }
 
         if output.is_error {
-            eprintln!(
-                "  {} {}",
-                "✗".red(),
-                char_preview(&output.content, 200).dimmed()
-            );
+            if self.event_callback.is_none() {
+                eprintln!(
+                    "  {} {}",
+                    "✗".red(),
+                    char_preview(&output.content, 200).dimmed()
+                );
+            }
             if Self::is_policy_blocked(&output.content) {
                 // Unrestricted: should not reach here, but soft-fail if it does
                 // Allowlist: soft-fail — let LLM see the error and adapt
@@ -2228,7 +2438,7 @@ impl Agent {
         // Success output deferred to post-run summary
 
         // Show sandbox diagnostics to interactive users
-        if self.interactive {
+        if self.interactive && self.event_callback.is_none() {
             if let Some(ref layers) = output.active_layers {
                 if !layers.is_empty() {
                     eprintln!(
@@ -2607,6 +2817,12 @@ impl Agent {
                 }
                 false
             }
+            "delete_markdown" => self
+                .config
+                .policy
+                .allowed_tools
+                .iter()
+                .any(|t| t == "delete_markdown" || t == "*"),
             "execute_cmd" => {
                 let binaries = Self::extract_all_command_binaries(args);
                 if binaries.is_empty() {
@@ -2732,11 +2948,102 @@ impl Agent {
             || s.contains("command '") && s.contains("is not in allowed_commands")
     }
 
+    /// Persist an `AllowAlways` approval decision into the active runtime policy.
+    fn record_allow_always(&mut self, tool_name: &str, args: &serde_json::Value) {
+        match tool_name {
+            "execute_cmd" => {
+                for bin in Self::extract_all_command_binaries(args) {
+                    if !self
+                        .config
+                        .policy
+                        .allowed_commands
+                        .iter()
+                        .any(|c| c == &bin)
+                    {
+                        self.config.policy.allowed_commands.push(bin.clone());
+                    }
+                    self.tools.add_allowed_command(&bin);
+                }
+            }
+            "fetch_url" => {
+                if let Some(domain) = Self::extract_domain_from_args(tool_name, args) {
+                    if !self
+                        .config
+                        .policy
+                        .allowed_domains
+                        .iter()
+                        .any(|d| d == &domain)
+                    {
+                        self.config.policy.allowed_domains.push(domain.clone());
+                    }
+                    self.tools.add_allowed_domain(&domain);
+                }
+            }
+            "read_file" => {
+                if let Some(path) = args
+                    .get("path")
+                    .or_else(|| args.get("filename"))
+                    .or_else(|| args.get("file_path"))
+                    .or_else(|| args.get("filepath"))
+                    .and_then(|v| v.as_str())
+                {
+                    let resolved = self.resolve_tool_path(path);
+                    if !self
+                        .config
+                        .policy
+                        .allowed_paths_ro
+                        .iter()
+                        .any(|p| p == &resolved)
+                    {
+                        self.config.policy.allowed_paths_ro.push(resolved.clone());
+                    }
+                    self.tools.add_allowed_path_ro(&resolved);
+                }
+            }
+            "write_file" => {
+                if let Some(path) = args
+                    .get("path")
+                    .or_else(|| args.get("filename"))
+                    .or_else(|| args.get("file_path"))
+                    .or_else(|| args.get("filepath"))
+                    .and_then(|v| v.as_str())
+                {
+                    let resolved = self.resolve_tool_path(path);
+                    if !self
+                        .config
+                        .policy
+                        .allowed_paths_rw
+                        .iter()
+                        .any(|p| p == &resolved)
+                    {
+                        self.config.policy.allowed_paths_rw.push(resolved.clone());
+                    }
+                    self.tools.add_allowed_path_rw(&resolved);
+                }
+            }
+            "delete_markdown" => {
+                if !self
+                    .config
+                    .policy
+                    .allowed_tools
+                    .iter()
+                    .any(|t| t == "delete_markdown")
+                {
+                    self.config
+                        .policy
+                        .allowed_tools
+                        .push("delete_markdown".to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Tools that modify state or execute arbitrary commands.
     fn is_dangerous_tool(name: &str) -> bool {
         matches!(
             name,
-            "execute_cmd" | "write_file" | "fetch_url" | "read_file"
+            "execute_cmd" | "write_file" | "fetch_url" | "read_file" | "delete_markdown"
         )
     }
 
@@ -4851,6 +5158,210 @@ read(3, "root:x:0:0:...", 4096) = 1234"#;
         assert!(
             !result.contains("not a markdown file"),
             "ok.md should be accepted"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_workspace_markdown_delete_search_and_unreachable_callback() {
+        use crate::markdown_store::{LocalDirStore, MarkdownSearchHit, MarkdownStore, StoreError};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let md_dir = tmp.path().join("notes");
+        let store = Arc::new(LocalDirStore::new(md_dir.clone()));
+
+        let mut agent = Agent::new(RuneConfig::default(), ProviderRegistry::new(), false, None);
+        agent.set_markdown_workspace(store);
+
+        assert!(Agent::is_dangerous_tool("delete_markdown"));
+
+        // Write, search, delete
+        let w = agent
+            .handle_markdown_tool(
+                "write_markdown",
+                &serde_json::json!({"filename": "plan.md", "content": "# Rune TUI\nReconnect modal\n"}),
+            )
+            .await
+            .unwrap();
+        assert!(w.contains("updated"));
+
+        let s = agent
+            .handle_markdown_tool(
+                "search_markdown",
+                &serde_json::json!({"query": "reconnect"}),
+            )
+            .await
+            .unwrap();
+        assert!(s.contains("plan.md:2:"));
+
+        let s_empty = agent
+            .handle_markdown_tool("search_markdown", &serde_json::json!({"query": "  "}))
+            .await
+            .unwrap();
+        assert!(s_empty.starts_with("Error:"));
+
+        let d_bad = agent
+            .handle_markdown_tool(
+                "delete_markdown",
+                &serde_json::json!({"filename": "../evil.md"}),
+            )
+            .await
+            .unwrap();
+        assert!(d_bad.starts_with("Error:"));
+
+        let d_missing_arg = agent
+            .handle_markdown_tool("delete_markdown", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(d_missing_arg.starts_with("Error:"));
+
+        let d_ok = agent
+            .handle_markdown_tool(
+                "delete_markdown",
+                &serde_json::json!({"filename": "plan.md"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(d_ok, "plan.md deleted");
+        assert!(!md_dir.join("plan.md").exists());
+
+        // Mock unreachable/unauthorized remote store — must fire callback and NOT write locally
+        struct DeadStore;
+        impl MarkdownStore for DeadStore {
+            fn label(&self) -> String {
+                "notes://dead/Rune".to_string()
+            }
+            fn list(&self) -> futures::future::BoxFuture<'_, Result<Vec<String>, StoreError>> {
+                Box::pin(async { Err(StoreError::Unreachable("connection refused".into())) })
+            }
+            fn read<'a>(
+                &'a self,
+                _filename: &'a str,
+            ) -> futures::future::BoxFuture<'a, Result<String, StoreError>> {
+                Box::pin(async { Err(StoreError::Unreachable("connection refused".into())) })
+            }
+            fn write<'a>(
+                &'a self,
+                _filename: &'a str,
+                _content: &'a str,
+            ) -> futures::future::BoxFuture<'a, Result<(), StoreError>> {
+                Box::pin(async { Err(StoreError::Unreachable("connection refused".into())) })
+            }
+            fn delete<'a>(
+                &'a self,
+                _filename: &'a str,
+            ) -> futures::future::BoxFuture<'a, Result<(), StoreError>> {
+                Box::pin(async { Err(StoreError::Unreachable("connection refused".into())) })
+            }
+            fn search<'a>(
+                &'a self,
+                _query: &'a str,
+                _limit: usize,
+            ) -> futures::future::BoxFuture<'a, Result<Vec<MarkdownSearchHit>, StoreError>>
+            {
+                Box::pin(async { Err(StoreError::Unauthorized("token expired".into())) })
+            }
+        }
+
+        let callback_count = Arc::new(AtomicUsize::new(0));
+        let callback_count_clone = callback_count.clone();
+        agent.set_markdown_workspace(Arc::new(DeadStore));
+        agent.connection_error_callback = Some(Arc::new(move |err| {
+            if err.is_connection_error() {
+                callback_count_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+
+        let err_write = agent
+            .handle_markdown_tool(
+                "write_markdown",
+                &serde_json::json!({"filename": "offline.md", "content": "should fail"}),
+            )
+            .await
+            .unwrap();
+        assert!(err_write.contains("unreachable"));
+        assert!(err_write.contains("reconnect"));
+        assert!(!md_dir.join("offline.md").exists());
+
+        let err_search = agent
+            .handle_markdown_tool("search_markdown", &serde_json::json!({"query": "x"}))
+            .await
+            .unwrap();
+        assert!(err_search.contains("authentication required"));
+        assert!(err_search.contains("re-authenticate"));
+        assert_eq!(callback_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_approval_decision_callback_and_events_for_delete_markdown() {
+        use crate::markdown_store::LocalDirStore;
+        use std::sync::{Arc, Mutex};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let md_dir = tmp.path().join("notes");
+        let store = Arc::new(LocalDirStore::new(md_dir.clone()));
+
+        let mut config = RuneConfig::default();
+        config.policy.mode = "confirm".to_string();
+        let mut agent = Agent::new(config, ProviderRegistry::new(), false, None);
+        agent.set_markdown_workspace(store);
+
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let events_clone = events.clone();
+        agent.event_callback = Some(Arc::new(move |ev| match ev {
+            AgentEvent::ToolStart { name, .. } => {
+                events_clone.lock().unwrap().push(format!("start:{}", name))
+            }
+            AgentEvent::ToolEnd { name, is_error, .. } => events_clone
+                .lock()
+                .unwrap()
+                .push(format!("end:{}:{}", name, is_error)),
+            _ => {}
+        }));
+
+        // Seed file
+        agent
+            .handle_markdown_tool(
+                "write_markdown",
+                &serde_json::json!({"filename": "draft.md", "content": "keep me"}),
+            )
+            .await
+            .unwrap();
+
+        let tc = LlmToolCall {
+            id: "tc-1".to_string(),
+            call_type: "function".to_string(),
+            function: crate::provider::LlmFunction {
+                name: "delete_markdown".to_string(),
+                arguments: serde_json::json!({"filename": "draft.md"}).to_string(),
+            },
+        };
+
+        // 1. Deny -> file remains
+        agent.approval_decision_callback = Some(Arc::new(|_id, _name, _args| {
+            Box::pin(async { ApprovalDecision::Deny })
+        }));
+        let res = agent.execute_tool_call(&tc).await.unwrap();
+        assert!(res.starts_with("DENIED"));
+        assert!(md_dir.join("draft.md").exists());
+
+        // 2. AllowAlways -> file deleted and delete_markdown added to allowed_tools
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        agent.approval_decision_callback = Some(Arc::new(move |_id, _name, _args| {
+            calls_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { ApprovalDecision::AllowAlways })
+        }));
+        let res2 = agent.execute_tool_call(&tc).await.unwrap();
+        assert_eq!(res2, "draft.md deleted");
+        assert!(!md_dir.join("draft.md").exists());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(agent.is_already_allowed("delete_markdown", &serde_json::json!({})));
+
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec!["start:delete_markdown", "end:delete_markdown:false"]
         );
     }
     #[tokio::test]

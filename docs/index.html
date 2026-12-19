@@ -27,8 +27,8 @@
         <h1 class="glow">ᚱ ᚢ ᚾ ᛖ</h1>
         <p class="tagline" data-lang="en">Zero-Trust AI Agent</p>
         <p class="tagline" data-lang="zh">零信任 AI 代理運行時</p>
-        <p class="sub" data-lang="en">High-performance. Single binary. Sandboxed by default. Multi-mode: CLI agent, CI resource, and AI-native Data Exchange Hub (Rune Notes).</p>
-        <p class="sub" data-lang="zh">高性能 · 單一獨立執行檔 · 預設嚴格沙盒隔離 · 多模式運作：命令列 Agent、CI 流程資源與 AI 原生資料交換中心（Rune Notes）。</p>
+        <p class="sub" data-lang="en">High-performance. Single binary. Sandboxed by default. Multi-mode: CLI agent, full-screen TUI workspace (Rune TUI), CI resource, and AI-native Data Exchange Hub (Rune Notes).</p>
+        <p class="sub" data-lang="zh">高性能 · 單一獨立執行檔 · 預設嚴格沙盒隔離 · 多模式運作：命令列 Agent、全螢幕 TUI 工作區（Rune TUI）、CI 流程資源與 AI 原生資料交換中心（Rune Notes）。</p>
         <div class="cta">
             <a href="https://github.com/fourdollars/rune" class="btn btn-primary" data-lang="en">⚡ View on GitHub</a>
             <a href="https://github.com/fourdollars/rune" class="btn btn-primary" data-lang="zh">⚡ 前往 GitHub 儲存庫</a>
@@ -52,10 +52,10 @@
             </div>
             <div class="feature-card fade-in">
                 <div class="feature-icon">🔧</div>
-                <h3 data-lang="en">9 Built-in Tools</h3>
-                <h3 data-lang="zh">9 種內建工具</h3>
-                <p data-lang="en">read_file, write_file, list_dir, execute_cmd, fetch_url — all sandboxed.</p>
-                <p data-lang="zh">read_file、write_file、list_dir、execute_cmd、fetch_url — 全部受沙盒嚴格管控。</p>
+                <h3 data-lang="en">11 Built-in Tools</h3>
+                <h3 data-lang="zh">11 種內建工具</h3>
+                <p data-lang="en">5 core sandboxed tools plus serve-mode &amp; TUI workspace markdown tools (list, read, write, delete, search) and search_chat.</p>
+                <p data-lang="zh">5 種核心沙盒工具，搭配 serve / TUI 工作區 Markdown 工具（list、read、write、delete、search）與 search_chat。</p>
             </div>
             <div class="feature-card fade-in">
                 <div class="feature-icon">📚</div>
@@ -112,6 +112,13 @@
                 <h3 data-lang="zh">自訂系統提示詞</h3>
                 <p data-lang="en">Override the default system prompt via CLI flag, env var, or config. AGENTS.md context is always appended.</p>
                 <p data-lang="zh">可透過 CLI 參數、環境變數或設定檔自訂系統提示詞，並始終自動注入 AGENTS.md 安全上下文。</p>
+            </div>
+            <div class="feature-card fade-in">
+                <div class="feature-icon">🖥️</div>
+                <h3 data-lang="en">Rune TUI Workspace</h3>
+                <h3 data-lang="zh">Rune TUI 工作區介面</h3>
+                <p data-lang="en">Full-screen ratatui interface (<code>--features tui</code>) using Rune Notes notebooks or local directories as Markdown storage, with persistent history, Readline editing, and /model &amp; /thinking pickers.</p>
+                <p data-lang="zh">全螢幕終端介面（<code>--features tui</code>），以 Rune Notes 筆記本或本地目錄作為 Markdown 儲存空間，支援對話與 token 紀錄持久化、Readline 快捷鍵與 /model、/thinking 互動選單。</p>
             </div>
             <div class="feature-card fade-in">
                 <div class="feature-icon">📝</div>
@@ -667,6 +674,15 @@ docker run -it --rm \
   ghcr.io/fourdollars/rune</code></pre>
             </div>
             <div class="code-block">
+                <div class="code-header" data-lang="en">TUI workspace mode</div>
+                <div class="code-header" data-lang="zh">TUI 工作區模式</div>
+                <pre><code># Full-screen TUI with local workspace and Rune Notes sync
+docker run -it --rm \
+  -v ~/.rune:/home/rune/.rune \
+  -v "$PWD":/workspace -w /workspace \
+  ghcr.io/fourdollars/rune tui</code></pre>
+            </div>
+            <div class="code-block">
                 <div class="code-header" data-lang="en">Pipe mode (scripting)</div>
                 <div class="code-header" data-lang="zh">管道模式（腳本批次處理）</div>
                 <pre><code># One-shot query without local installation
@@ -707,6 +723,33 @@ cp target/release/rune ~/.local/bin/</code></pre>
                 <div class="code-header" data-lang="en">Pipe mode (scripting)</div>
                 <div class="code-header" data-lang="zh">管道模式</div>
                 <pre><code>echo "Get weather for Tokyo" | rune --json --yes</code></pre>
+            </div>
+        </div>
+    </section>
+
+    <section class="install" id="tui">
+        <h2 class="section-title" data-lang="en">🖥️ Rune TUI — Workspace Terminal UI</h2>
+        <h2 class="section-title" data-lang="zh">🖥️ Rune TUI — 工作區終端介面</h2>
+        <p class="section-desc" data-lang="en">Run the local sandboxed agent in a full-screen TUI while using Rune Notes notebooks or local folders as Markdown workspace storage.</p>
+        <p class="section-desc" data-lang="zh">在全螢幕終端機中執行本地沙盒 Agent，並直接將 Rune Notes 筆記本或本地目錄作為 Markdown 工作區儲存空間。</p>
+        <div class="install-steps">
+            <div class="code-block">
+                <div class="code-header" data-lang="en">Build, Login &amp; Launch</div>
+                <div class="code-header" data-lang="zh">編譯、登入與啟動</div>
+                <pre><code>cargo build --release --features notes,tui
+rune tui login --notes-url https://notes.example.com
+rune tui</code></pre>
+            </div>
+            <div class="code-block">
+                <div class="code-header" data-lang="en">Key Shortcuts &amp; Commands</div>
+                <div class="code-header" data-lang="zh">常用快捷鍵與指令</div>
+                <pre><code>Ctrl+W / /ws     Open Workspace Manager (new / edit / delete / switch)
+Ctrl+F / /files  Browse workspace Markdown files (@note or $EDITOR)
+Ctrl+R           Reconnect / re-check Rune Notes server
+/model           Searchable, scrollable LLM model picker
+/thinking        Reasoning effort picker
+Ctrl+C           Cancel active turn (press twice when idle to quit)
+?                Color-coded scrollable help modal</code></pre>
             </div>
         </div>
     </section>

@@ -1,6 +1,6 @@
 # Rune ᚱ
 
-A high-performance, zero-trust AI agent built in Rust. Single binary, triple mode: interactive CLI assistant, Concourse CI resource type, and AI-native Data Exchange Hub (**Rune Notes**).
+A high-performance, zero-trust AI agent built in Rust. Single binary, multi-mode: interactive CLI assistant, full-screen workspace TUI (**Rune TUI**), Concourse CI resource type, and AI-native Data Exchange Hub (**Rune Notes**).
 
 ## Features
 
@@ -10,7 +10,8 @@ A high-performance, zero-trust AI agent built in Rust. Single binary, triple mod
   - Seccomp BPF syscall filter (internal) — syscall filtering
   - Landlock filesystem restriction (internal) — file access limits
   - DNS / Domain allowlist — selective outbound network access (configured via `allowed_domains`)
-- **Tool Calling** — 9 built-in tools (5 standard sandboxed tools + 4 serve-mode notes tools): `read_file`, `write_file`, `list_dir`, `execute_cmd`, `fetch_url`, `list_markdown`, `read_markdown`, `write_markdown`, `search_chat`
+- **Tool Calling** — 11 built-in tools (5 standard sandboxed tools + 4 serve-mode notes tools + 2 TUI workspace markdown tools): `read_file`, `write_file`, `list_dir`, `execute_cmd`, `fetch_url`, `list_markdown`, `read_markdown`, `write_markdown`, `delete_markdown`, `search_markdown`, `search_chat`
+- **Rune TUI (`--features tui`)** — Full-screen terminal UI with local workspace sandboxing (`work_dir` RW by default), persistent per-workspace history & token metrics, Readline line editing, interactive `/model` & `/thinking` pickers, and remote **Rune Notes** notebooks as Markdown workspace storage (with offline reconnect prompt, never silent local fallback)
 - **Rune Notes (Data Exchange Hub)** — AI-native Markdown hub served from the same single binary. Exposes Web UI, MCP endpoint, and REST API. Connects external agents (OpenClaw, Hermes, Copilot, OpenCode, Antigravity) with first-party browser extensions (Rune Chat) and built-in AI chat over plain Markdown files
 - **Rich Markdown System** — Math notation (KaTeX inline/block), Mermaid diagrams-as-code, syntax highlighting (highlight.js), and raw inline SVG markup
 - **Browser Extension (Rune Chat)** — Chrome and Firefox side-panel extension for contextual AI chat and seamless note sync
@@ -86,6 +87,15 @@ echo "Summarize the README.md in this project" | \
   -v ~/.rune:/home/rune/.rune \
   -v $(pwd):/workspace -w /workspace \
   ghcr.io/fourdollars/rune --json --yes
+```
+
+**Rune TUI (workspace mode):**
+
+```bash
+docker run --rm -it \
+  -v ~/.rune:/home/rune/.rune \
+  -v $(pwd):/workspace -w /workspace \
+  ghcr.io/fourdollars/rune tui
 ```
 
 **Rune Notes serve mode:**
@@ -490,6 +500,43 @@ For scripting, combine skills with pipe mode:
 echo "Use +sysadmin skill. Check disk usage." | rune --json --yes
 ```
 
+## Rune TUI (Workspace Terminal UI)
+
+`rune tui` provides a full-screen terminal interface for the local sandboxed agent, treating **Rune Notes** notebooks (or local directories) as Markdown workspace storage without mirroring the web UI.
+
+### Build & Run
+
+```bash
+# Build with TUI support (or combine with notes: --features notes,tui)
+cargo build --release --features tui
+
+# Authenticate with a Rune Notes server (OAuth PKCE or local login)
+rune tui login --notes-url https://notes.example.com
+
+# Launch TUI
+rune tui
+```
+
+### Workspace Model & Precedence
+
+Each workspace separates three layers:
+1. **`work_dir`** — Local working directory for `read_file`, `write_file`, `list_dir`, and `execute_cmd` (read-write by default unless in `denied_paths`, immediately revoked on workspace switch).
+2. **`markdown_store`** — Backing store for `list_markdown`, `read_markdown`, `write_markdown`, `delete_markdown`, and `search_markdown` (either a remote `rune notes` notebook or a local directory).
+3. **Config & auth metadata** — Resolved in order:
+   1. CLI flags (`--workspace`, etc.)
+   2. Nearest project `.rune/workspace.toml` (walking up from CWD)
+   3. Global `~/.rune/workspaces.toml` (`default_workspace`)
+   4. Workspace Manager onboarding modal
+
+When a workspace is bound to a `rune notes` server and becomes unreachable or returns `401`/`403`, Rune TUI prompts you to reconnect or re-login rather than silently falling back to local disk.
+
+### Key Features
+
+- **Workspace Manager (`Ctrl+W` / `/ws`)** — Create, switch, edit (`e`), and delete (`d`) workspaces stored in either Project (`.rune/workspace.toml`) or Global (`~/.rune/workspaces.toml`) config.
+- **Persistent History & Metrics** — Saves conversation entries, cumulative/per-turn token & context-window usage, and prompt/command input history per workspace (`tui_history.json`).
+- **Interactive Pickers** — Bare `/model` opens a searchable, scrollable model picker; bare `/thinking` opens a reasoning-effort picker.
+- **Line Editing & Controls** — Dynamic-height input prompt with Readline shortcuts (`Ctrl+A/E/B/H/D/U/K/Y`, `Alt+B/F/Bksp/D`, `Ctrl+Left/Right`), `/`, `+skill`, and `@file`/`@note:` autocomplete, single `Ctrl+C` to cancel an active turn (double-press when idle to quit), and a color-coded scrollable `?` help modal.
+
 ## Rune Notes (AI-Native Data Exchange Hub)
 
 Rune Notes is a responsive web app and an **AI-native Markdown system**, acting as the central **Data Exchange Hub**. It ships as a **single self-contained executable** — one process serves the web UI, the MCP endpoint, and the REST API.
@@ -782,7 +829,11 @@ src/
 │   └── static_files.rs — Embedded static assets (include_str!)
 ├── setup.rs             — rune init wizard
 ├── skills/mod.rs        — SKILL.md loader
-├── tools/mod.rs         — 10 built-in tools (6 standard + 4 serve-mode)
+├── markdown_store/      — MarkdownStore trait (local dir & rune notes REST client)
+├── workspace.rs         — Project/global workspace config resolution
+├── notes_auth.rs        — OAuth PKCE & local session credential store (0600)
+├── tui/                 — Full-screen ratatui interface (--features tui)
+├── tools/mod.rs         — 11 built-in tools (5 standard + 4 serve-mode + 2 TUI markdown)
 ├── embedding/mod.rs     — Embedding engine + vector store
 └── trace/mod.rs         — JSON trace + redaction
 
@@ -801,8 +852,8 @@ web/
 ## Development
 
 ```bash
-cargo build --release    # Single binary (~4.3MB raw / ~1.6MB UPX; with notes: ~8.4MB raw / ~4.0MB UPX)
-./scripts/release.sh     # Build & UPX-compress release binary
+cargo build --release --features notes,tui  # Include Rune Notes server + TUI
+./scripts/release.sh                       # Build & UPX-compress release binary (notes,line,tui)
 cargo test               # Unit tests (766)
 ./tests/e2e.sh           # E2E tests (31)
 make check-all           # Both

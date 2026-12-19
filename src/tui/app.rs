@@ -1,0 +1,2652 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::agent::{AgentEvent, ApprovalDecision};
+use crate::markdown_store::{LocalDirStore, MarkdownStore, RuneNotesStore, StoreError};
+use crate::notes_auth::{default_credentials_path, CredentialsStore};
+use crate::tui::history::{
+    clear_history_file, history_path_for, load_history_bundle, save_history_bundle, to_agent_turns,
+    SessionUsage, TurnMeta,
+};
+use crate::tui::keymap::SLASH_COMMANDS;
+use crate::workspace::{
+    default_global_notes_dir, default_global_work_dir, default_global_workspaces_path,
+    expand_tilde, load_global_workspaces, remove_global_workspace, save_project_workspace,
+    upsert_global_workspace, LocalBinding, NotesBinding, ResolvedWorkspace, WorkspaceBackendKind,
+    WorkspaceConfig, WorkspaceSource,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionState {
+    Unconfigured,
+    Local,
+    Connected,
+    Disconnected(String),
+    AuthRequired(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum ChatEntry {
+    User(String),
+    Assistant {
+        content: String,
+        meta: Option<TurnMeta>,
+    },
+    Tool {
+        name: String,
+        args_preview: String,
+        done: bool,
+        is_error: bool,
+        output_preview: String,
+    },
+    System(String),
+}
+
+pub struct PendingApproval {
+    pub id: String,
+    pub tool_name: String,
+    pub args: serde_json::Value,
+    pub responder: oneshot::Sender<ApprovalDecision>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceListEntry {
+    pub config: WorkspaceConfig,
+    pub source: WorkspaceSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WsModalMode {
+    List,
+    Create,
+    ConfirmDelete {
+        name: String,
+        source: WorkspaceSource,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveTarget {
+    Project,
+    Global,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateField {
+    Name,
+    WorkDir,
+    Backend,
+    NotesUrl,
+    Notebook,
+    LocalPath,
+    SaveTarget,
+}
+
+impl CreateField {
+    pub fn next(self, backend: WorkspaceBackendKind) -> Self {
+        match (self, backend) {
+            (Self::Name, _) => Self::WorkDir,
+            (Self::WorkDir, _) => Self::Backend,
+            (Self::Backend, WorkspaceBackendKind::Notes) => Self::NotesUrl,
+            (Self::Backend, WorkspaceBackendKind::Local) => Self::LocalPath,
+            (Self::NotesUrl, _) => Self::Notebook,
+            (Self::Notebook, _) => Self::SaveTarget,
+            (Self::LocalPath, _) => Self::SaveTarget,
+            (Self::SaveTarget, _) => Self::Name,
+        }
+    }
+
+    pub fn prev(self, backend: WorkspaceBackendKind) -> Self {
+        match (self, backend) {
+            (Self::Name, _) => Self::SaveTarget,
+            (Self::WorkDir, _) => Self::Name,
+            (Self::Backend, _) => Self::WorkDir,
+            (Self::NotesUrl, _) => Self::Backend,
+            (Self::LocalPath, _) => Self::Backend,
+            (Self::Notebook, _) => Self::NotesUrl,
+            (Self::SaveTarget, WorkspaceBackendKind::Notes) => Self::Notebook,
+            (Self::SaveTarget, WorkspaceBackendKind::Local) => Self::LocalPath,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceModalState {
+    pub mode: WsModalMode,
+    pub workspaces: Vec<WorkspaceListEntry>,
+    pub selected: usize,
+    pub active_field: CreateField,
+    /// UTF-8 byte offset within the currently focused text field.
+    pub field_cursor: usize,
+    pub name: String,
+    pub work_dir: String,
+    pub backend: WorkspaceBackendKind,
+    pub notes_url: String,
+    pub notebook: String,
+    pub local_path: String,
+    pub save_target: SaveTarget,
+    /// Set when editing an existing workspace entry (`(original_name, original_source)`).
+    pub editing_original: Option<(String, WorkspaceSource)>,
+    pub error: Option<String>,
+}
+
+impl WorkspaceModalState {
+    pub fn collect_entries(global_path: &PathBuf, cwd: &PathBuf) -> Vec<WorkspaceListEntry> {
+        let mut entries = Vec::new();
+        if let Some((_root, proj_path)) = crate::workspace::find_project_workspace_file(cwd) {
+            if let Ok(cfg) = crate::workspace::load_workspace_file(&proj_path) {
+                entries.push(WorkspaceListEntry {
+                    config: cfg,
+                    source: WorkspaceSource::ProjectFile(proj_path),
+                });
+            }
+        }
+        if let Ok(global) = load_global_workspaces(global_path) {
+            for cfg in global.workspaces {
+                let name = cfg.name.clone();
+                entries.push(WorkspaceListEntry {
+                    config: cfg,
+                    source: WorkspaceSource::GlobalRegistry {
+                        name,
+                        path: global_path.clone(),
+                    },
+                });
+            }
+        }
+        entries
+    }
+
+    pub fn new(global_path: &PathBuf, cwd: &PathBuf) -> Self {
+        let workspaces = Self::collect_entries(global_path, cwd);
+        let default_name = cwd
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("workspace")
+            .to_string();
+        let field_cursor = default_name.len();
+        Self {
+            mode: if workspaces.is_empty() {
+                WsModalMode::Create
+            } else {
+                WsModalMode::List
+            },
+            workspaces,
+            selected: 0,
+            active_field: CreateField::Name,
+            field_cursor,
+            name: default_name,
+            work_dir: cwd.to_string_lossy().to_string(),
+            backend: WorkspaceBackendKind::Local,
+            notes_url: "http://localhost:9527".to_string(),
+            notebook: "Rune".to_string(),
+            local_path: ".rune/notes".to_string(),
+            save_target: SaveTarget::Project,
+            editing_original: None,
+            error: None,
+        }
+    }
+
+    pub fn load_for_new(&mut self, cwd: &PathBuf) {
+        self.mode = WsModalMode::Create;
+        self.editing_original = None;
+        self.active_field = CreateField::Name;
+        self.name = cwd
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("workspace")
+            .to_string();
+        self.work_dir = cwd.to_string_lossy().to_string();
+        self.backend = WorkspaceBackendKind::Local;
+        self.notes_url = "http://localhost:9527".to_string();
+        self.notebook = "Rune".to_string();
+        self.local_path = ".rune/notes".to_string();
+        self.save_target = SaveTarget::Project;
+        self.error = None;
+        self.reset_cursor_to_end();
+    }
+
+    pub fn load_for_edit(&mut self, entry: &WorkspaceListEntry) {
+        self.mode = WsModalMode::Create;
+        self.editing_original = Some((entry.config.name.clone(), entry.source.clone()));
+        self.active_field = CreateField::Name;
+        self.name = entry.config.name.clone();
+        self.work_dir = entry
+            .config
+            .work_dir
+            .clone()
+            .unwrap_or_else(|| match &entry.source {
+                WorkspaceSource::ProjectFile(p) => p
+                    .parent()
+                    .and_then(|d| d.parent())
+                    .map(|d| d.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                _ => default_global_work_dir(&entry.config.name)
+                    .to_string_lossy()
+                    .to_string(),
+            });
+        self.backend = entry.config.backend;
+        if let Some(ref n) = entry.config.notes {
+            self.notes_url = n.url.clone();
+            self.notebook = n.notebook.clone();
+        }
+        if let Some(ref l) = entry.config.local {
+            self.local_path = l.path.clone();
+        } else {
+            self.local_path = ".rune/notes".to_string();
+        }
+        self.save_target = match entry.source {
+            WorkspaceSource::ProjectFile(_) => SaveTarget::Project,
+            WorkspaceSource::GlobalRegistry { .. } | WorkspaceSource::Cli => SaveTarget::Global,
+        };
+        self.error = None;
+        self.reset_cursor_to_end();
+    }
+
+    pub fn active_text(&self) -> Option<&str> {
+        match self.active_field {
+            CreateField::Name => Some(&self.name),
+            CreateField::WorkDir => Some(&self.work_dir),
+            CreateField::NotesUrl => Some(&self.notes_url),
+            CreateField::Notebook => Some(&self.notebook),
+            CreateField::LocalPath => Some(&self.local_path),
+            CreateField::Backend | CreateField::SaveTarget => None,
+        }
+    }
+
+    fn active_text_mut(&mut self) -> Option<&mut String> {
+        match self.active_field {
+            CreateField::Name => Some(&mut self.name),
+            CreateField::WorkDir => Some(&mut self.work_dir),
+            CreateField::NotesUrl => Some(&mut self.notes_url),
+            CreateField::Notebook => Some(&mut self.notebook),
+            CreateField::LocalPath => Some(&mut self.local_path),
+            CreateField::Backend | CreateField::SaveTarget => None,
+        }
+    }
+
+    pub fn reset_cursor_to_end(&mut self) {
+        self.field_cursor = self.active_text().map(|s| s.len()).unwrap_or(0);
+    }
+
+    pub fn active_cursor_clamped(&self) -> usize {
+        let Some(s) = self.active_text() else {
+            return 0;
+        };
+        let mut idx = self.field_cursor.min(s.len());
+        while idx > 0 && !s.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        idx
+    }
+
+    /// Row offset (0-based inside modal inner area) matching `draw_workspace_modal`.
+    pub fn active_row_index(&self) -> usize {
+        match (self.active_field, self.backend) {
+            (CreateField::Name, _) => 0,
+            (CreateField::WorkDir, _) => 1,
+            (CreateField::Backend, _) => 2,
+            (CreateField::NotesUrl, _) => 3,
+            (CreateField::Notebook, _) => 4,
+            (CreateField::LocalPath, _) => 3,
+            (CreateField::SaveTarget, WorkspaceBackendKind::Notes) => 5,
+            (CreateField::SaveTarget, WorkspaceBackendKind::Local) => 4,
+        }
+    }
+
+    pub fn insert_char(&mut self, c: char) {
+        let cursor = self.active_cursor_clamped();
+        if let Some(s) = self.active_text_mut() {
+            s.insert(cursor, c);
+            self.field_cursor = cursor + c.len_utf8();
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        let cursor = self.active_cursor_clamped();
+        if cursor == 0 {
+            return;
+        }
+        if let Some(s) = self.active_text_mut() {
+            let prev = s[..cursor]
+                .char_indices()
+                .last()
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            s.remove(prev);
+            self.field_cursor = prev;
+        }
+    }
+
+    pub fn delete_forward(&mut self) {
+        let cursor = self.active_cursor_clamped();
+        if let Some(s) = self.active_text_mut() {
+            if cursor < s.len() {
+                s.remove(cursor);
+                self.field_cursor = cursor;
+            }
+        }
+    }
+
+    pub fn move_left(&mut self) {
+        let cursor = self.active_cursor_clamped();
+        if cursor == 0 {
+            return;
+        }
+        if let Some(s) = self.active_text() {
+            self.field_cursor = s[..cursor]
+                .char_indices()
+                .last()
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+        }
+    }
+
+    pub fn move_right(&mut self) {
+        let cursor = self.active_cursor_clamped();
+        if let Some(s) = self.active_text() {
+            if cursor < s.len() {
+                if let Some(ch) = s[cursor..].chars().next() {
+                    self.field_cursor = cursor + ch.len_utf8();
+                }
+            }
+        }
+    }
+
+    pub fn move_home(&mut self) {
+        self.field_cursor = 0;
+    }
+
+    pub fn move_end(&mut self) {
+        self.reset_cursor_to_end();
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FilesModalState {
+    pub files: Vec<String>,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelPickerState {
+    pub loading: bool,
+    pub filter: String,
+    pub models: Vec<crate::provider::ModelInfo>,
+    pub selected: usize,
+    pub error: Option<String>,
+}
+
+impl ModelPickerState {
+    pub fn filtered(&self) -> Vec<&crate::provider::ModelInfo> {
+        let q = self.filter.trim().to_lowercase();
+        if q.is_empty() {
+            self.models.iter().collect()
+        } else {
+            self.models
+                .iter()
+                .filter(|m| m.id.to_lowercase().contains(&q))
+                .collect()
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ThinkingPickerState {
+    pub levels: Vec<String>,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct AutocompleteState {
+    pub trigger: char, // '/', '+', '@'
+    pub query: String,
+    pub items: Vec<(String, String)>, // (insert_value, label)
+    pub selected: usize,
+}
+
+pub enum Modal {
+    None,
+    WorkspaceManager(WorkspaceModalState),
+    Reconnect,
+    Approval(PendingApproval),
+    Files(FilesModalState),
+    ModelPicker(ModelPickerState),
+    ThinkingPicker(ThinkingPickerState),
+    Help(u16),
+}
+
+/// Commands sent from the TUI event loop to the background Agent actor.
+pub enum ActorCmd {
+    SendPrompt(String),
+    AttachWorkspace {
+        work_dir: PathBuf,
+        store: Arc<dyn MarkdownStore>,
+    },
+    RestoreHistory(Vec<(String, String)>),
+    ClearHistory,
+    FetchModels,
+    SetModel {
+        model: String,
+        context_window: Option<usize>,
+    },
+    SetThinking(String),
+}
+
+/// Messages sent from background tasks back to the TUI event loop.
+pub enum AppMsg {
+    AgentEvent(AgentEvent),
+    ApprovalNeeded {
+        id: String,
+        tool_name: String,
+        args: serde_json::Value,
+        responder: oneshot::Sender<ApprovalDecision>,
+    },
+    WorkspaceCheckResult {
+        workspace: ResolvedWorkspace,
+        result: Result<Vec<String>, StoreError>,
+        store: Option<Arc<dyn MarkdownStore>>,
+    },
+    FilesRefreshed(Result<Vec<String>, StoreError>),
+    EditorResult(Result<String, String>),
+    ModelsLoaded(Result<Vec<crate::provider::ModelInfo>, String>),
+    TurnMetrics(TurnMeta),
+    AgentFinished,
+    SystemNotice(String),
+}
+
+/// Actions returned from `handle_key` that require terminal/process orchestration.
+pub enum UiAction {
+    None,
+    Quit,
+    OpenEditor { filename: String },
+}
+
+pub struct App {
+    pub entries: Vec<ChatEntry>,
+    pub input: String,
+    pub cursor: usize,
+    pub kill_buffer: String,
+    pub history: Vec<String>,
+    pub history_idx: Option<usize>,
+    pub scroll_from_bottom: u16,
+    pub running: bool,
+    pub active_model: String,
+    pub thinking_level: String,
+    pub policy_mode: String,
+    pub workspace: Option<ResolvedWorkspace>,
+    pub history_path: Option<PathBuf>,
+    pub usage: SessionUsage,
+    pub store_label: String,
+    pub connection: ConnectionState,
+    pub markdown_files: Vec<String>,
+    pub local_files: Vec<String>,
+    pub available_models: Vec<crate::provider::ModelInfo>,
+    pub skills: Vec<String>,
+    pub modal: Modal,
+    pub autocomplete: Option<AutocompleteState>,
+    pub cwd: PathBuf,
+    pub global_workspaces_path: PathBuf,
+    pub credentials_path: PathBuf,
+    pub should_quit: bool,
+    pub last_ctrl_c: Option<std::time::Instant>,
+    pub started_at: std::time::Instant,
+    pub cmd_tx: mpsc::UnboundedSender<ActorCmd>,
+    pub msg_tx: mpsc::UnboundedSender<AppMsg>,
+    pub cancel_tx: Option<tokio::sync::watch::Sender<u64>>,
+}
+
+impl App {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        cwd: PathBuf,
+        active_model: String,
+        thinking_level: String,
+        policy_mode: String,
+        skills: Vec<String>,
+        cmd_tx: mpsc::UnboundedSender<ActorCmd>,
+        msg_tx: mpsc::UnboundedSender<AppMsg>,
+    ) -> Self {
+        let local_files = scan_local_files(&cwd);
+        Self {
+            entries: vec![ChatEntry::System(
+                "Rune TUI ready. Press Ctrl+W to manage workspaces or ? for help.".to_string(),
+            )],
+            input: String::new(),
+            cursor: 0,
+            kill_buffer: String::new(),
+            history: Vec::new(),
+            history_idx: None,
+            scroll_from_bottom: 0,
+            running: false,
+            active_model,
+            thinking_level,
+            policy_mode,
+            workspace: None,
+            history_path: None,
+            usage: SessionUsage::default(),
+            store_label: "none".to_string(),
+            connection: ConnectionState::Unconfigured,
+            markdown_files: Vec::new(),
+            local_files,
+            available_models: Vec::new(),
+            skills,
+            modal: Modal::None,
+            autocomplete: None,
+            cwd,
+            global_workspaces_path: default_global_workspaces_path(),
+            credentials_path: default_credentials_path(),
+            should_quit: false,
+            last_ctrl_c: None,
+            started_at: std::time::Instant::now(),
+            cmd_tx,
+            msg_tx,
+            cancel_tx: None,
+        }
+    }
+
+    pub fn set_cancel_sender(&mut self, tx: tokio::sync::watch::Sender<u64>) {
+        self.cancel_tx = Some(tx);
+    }
+
+    /// Force-cancel an in-flight agent turn, mark dangling tool rows cancelled,
+    /// and resync the actor's conversation history so no dangling `tool_calls` remain.
+    pub fn cancel_running_turn(&mut self) {
+        if !self.running {
+            return;
+        }
+        if let Some(ref tx) = self.cancel_tx {
+            tx.send_modify(|n| *n = n.wrapping_add(1));
+        }
+        self.running = false;
+        self.last_ctrl_c = None;
+        for entry in self.entries.iter_mut() {
+            if let ChatEntry::Tool {
+                done,
+                is_error,
+                output_preview,
+                ..
+            } = entry
+            {
+                if !*done {
+                    *done = true;
+                    *is_error = true;
+                    *output_preview = "Cancelled by user".to_string();
+                }
+            }
+        }
+        let turns = to_agent_turns(&self.entries);
+        let _ = self.cmd_tx.send(ActorCmd::RestoreHistory(turns));
+        self.entries
+            .push(ChatEntry::System("Cancelled by user.".to_string()));
+        self.persist_history();
+    }
+
+    pub fn active_work_dir_display(&self) -> String {
+        let dir = self
+            .workspace
+            .as_ref()
+            .map(|w| &w.work_dir)
+            .unwrap_or(&self.cwd);
+        if let Ok(home) = std::env::var("HOME") {
+            let s = dir.to_string_lossy();
+            if let Some(rest) = s.strip_prefix(&home) {
+                return format!("~{}", rest);
+            }
+        }
+        dir.to_string_lossy().to_string()
+    }
+
+    /// Persist the active workspace's conversation history, usage stats, and input history to disk.
+    pub fn persist_history(&self) {
+        if let Some(ref path) = self.history_path {
+            let _ = save_history_bundle(path, &self.entries, &self.usage, &self.history);
+        }
+    }
+
+    /// Initiate connection/verification for a resolved workspace without blocking the UI.
+    /// Remote `rune notes` failures NEVER fall back to a local directory.
+    pub fn activate_workspace(&mut self, ws: ResolvedWorkspace) {
+        let next_history_path = history_path_for(&ws);
+        let switching_workspace = self.history_path.as_ref() != Some(&next_history_path);
+        if switching_workspace {
+            // Save the outgoing workspace's transcript before switching.
+            self.persist_history();
+            let (loaded, loaded_usage, loaded_inputs) = load_history_bundle(&next_history_path);
+            let turns = to_agent_turns(&loaded);
+            if !loaded.is_empty() {
+                let count = loaded.len();
+                self.entries = loaded;
+                self.entries.push(ChatEntry::System(format!(
+                    "Restored {} history entries for workspace '{}'.",
+                    count, ws.config.name
+                )));
+            } else if self.history_path.is_some() {
+                self.entries.clear();
+            }
+            self.usage = loaded_usage;
+            self.history = loaded_inputs;
+            self.history_idx = None;
+            let _ = self.cmd_tx.send(ActorCmd::RestoreHistory(turns));
+            self.history_path = Some(next_history_path);
+            self.scroll_from_bottom = 0;
+        }
+
+        self.local_files = scan_local_files(&ws.work_dir);
+        self.workspace = Some(ws.clone());
+        match ws.config.backend {
+            WorkspaceBackendKind::Local => {
+                let notes_dir = ws
+                    .local_notes_dir
+                    .clone()
+                    .unwrap_or_else(|| ws.work_dir.join(".rune").join("notes"));
+                self.store_label = format!("local:{}", notes_dir.display());
+                self.connection = ConnectionState::Local;
+                let store = Arc::new(LocalDirStore::with_note_id(
+                    notes_dir,
+                    ws.config.name.clone(),
+                ));
+                let store_dyn: Arc<dyn MarkdownStore> = store.clone();
+                let _ = self.cmd_tx.send(ActorCmd::AttachWorkspace {
+                    work_dir: ws.work_dir.clone(),
+                    store: store_dyn.clone(),
+                });
+                let tx = self.msg_tx.clone();
+                tokio::spawn(async move {
+                    let res = store.list().await;
+                    let _ = tx.send(AppMsg::WorkspaceCheckResult {
+                        workspace: ws,
+                        result: res,
+                        store: Some(store_dyn),
+                    });
+                });
+            }
+            WorkspaceBackendKind::Notes => {
+                let Some(binding) = ws.config.notes.clone() else {
+                    self.connection =
+                        ConnectionState::Disconnected("missing [notes] binding".to_string());
+                    self.modal = Modal::Reconnect;
+                    return;
+                };
+                let auth = CredentialsStore::load(&self.credentials_path)
+                    .map(|c| c.notes_auth_for(&binding.url))
+                    .unwrap_or(crate::markdown_store::NotesAuth::None);
+                let base = binding.url.trim_end_matches('/');
+                self.store_label = format!("{}/edit/{}", base, binding.notebook);
+                self.connection = ConnectionState::Disconnected("connecting...".to_string());
+
+                let tx = self.msg_tx.clone();
+                tokio::spawn(async move {
+                    let store = match RuneNotesStore::new(&binding.url, &binding.notebook, auth) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = tx.send(AppMsg::WorkspaceCheckResult {
+                                workspace: ws,
+                                result: Err(e),
+                                store: None,
+                            });
+                            return;
+                        }
+                    };
+                    match store.ping().await {
+                        Ok(()) => {
+                            let files = store.list().await;
+                            let store_dyn: Arc<dyn MarkdownStore> = Arc::new(store);
+                            let _ = tx.send(AppMsg::WorkspaceCheckResult {
+                                workspace: ws,
+                                result: files,
+                                store: Some(store_dyn),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppMsg::WorkspaceCheckResult {
+                                workspace: ws,
+                                result: Err(e),
+                                store: None,
+                            });
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    pub fn reconnect(&mut self) {
+        if let Some(ws) = self.workspace.clone() {
+            self.entries.push(ChatEntry::System(format!(
+                "Reconnecting to {}...",
+                self.store_label
+            )));
+            self.activate_workspace(ws);
+        } else {
+            self.open_workspace_modal();
+        }
+    }
+
+    pub fn open_workspace_modal(&mut self) {
+        let state = WorkspaceModalState::new(&self.global_workspaces_path, &self.cwd);
+        self.modal = Modal::WorkspaceManager(state);
+    }
+
+    pub fn open_files_modal(&mut self) {
+        self.modal = Modal::Files(FilesModalState {
+            files: self.markdown_files.clone(),
+            selected: 0,
+        });
+    }
+
+    pub fn open_model_picker(&mut self) {
+        let selected = self
+            .available_models
+            .iter()
+            .position(|m| m.id == self.active_model)
+            .unwrap_or(0);
+        let loading = self.available_models.is_empty();
+        self.modal = Modal::ModelPicker(ModelPickerState {
+            loading,
+            filter: String::new(),
+            models: self.available_models.clone(),
+            selected,
+            error: None,
+        });
+        let _ = self.cmd_tx.send(ActorCmd::FetchModels);
+    }
+
+    pub fn open_thinking_picker(&mut self) {
+        let mut levels: Vec<String> = self
+            .available_models
+            .iter()
+            .find(|m| m.id == self.active_model)
+            .map(|m| m.reasoning_efforts.clone())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                vec![
+                    "off".to_string(),
+                    "low".to_string(),
+                    "medium".to_string(),
+                    "high".to_string(),
+                ]
+            });
+        if !levels.iter().any(|l| l == "off") {
+            levels.insert(0, "off".to_string());
+        }
+        let selected = levels
+            .iter()
+            .position(|l| l == &self.thinking_level)
+            .unwrap_or(0);
+        self.modal = Modal::ThinkingPicker(ThinkingPickerState { levels, selected });
+    }
+
+    pub fn handle_msg(&mut self, msg: AppMsg) {
+        match msg {
+            AppMsg::AgentEvent(ev) => match ev {
+                AgentEvent::TextToken(tok) => {
+                    if !self.running {
+                        return;
+                    }
+                    if let Some(ChatEntry::Assistant { content, .. }) = self.entries.last_mut() {
+                        content.push_str(&tok);
+                    } else {
+                        self.entries.push(ChatEntry::Assistant {
+                            content: tok,
+                            meta: None,
+                        });
+                    }
+                }
+                AgentEvent::ThinkingToken(_) => {}
+                AgentEvent::ToolStart {
+                    name,
+                    arguments_preview,
+                } => {
+                    if !self.running {
+                        return;
+                    }
+                    self.entries.push(ChatEntry::Tool {
+                        name,
+                        args_preview: arguments_preview,
+                        done: false,
+                        is_error: false,
+                        output_preview: String::new(),
+                    });
+                }
+                AgentEvent::ToolEnd {
+                    name,
+                    is_error,
+                    output_preview,
+                } => {
+                    if !self.running {
+                        return;
+                    }
+                    if let Some(ChatEntry::Tool {
+                        done,
+                        is_error: err_flag,
+                        output_preview: out,
+                        ..
+                    }) = self.entries.iter_mut().rev().find(
+                        |e| matches!(e, ChatEntry::Tool { name: n, done: false, .. } if *n == name),
+                    ) {
+                        *done = true;
+                        *err_flag = is_error;
+                        *out = output_preview;
+                    }
+                }
+                AgentEvent::ConnectionLost(err) => {
+                    self.connection = match &err {
+                        StoreError::Unauthorized(m) => ConnectionState::AuthRequired(m.clone()),
+                        other => ConnectionState::Disconnected(other.to_string()),
+                    };
+                    self.modal = Modal::Reconnect;
+                    self.entries.push(ChatEntry::System(format!(
+                        "Connection lost ({}). Local fallback is disabled — please reconnect.",
+                        err
+                    )));
+                }
+                AgentEvent::Done(_) => {
+                    self.running = false;
+                }
+            },
+            AppMsg::ApprovalNeeded {
+                id,
+                tool_name,
+                args,
+                responder,
+            } => {
+                self.modal = Modal::Approval(PendingApproval {
+                    id,
+                    tool_name,
+                    args,
+                    responder,
+                });
+            }
+            AppMsg::WorkspaceCheckResult {
+                workspace,
+                result,
+                store,
+            } => match result {
+                Ok(files) => {
+                    self.markdown_files = files;
+                    match workspace.config.backend {
+                        WorkspaceBackendKind::Local => self.connection = ConnectionState::Local,
+                        WorkspaceBackendKind::Notes => {
+                            self.connection = ConnectionState::Connected;
+                            if let Some(s) = store {
+                                let _ = self.cmd_tx.send(ActorCmd::AttachWorkspace {
+                                    work_dir: workspace.work_dir.clone(),
+                                    store: s,
+                                });
+                            }
+                            if matches!(self.modal, Modal::Reconnect) {
+                                self.modal = Modal::None;
+                            }
+                        }
+                    }
+                    self.entries.push(ChatEntry::System(format!(
+                        "Workspace '{}' active (dir: {}, store: {}, {} markdown files).",
+                        workspace.config.name,
+                        self.active_work_dir_display(),
+                        self.store_label,
+                        self.markdown_files.len()
+                    )));
+                }
+                Err(err) => {
+                    self.connection = match &err {
+                        StoreError::Unauthorized(m) => ConnectionState::AuthRequired(m.clone()),
+                        other => ConnectionState::Disconnected(other.to_string()),
+                    };
+                    if workspace.config.backend == WorkspaceBackendKind::Notes {
+                        self.modal = Modal::Reconnect;
+                    }
+                    self.entries.push(ChatEntry::System(format!(
+                        "Failed to connect workspace '{}': {}",
+                        workspace.config.name, err
+                    )));
+                }
+            },
+            AppMsg::FilesRefreshed(Ok(files)) => {
+                self.markdown_files = files.clone();
+                if let Modal::Files(ref mut fm) = self.modal {
+                    fm.files = files;
+                    if fm.selected >= fm.files.len() {
+                        fm.selected = fm.files.len().saturating_sub(1);
+                    }
+                }
+            }
+            AppMsg::FilesRefreshed(Err(err)) => {
+                if err.is_connection_error() {
+                    self.connection = match &err {
+                        StoreError::Unauthorized(m) => ConnectionState::AuthRequired(m.clone()),
+                        other => ConnectionState::Disconnected(other.to_string()),
+                    };
+                    self.modal = Modal::Reconnect;
+                }
+                self.entries
+                    .push(ChatEntry::System(format!("File refresh error: {}", err)));
+            }
+            AppMsg::EditorResult(Ok(msg)) => {
+                self.entries.push(ChatEntry::System(msg));
+            }
+            AppMsg::EditorResult(Err(err)) => {
+                self.entries
+                    .push(ChatEntry::System(format!("Editor error: {}", err)));
+            }
+            AppMsg::ModelsLoaded(Ok(models)) => {
+                self.available_models = models.clone();
+                if let Modal::ModelPicker(ref mut mp) = self.modal {
+                    mp.loading = false;
+                    mp.error = None;
+                    mp.models = models;
+                    let filtered_len = mp.filtered().len();
+                    if mp.filter.is_empty() {
+                        mp.selected = mp
+                            .models
+                            .iter()
+                            .position(|m| m.id == self.active_model)
+                            .unwrap_or(0);
+                    } else if mp.selected >= filtered_len {
+                        mp.selected = filtered_len.saturating_sub(1);
+                    }
+                }
+            }
+            AppMsg::ModelsLoaded(Err(err)) => {
+                if let Modal::ModelPicker(ref mut mp) = self.modal {
+                    mp.loading = false;
+                    mp.error = Some(err);
+                } else {
+                    self.entries
+                        .push(ChatEntry::System(format!("Failed to list models: {}", err)));
+                }
+            }
+            AppMsg::TurnMetrics(meta) => {
+                if !self.running {
+                    return;
+                }
+                self.usage.apply_turn(&meta);
+                if let Some(ChatEntry::Assistant { meta: slot, .. }) = self
+                    .entries
+                    .iter_mut()
+                    .rev()
+                    .find(|e| matches!(e, ChatEntry::Assistant { .. }))
+                {
+                    *slot = Some(meta);
+                }
+            }
+            AppMsg::AgentFinished => {
+                self.running = false;
+                self.persist_history();
+            }
+            AppMsg::SystemNotice(text) => {
+                self.entries.push(ChatEntry::System(text));
+            }
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> UiAction {
+        // Handle active modal first
+        if !matches!(self.modal, Modal::None) {
+            return self.handle_modal_key(key);
+        }
+
+        // Global shortcuts
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('c') => {
+                    if self.running {
+                        self.cancel_running_turn();
+                        return UiAction::None;
+                    }
+                    if let Some(prev) = self.last_ctrl_c {
+                        if prev.elapsed() < std::time::Duration::from_secs(2) {
+                            self.should_quit = true;
+                            return UiAction::Quit;
+                        }
+                    }
+                    self.last_ctrl_c = Some(std::time::Instant::now());
+                    self.entries.push(ChatEntry::System(
+                        "Press Ctrl+C again within 2s to quit.".to_string(),
+                    ));
+                    return UiAction::None;
+                }
+                KeyCode::Char('w') => {
+                    self.open_workspace_modal();
+                    return UiAction::None;
+                }
+                KeyCode::Char('f') => {
+                    self.open_files_modal();
+                    return UiAction::None;
+                }
+                KeyCode::Char('r') => {
+                    self.reconnect();
+                    return UiAction::None;
+                }
+                KeyCode::Char('a') => {
+                    self.cursor = 0;
+                    return UiAction::None;
+                }
+                KeyCode::Char('e') => {
+                    self.cursor = self.input.len();
+                    return UiAction::None;
+                }
+                KeyCode::Char('b') => {
+                    self.cursor = prev_char_boundary(&self.input, self.cursor);
+                    return UiAction::None;
+                }
+                KeyCode::Char('h') => {
+                    if self.cursor > 0 {
+                        let prev = prev_char_boundary(&self.input, self.cursor);
+                        self.input.remove(prev);
+                        self.cursor = prev;
+                        self.update_autocomplete();
+                    }
+                    return UiAction::None;
+                }
+                KeyCode::Char('d') => {
+                    if self.cursor < self.input.len() {
+                        self.input.remove(self.cursor);
+                        self.update_autocomplete();
+                    }
+                    return UiAction::None;
+                }
+                KeyCode::Char('u') => {
+                    if self.cursor > 0 {
+                        self.kill_buffer = self.input[..self.cursor].to_string();
+                        self.input.drain(..self.cursor);
+                        self.cursor = 0;
+                        self.update_autocomplete();
+                    }
+                    return UiAction::None;
+                }
+                KeyCode::Char('k') => {
+                    if self.cursor < self.input.len() {
+                        self.kill_buffer = self.input[self.cursor..].to_string();
+                        self.input.truncate(self.cursor);
+                        self.update_autocomplete();
+                    }
+                    return UiAction::None;
+                }
+                KeyCode::Char('y') => {
+                    if !self.kill_buffer.is_empty() {
+                        let text = self.kill_buffer.clone();
+                        self.input.insert_str(self.cursor, &text);
+                        self.cursor += text.len();
+                        self.update_autocomplete();
+                    }
+                    return UiAction::None;
+                }
+                KeyCode::Left => {
+                    self.cursor = prev_word_boundary(&self.input, self.cursor);
+                    return UiAction::None;
+                }
+                KeyCode::Right => {
+                    self.cursor = next_word_boundary(&self.input, self.cursor);
+                    return UiAction::None;
+                }
+                _ => {}
+            }
+        }
+
+        // Alt/Meta word-editing shortcuts
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            match key.code {
+                KeyCode::Char('b') => {
+                    self.cursor = prev_word_boundary(&self.input, self.cursor);
+                    return UiAction::None;
+                }
+                KeyCode::Char('f') => {
+                    self.cursor = next_word_boundary(&self.input, self.cursor);
+                    return UiAction::None;
+                }
+                KeyCode::Backspace => {
+                    let start = prev_word_boundary(&self.input, self.cursor);
+                    if start < self.cursor {
+                        self.kill_buffer = self.input[start..self.cursor].to_string();
+                        self.input.drain(start..self.cursor);
+                        self.cursor = start;
+                        self.update_autocomplete();
+                    }
+                    return UiAction::None;
+                }
+                KeyCode::Char('d') => {
+                    let end = next_word_boundary(&self.input, self.cursor);
+                    if end > self.cursor {
+                        self.kill_buffer = self.input[self.cursor..end].to_string();
+                        self.input.drain(self.cursor..end);
+                        self.update_autocomplete();
+                    }
+                    return UiAction::None;
+                }
+                _ => {}
+            }
+        }
+
+        // Autocomplete navigation
+        if self.autocomplete.is_some() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.autocomplete = None;
+                    return UiAction::None;
+                }
+                KeyCode::Down => {
+                    if let Some(ref mut ac) = self.autocomplete {
+                        if !ac.items.is_empty() {
+                            ac.selected = (ac.selected + 1) % ac.items.len();
+                        }
+                    }
+                    return UiAction::None;
+                }
+                KeyCode::Up => {
+                    if let Some(ref mut ac) = self.autocomplete {
+                        if !ac.items.is_empty() {
+                            ac.selected = if ac.selected == 0 {
+                                ac.items.len() - 1
+                            } else {
+                                ac.selected - 1
+                            };
+                        }
+                    }
+                    return UiAction::None;
+                }
+                KeyCode::Tab | KeyCode::Enter => {
+                    self.accept_autocomplete();
+                    return UiAction::None;
+                }
+                _ => {}
+            }
+        }
+
+        match key.code {
+            KeyCode::Char('?') if self.input.is_empty() => {
+                self.modal = Modal::Help(0);
+            }
+            KeyCode::PageUp => {
+                self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(5);
+            }
+            KeyCode::PageDown => {
+                self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(5);
+            }
+            KeyCode::Up => {
+                if !self.history.is_empty() {
+                    let idx = match self.history_idx {
+                        None => self.history.len() - 1,
+                        Some(0) => 0,
+                        Some(i) => i - 1,
+                    };
+                    self.history_idx = Some(idx);
+                    self.input = self.history[idx].clone();
+                    self.cursor = self.input.len();
+                }
+            }
+            KeyCode::Down => {
+                if let Some(idx) = self.history_idx {
+                    if idx + 1 < self.history.len() {
+                        self.history_idx = Some(idx + 1);
+                        self.input = self.history[idx + 1].clone();
+                    } else {
+                        self.history_idx = None;
+                        self.input.clear();
+                    }
+                    self.cursor = self.input.len();
+                }
+            }
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.input.insert(self.cursor, '\n');
+                self.cursor += 1;
+                self.update_autocomplete();
+            }
+            KeyCode::Enter => {
+                return self.submit_input();
+            }
+            KeyCode::Backspace => {
+                if self.cursor > 0 {
+                    let prev = self.input[..self.cursor]
+                        .char_indices()
+                        .last()
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    self.input.remove(prev);
+                    self.cursor = prev;
+                    self.update_autocomplete();
+                }
+            }
+            KeyCode::Delete => {
+                if self.cursor < self.input.len() {
+                    self.input.remove(self.cursor);
+                    self.update_autocomplete();
+                }
+            }
+            KeyCode::Home => {
+                if self.input.is_empty() {
+                    // Clamped to exact `max_scroll` on the next draw.
+                    self.scroll_from_bottom = u16::MAX;
+                } else {
+                    self.cursor = 0;
+                }
+            }
+            KeyCode::End => {
+                if self.input.is_empty() {
+                    self.scroll_from_bottom = 0;
+                } else {
+                    self.cursor = self.input.len();
+                }
+            }
+            KeyCode::Left => {
+                if self.cursor > 0 {
+                    self.cursor = self.input[..self.cursor]
+                        .char_indices()
+                        .last()
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                }
+            }
+            KeyCode::Right => {
+                if self.cursor < self.input.len() {
+                    let ch = self.input[self.cursor..].chars().next().unwrap();
+                    self.cursor += ch.len_utf8();
+                }
+            }
+            KeyCode::Char(c) => {
+                self.input.insert(self.cursor, c);
+                self.cursor += c.len_utf8();
+                self.update_autocomplete();
+            }
+            _ => {}
+        }
+        UiAction::None
+    }
+
+    fn handle_modal_key(&mut self, key: KeyEvent) -> UiAction {
+        let modal = std::mem::replace(&mut self.modal, Modal::None);
+        match modal {
+            Modal::Help(mut scroll) => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter | KeyCode::Char('?') => {}
+                KeyCode::Down | KeyCode::Char('j') => {
+                    scroll = scroll.saturating_add(1);
+                    self.modal = Modal::Help(scroll);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    scroll = scroll.saturating_sub(1);
+                    self.modal = Modal::Help(scroll);
+                }
+                KeyCode::PageDown => {
+                    scroll = scroll.saturating_add(8);
+                    self.modal = Modal::Help(scroll);
+                }
+                KeyCode::PageUp => {
+                    scroll = scroll.saturating_sub(8);
+                    self.modal = Modal::Help(scroll);
+                }
+                KeyCode::Home => {
+                    self.modal = Modal::Help(0);
+                }
+                KeyCode::End => {
+                    self.modal = Modal::Help(u16::MAX);
+                }
+                _ => self.modal = Modal::Help(scroll),
+            },
+            Modal::Reconnect => match key.code {
+                KeyCode::Char('r') | KeyCode::Char('R') => self.reconnect(),
+                KeyCode::Char('w') | KeyCode::Char('W') => self.open_workspace_modal(),
+                KeyCode::Char('l') | KeyCode::Char('L') => {
+                    let url = self
+                        .workspace
+                        .as_ref()
+                        .and_then(|w| w.config.notes.as_ref())
+                        .map(|n| n.url.clone())
+                        .unwrap_or_else(|| "http://localhost:9527".to_string());
+                    self.entries.push(ChatEntry::System(format!(
+                        "Run `rune tui login --notes-url {}` in another terminal, then press [r] to reconnect.",
+                        url
+                    )));
+                    self.modal = Modal::Reconnect;
+                }
+                KeyCode::Char('q') | KeyCode::Char('Q') => {
+                    self.should_quit = true;
+                    return UiAction::Quit;
+                }
+                _ => self.modal = Modal::Reconnect,
+            },
+            Modal::Approval(pending) => {
+                if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                    let _ = pending.responder.send(ApprovalDecision::Deny);
+                    self.cancel_running_turn();
+                    return UiAction::None;
+                }
+                let decision = match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => Some(ApprovalDecision::AllowOnce),
+                    KeyCode::Char('a') | KeyCode::Char('A') => Some(ApprovalDecision::AllowAlways),
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                        Some(ApprovalDecision::Deny)
+                    }
+                    _ => None,
+                };
+                if let Some(d) = decision {
+                    let _ = pending.responder.send(d);
+                } else {
+                    self.modal = Modal::Approval(pending);
+                }
+            }
+            Modal::Files(mut fm) => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {}
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if !fm.files.is_empty() {
+                        fm.selected = (fm.selected + 1) % fm.files.len();
+                    }
+                    self.modal = Modal::Files(fm);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if !fm.files.is_empty() {
+                        fm.selected = if fm.selected == 0 {
+                            fm.files.len() - 1
+                        } else {
+                            fm.selected - 1
+                        };
+                    }
+                    self.modal = Modal::Files(fm);
+                }
+                KeyCode::Enter => {
+                    if let Some(f) = fm.files.get(fm.selected) {
+                        let ref_text = format!("@note:{} ", f);
+                        self.input.insert_str(self.cursor, &ref_text);
+                        self.cursor += ref_text.len();
+                    }
+                }
+                KeyCode::Char('e') => {
+                    if let Some(f) = fm.files.get(fm.selected).cloned() {
+                        return UiAction::OpenEditor { filename: f };
+                    }
+                }
+                _ => self.modal = Modal::Files(fm),
+            },
+            Modal::ModelPicker(mut mp) => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Down => {
+                    let len = mp.filtered().len();
+                    if len > 0 {
+                        mp.selected = (mp.selected + 1) % len;
+                    }
+                    self.modal = Modal::ModelPicker(mp);
+                }
+                KeyCode::Up => {
+                    let len = mp.filtered().len();
+                    if len > 0 {
+                        mp.selected = if mp.selected == 0 {
+                            len - 1
+                        } else {
+                            mp.selected - 1
+                        };
+                    }
+                    self.modal = Modal::ModelPicker(mp);
+                }
+                KeyCode::PageDown => {
+                    let len = mp.filtered().len();
+                    if len > 0 {
+                        mp.selected = (mp.selected + 10).min(len - 1);
+                    }
+                    self.modal = Modal::ModelPicker(mp);
+                }
+                KeyCode::PageUp => {
+                    let len = mp.filtered().len();
+                    if len > 0 {
+                        mp.selected = mp.selected.saturating_sub(10);
+                    }
+                    self.modal = Modal::ModelPicker(mp);
+                }
+                KeyCode::Home => {
+                    mp.selected = 0;
+                    self.modal = Modal::ModelPicker(mp);
+                }
+                KeyCode::End => {
+                    let len = mp.filtered().len();
+                    if len > 0 {
+                        mp.selected = len - 1;
+                    }
+                    self.modal = Modal::ModelPicker(mp);
+                }
+                KeyCode::Enter => {
+                    if let Some(m) = mp.filtered().get(mp.selected).map(|m| (*m).clone()) {
+                        self.active_model = m.id.clone();
+                        let cw = m.context_window.map(|v| v as usize);
+                        let _ = self.cmd_tx.send(ActorCmd::SetModel {
+                            model: m.id.clone(),
+                            context_window: cw,
+                        });
+                        self.entries
+                            .push(ChatEntry::System(format!("Model set to '{}'", m.id)));
+                    } else {
+                        self.modal = Modal::ModelPicker(mp);
+                    }
+                }
+                KeyCode::Backspace => {
+                    mp.filter.pop();
+                    mp.selected = 0;
+                    self.modal = Modal::ModelPicker(mp);
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    mp.filter.push(c);
+                    mp.selected = 0;
+                    self.modal = Modal::ModelPicker(mp);
+                }
+                _ => self.modal = Modal::ModelPicker(mp),
+            },
+            Modal::ThinkingPicker(mut tp) => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {}
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if !tp.levels.is_empty() {
+                        tp.selected = (tp.selected + 1) % tp.levels.len();
+                    }
+                    self.modal = Modal::ThinkingPicker(tp);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if !tp.levels.is_empty() {
+                        tp.selected = if tp.selected == 0 {
+                            tp.levels.len() - 1
+                        } else {
+                            tp.selected - 1
+                        };
+                    }
+                    self.modal = Modal::ThinkingPicker(tp);
+                }
+                KeyCode::Enter => {
+                    if let Some(level) = tp.levels.get(tp.selected).cloned() {
+                        self.thinking_level = level.clone();
+                        let _ = self.cmd_tx.send(ActorCmd::SetThinking(level.clone()));
+                        self.entries
+                            .push(ChatEntry::System(format!("Thinking set to '{}'", level)));
+                    }
+                }
+                _ => self.modal = Modal::ThinkingPicker(tp),
+            },
+            Modal::WorkspaceManager(mut wm) => match wm.mode {
+                WsModalMode::List => match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {}
+                    KeyCode::Char('n') => {
+                        wm.load_for_new(&self.cwd);
+                        self.modal = Modal::WorkspaceManager(wm);
+                    }
+                    KeyCode::Char('e') => {
+                        if let Some(entry) = wm.workspaces.get(wm.selected).cloned() {
+                            wm.load_for_edit(&entry);
+                        }
+                        self.modal = Modal::WorkspaceManager(wm);
+                    }
+                    KeyCode::Char('d') | KeyCode::Delete => {
+                        if let Some(entry) = wm.workspaces.get(wm.selected) {
+                            wm.mode = WsModalMode::ConfirmDelete {
+                                name: entry.config.name.clone(),
+                                source: entry.source.clone(),
+                            };
+                            wm.error = None;
+                        }
+                        self.modal = Modal::WorkspaceManager(wm);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if !wm.workspaces.is_empty() {
+                            wm.selected = (wm.selected + 1) % wm.workspaces.len();
+                        }
+                        self.modal = Modal::WorkspaceManager(wm);
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if !wm.workspaces.is_empty() {
+                            wm.selected = if wm.selected == 0 {
+                                wm.workspaces.len() - 1
+                            } else {
+                                wm.selected - 1
+                            };
+                        }
+                        self.modal = Modal::WorkspaceManager(wm);
+                    }
+                    KeyCode::Enter => {
+                        if let Some(entry) = wm.workspaces.get(wm.selected).cloned() {
+                            let cfg = entry.config;
+                            let base_dir = match &entry.source {
+                                WorkspaceSource::ProjectFile(p) => {
+                                    p.parent().and_then(|d| d.parent()).map(|d| d.to_path_buf())
+                                }
+                                _ => None,
+                            };
+                            let work_dir = cfg
+                                .work_dir
+                                .as_deref()
+                                .map(expand_tilde)
+                                .unwrap_or_else(|| {
+                                    base_dir
+                                        .clone()
+                                        .unwrap_or_else(|| default_global_work_dir(&cfg.name))
+                                });
+                            let local_notes_dir = if cfg.backend == WorkspaceBackendKind::Local {
+                                Some(
+                                    cfg.local
+                                        .as_ref()
+                                        .map(|l| {
+                                            let p = expand_tilde(&l.path);
+                                            if p.is_absolute() {
+                                                p
+                                            } else {
+                                                work_dir.join(p)
+                                            }
+                                        })
+                                        .unwrap_or_else(|| {
+                                            if base_dir.is_some() {
+                                                work_dir.join(".rune").join("notes")
+                                            } else {
+                                                default_global_notes_dir(&cfg.name)
+                                            }
+                                        }),
+                                )
+                            } else {
+                                None
+                            };
+                            let resolved = ResolvedWorkspace {
+                                config: cfg,
+                                source: entry.source,
+                                work_dir,
+                                local_notes_dir,
+                            };
+                            self.activate_workspace(resolved);
+                        }
+                    }
+                    _ => self.modal = Modal::WorkspaceManager(wm),
+                },
+                WsModalMode::Create => match key.code {
+                    KeyCode::Esc => {
+                        if !wm.workspaces.is_empty() {
+                            wm.mode = WsModalMode::List;
+                            wm.editing_original = None;
+                            wm.error = None;
+                            self.modal = Modal::WorkspaceManager(wm);
+                        }
+                    }
+                    KeyCode::Tab | KeyCode::Down => {
+                        wm.active_field = wm.active_field.next(wm.backend);
+                        wm.reset_cursor_to_end();
+                        self.modal = Modal::WorkspaceManager(wm);
+                    }
+                    KeyCode::BackTab | KeyCode::Up => {
+                        wm.active_field = wm.active_field.prev(wm.backend);
+                        wm.reset_cursor_to_end();
+                        self.modal = Modal::WorkspaceManager(wm);
+                    }
+                    KeyCode::Left => {
+                        wm.move_left();
+                        self.modal = Modal::WorkspaceManager(wm);
+                    }
+                    KeyCode::Right => {
+                        wm.move_right();
+                        self.modal = Modal::WorkspaceManager(wm);
+                    }
+                    KeyCode::Home => {
+                        wm.move_home();
+                        self.modal = Modal::WorkspaceManager(wm);
+                    }
+                    KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        wm.move_home();
+                        self.modal = Modal::WorkspaceManager(wm);
+                    }
+                    KeyCode::End => {
+                        wm.move_end();
+                        self.modal = Modal::WorkspaceManager(wm);
+                    }
+                    KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        wm.move_end();
+                        self.modal = Modal::WorkspaceManager(wm);
+                    }
+                    KeyCode::Delete => {
+                        wm.delete_forward();
+                        self.modal = Modal::WorkspaceManager(wm);
+                    }
+                    KeyCode::Char(' ')
+                        if matches!(
+                            wm.active_field,
+                            CreateField::Backend | CreateField::SaveTarget
+                        ) =>
+                    {
+                        match wm.active_field {
+                            CreateField::Backend => {
+                                wm.backend = match wm.backend {
+                                    WorkspaceBackendKind::Notes => WorkspaceBackendKind::Local,
+                                    WorkspaceBackendKind::Local => WorkspaceBackendKind::Notes,
+                                };
+                            }
+                            CreateField::SaveTarget => {
+                                wm.save_target = match wm.save_target {
+                                    SaveTarget::Project => SaveTarget::Global,
+                                    SaveTarget::Global => SaveTarget::Project,
+                                };
+                            }
+                            _ => {}
+                        }
+                        self.modal = Modal::WorkspaceManager(wm);
+                    }
+                    KeyCode::Enter => {
+                        if let Err(err) = self.commit_new_workspace(&wm) {
+                            wm.error = Some(err);
+                            self.modal = Modal::WorkspaceManager(wm);
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        wm.backspace();
+                        self.modal = Modal::WorkspaceManager(wm);
+                    }
+                    KeyCode::Char(c) => {
+                        wm.insert_char(c);
+                        self.modal = Modal::WorkspaceManager(wm);
+                    }
+                    _ => self.modal = Modal::WorkspaceManager(wm),
+                },
+                WsModalMode::ConfirmDelete { name, source } => match key.code {
+                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                        wm.mode = WsModalMode::List;
+                        wm.error = None;
+                        self.modal = Modal::WorkspaceManager(wm);
+                    }
+                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                        wm.mode = WsModalMode::List;
+                        self.delete_workspace_entry(wm, &name, &source);
+                    }
+                    _ => {
+                        wm.mode = WsModalMode::ConfirmDelete { name, source };
+                        self.modal = Modal::WorkspaceManager(wm);
+                    }
+                },
+            },
+            Modal::None => {}
+        }
+        UiAction::None
+    }
+
+    fn delete_workspace_entry(
+        &mut self,
+        mut wm: WorkspaceModalState,
+        name: &str,
+        source: &WorkspaceSource,
+    ) {
+        let notice = match source {
+            WorkspaceSource::ProjectFile(pf) => {
+                if let Err(err) = std::fs::remove_file(pf) {
+                    wm.error = Some(format!("Failed to delete '{}': {}", pf.display(), err));
+                    wm.mode = WsModalMode::List;
+                    self.modal = Modal::WorkspaceManager(wm);
+                    return;
+                }
+                format!("Deleted project workspace '{}' ({}).", name, pf.display())
+            }
+            WorkspaceSource::GlobalRegistry { path, .. } => {
+                if let Err(err) = remove_global_workspace(path, name) {
+                    wm.error = Some(err);
+                    wm.mode = WsModalMode::List;
+                    self.modal = Modal::WorkspaceManager(wm);
+                    return;
+                }
+                format!("Removed global workspace '{}'.", name)
+            }
+            WorkspaceSource::Cli => format!("Closed workspace '{}'.", name),
+        };
+        if self
+            .workspace
+            .as_ref()
+            .map(|w| w.config.name == name && &w.source == source)
+            .unwrap_or(false)
+        {
+            self.workspace = None;
+            self.history_path = None;
+            self.usage = SessionUsage::default();
+            self.store_label = "none".to_string();
+            self.connection = ConnectionState::Unconfigured;
+            self.markdown_files.clear();
+        }
+        wm.workspaces =
+            WorkspaceModalState::collect_entries(&self.global_workspaces_path, &self.cwd);
+        if wm.selected >= wm.workspaces.len() {
+            wm.selected = wm.workspaces.len().saturating_sub(1);
+        }
+        wm.mode = if wm.workspaces.is_empty() {
+            WsModalMode::Create
+        } else {
+            WsModalMode::List
+        };
+        self.entries.push(ChatEntry::System(notice));
+        self.modal = Modal::WorkspaceManager(wm);
+    }
+
+    fn commit_new_workspace(&mut self, wm: &WorkspaceModalState) -> Result<(), String> {
+        let name = wm.name.trim().to_string();
+        if name.is_empty() {
+            return Err("Workspace name is required".to_string());
+        }
+        let work_dir_path = if wm.work_dir.trim().is_empty() {
+            self.cwd.clone()
+        } else {
+            expand_tilde(wm.work_dir.trim())
+        };
+
+        let (notes, local, local_notes_dir) = match wm.backend {
+            WorkspaceBackendKind::Notes => {
+                let url = wm.notes_url.trim().trim_end_matches('/').to_string();
+                let nb = wm.notebook.trim().to_string();
+                if url.is_empty() || nb.is_empty() {
+                    return Err("Both Server URL and Notebook name are required".to_string());
+                }
+                (Some(NotesBinding { url, notebook: nb }), None, None)
+            }
+            WorkspaceBackendKind::Local => {
+                let raw = if wm.local_path.trim().is_empty() {
+                    ".rune/notes".to_string()
+                } else {
+                    wm.local_path.trim().to_string()
+                };
+                let expanded = expand_tilde(&raw);
+                let resolved_notes = if expanded.is_absolute() {
+                    expanded
+                } else {
+                    work_dir_path.join(expanded)
+                };
+                (None, Some(LocalBinding { path: raw }), Some(resolved_notes))
+            }
+        };
+
+        let (config, source) = match wm.save_target {
+            SaveTarget::Project => {
+                let project_cfg = WorkspaceConfig {
+                    name,
+                    work_dir: None, // keep project `.rune/workspace.toml` portable across machines
+                    backend: wm.backend,
+                    notes,
+                    local,
+                };
+                let p = save_project_workspace(&work_dir_path, &project_cfg)?;
+                (project_cfg, WorkspaceSource::ProjectFile(p))
+            }
+            SaveTarget::Global => {
+                let global_cfg = WorkspaceConfig {
+                    name: name.clone(),
+                    work_dir: Some(work_dir_path.to_string_lossy().to_string()),
+                    backend: wm.backend,
+                    notes,
+                    local,
+                };
+                upsert_global_workspace(&self.global_workspaces_path, global_cfg.clone(), true)?;
+                (
+                    global_cfg,
+                    WorkspaceSource::GlobalRegistry {
+                        name,
+                        path: self.global_workspaces_path.clone(),
+                    },
+                )
+            }
+        };
+
+        // If editing an existing workspace and its identity/storage location changed,
+        // clean up the old entry so we never leave stale duplicates behind.
+        if let Some((ref old_name, ref old_source)) = wm.editing_original {
+            if old_source != &source {
+                match old_source {
+                    WorkspaceSource::ProjectFile(old_pf) => {
+                        let _ = std::fs::remove_file(old_pf);
+                    }
+                    WorkspaceSource::GlobalRegistry { path, .. } => {
+                        let _ = remove_global_workspace(path, old_name);
+                    }
+                    WorkspaceSource::Cli => {}
+                }
+            }
+        }
+
+        let resolved = ResolvedWorkspace {
+            config,
+            source,
+            work_dir: work_dir_path,
+            local_notes_dir,
+        };
+        self.activate_workspace(resolved);
+        Ok(())
+    }
+
+    fn submit_input(&mut self) -> UiAction {
+        let text = self.input.trim().to_string();
+        if text.is_empty() {
+            return UiAction::None;
+        }
+        self.history.push(text.clone());
+        self.history_idx = None;
+        self.input.clear();
+        self.cursor = 0;
+        self.autocomplete = None;
+
+        if text.starts_with('/') {
+            let mut parts = text.splitn(2, ' ');
+            let cmd = parts.next().unwrap_or("");
+            let arg = parts.next().unwrap_or("").trim();
+            match cmd {
+                "/ws" | "/workspace" => self.open_workspace_modal(),
+                "/files" => self.open_files_modal(),
+                "/reconnect" => self.reconnect(),
+                "/login" => {
+                    let url = self
+                        .workspace
+                        .as_ref()
+                        .and_then(|w| w.config.notes.as_ref())
+                        .map(|n| n.url.clone())
+                        .unwrap_or_else(|| "http://localhost:9527".to_string());
+                    self.entries.push(ChatEntry::System(format!(
+                        "Authenticate with: rune tui login --notes-url {}",
+                        url
+                    )));
+                }
+                "/model" if !arg.is_empty() => {
+                    self.active_model = arg.to_string();
+                    let cw = self
+                        .available_models
+                        .iter()
+                        .find(|m| m.id == arg)
+                        .and_then(|m| m.context_window.map(|v| v as usize));
+                    let _ = self.cmd_tx.send(ActorCmd::SetModel {
+                        model: arg.to_string(),
+                        context_window: cw,
+                    });
+                    self.entries
+                        .push(ChatEntry::System(format!("Model set to '{}'", arg)));
+                }
+                "/model" => self.open_model_picker(),
+                "/thinking" if !arg.is_empty() => {
+                    self.thinking_level = arg.to_string();
+                    let _ = self.cmd_tx.send(ActorCmd::SetThinking(arg.to_string()));
+                    self.entries
+                        .push(ChatEntry::System(format!("Thinking set to '{}'", arg)));
+                }
+                "/thinking" => self.open_thinking_picker(),
+                "/policy" => {
+                    self.entries.push(ChatEntry::System(format!(
+                        "Policy mode: {} (store: {})",
+                        self.policy_mode, self.store_label
+                    )));
+                }
+                "/clear" => {
+                    self.entries.clear();
+                    self.usage = SessionUsage::default();
+                    self.scroll_from_bottom = 0;
+                    if let Some(ref path) = self.history_path {
+                        clear_history_file(path);
+                    }
+                    let _ = self.cmd_tx.send(ActorCmd::ClearHistory);
+                }
+                "/help" => self.modal = Modal::Help(0),
+                "/quit" | "/exit" => {
+                    self.should_quit = true;
+                    return UiAction::Quit;
+                }
+                other => self
+                    .entries
+                    .push(ChatEntry::System(format!("Unknown command: {}", other))),
+            }
+            return UiAction::None;
+        }
+
+        if self.running {
+            self.entries.push(ChatEntry::System(
+                "Agent is still running the previous turn.".to_string(),
+            ));
+            return UiAction::None;
+        }
+
+        self.entries.push(ChatEntry::User(text.clone()));
+        self.running = true;
+        self.scroll_from_bottom = 0;
+        let _ = self.cmd_tx.send(ActorCmd::SendPrompt(text));
+        UiAction::None
+    }
+
+    fn update_autocomplete(&mut self) {
+        let before = &self.input[..self.cursor];
+        let token_start = before
+            .rfind(|c: char| c.is_whitespace())
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let token = &before[token_start..];
+        let mut chars = token.chars();
+        let Some(trigger) = chars.next() else {
+            self.autocomplete = None;
+            return;
+        };
+        let query = chars.as_str().to_lowercase();
+
+        let items: Vec<(String, String)> = match trigger {
+            '/' if token_start == 0 => SLASH_COMMANDS
+                .iter()
+                .filter(|(cmd, _)| cmd[1..].to_lowercase().starts_with(&query))
+                .map(|(cmd, desc)| (format!("{} ", cmd), format!("{} — {}", cmd, desc)))
+                .collect(),
+            '+' => self
+                .skills
+                .iter()
+                .filter(|s| s.to_lowercase().contains(&query))
+                .map(|s| (format!("+{} ", s), format!("+{}", s)))
+                .collect(),
+            '@' => {
+                let mut out: Vec<(String, String)> = self
+                    .markdown_files
+                    .iter()
+                    .filter(|f| {
+                        f.to_lowercase().contains(&query)
+                            || format!("note:{}", f).to_lowercase().contains(&query)
+                    })
+                    .take(8)
+                    .map(|f| (format!("@note:{} ", f), format!("@note:{} (workspace)", f)))
+                    .collect();
+                for lf in &self.local_files {
+                    if lf.to_lowercase().contains(&query) {
+                        out.push((format!("@{} ", lf), format!("@{}", lf)));
+                    }
+                    if out.len() >= 14 {
+                        break;
+                    }
+                }
+                out
+            }
+            _ => Vec::new(),
+        };
+
+        if items.is_empty() {
+            self.autocomplete = None;
+        } else {
+            self.autocomplete = Some(AutocompleteState {
+                trigger,
+                query,
+                items,
+                selected: 0,
+            });
+        }
+    }
+
+    fn accept_autocomplete(&mut self) {
+        let Some(ac) = self.autocomplete.take() else {
+            return;
+        };
+        let Some((insert, _)) = ac.items.get(ac.selected) else {
+            return;
+        };
+        let before = &self.input[..self.cursor];
+        let token_start = before
+            .rfind(|c: char| c.is_whitespace())
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let tail = self.input[self.cursor..].to_string();
+        self.input.truncate(token_start);
+        self.input.push_str(insert);
+        self.cursor = self.input.len();
+        self.input.push_str(&tail);
+    }
+}
+
+fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    let clamped = idx.min(s.len());
+    s[..clamped]
+        .char_indices()
+        .last()
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+fn prev_word_boundary(s: &str, idx: usize) -> usize {
+    let mut pos = idx.min(s.len());
+    while pos > 0 {
+        let prev = prev_char_boundary(s, pos);
+        let ch = s[prev..pos].chars().next().unwrap_or(' ');
+        if !ch.is_whitespace() {
+            break;
+        }
+        pos = prev;
+    }
+    while pos > 0 {
+        let prev = prev_char_boundary(s, pos);
+        let ch = s[prev..pos].chars().next().unwrap_or(' ');
+        if ch.is_whitespace() {
+            break;
+        }
+        pos = prev;
+    }
+    pos
+}
+
+fn next_word_boundary(s: &str, idx: usize) -> usize {
+    let mut pos = idx.min(s.len());
+    while pos < s.len() {
+        let ch = s[pos..].chars().next().unwrap_or(' ');
+        if !ch.is_whitespace() {
+            break;
+        }
+        pos += ch.len_utf8();
+    }
+    while pos < s.len() {
+        let ch = s[pos..].chars().next().unwrap_or(' ');
+        if ch.is_whitespace() {
+            break;
+        }
+        pos += ch.len_utf8();
+    }
+    pos
+}
+
+fn scan_local_files(root: &PathBuf) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return out;
+    };
+    for entry in rd.flatten().take(128) {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if entry.path().is_dir() {
+            out.push(format!("{}/", name));
+        } else {
+            out.push(name);
+        }
+    }
+    out.sort();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_app() -> (
+        App,
+        tempfile::TempDir,
+        mpsc::UnboundedReceiver<ActorCmd>,
+        mpsc::UnboundedReceiver<AppMsg>,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (msg_tx, msg_rx) = mpsc::unbounded_channel();
+        let mut app = App::new(
+            tmp.path().to_path_buf(),
+            "test-model".to_string(),
+            "low".to_string(),
+            "confirm".to_string(),
+            vec!["research".to_string()],
+            cmd_tx,
+            msg_tx,
+        );
+        app.global_workspaces_path = tmp.path().join("workspaces.toml");
+        app.credentials_path = tmp.path().join("tui_credentials.json");
+        (app, tmp, cmd_rx, msg_rx)
+    }
+
+    #[test]
+    fn test_autocomplete_triggers_for_slash_plus_and_at_note() {
+        let (mut app, _tmp, _cmd_rx, _msg_rx) = make_test_app();
+        app.markdown_files = vec!["2026-12-19-plan.md".to_string()];
+
+        for c in "/ws".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert!(app.autocomplete.is_some());
+        assert_eq!(app.autocomplete.as_ref().unwrap().trigger, '/');
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.input, "/ws ");
+
+        for c in "+res".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_eq!(app.autocomplete.as_ref().unwrap().trigger, '+');
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.input, "/ws +research ");
+
+        for c in "@plan".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_eq!(app.autocomplete.as_ref().unwrap().trigger, '@');
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.input, "/ws +research @note:2026-12-19-plan.md ");
+    }
+
+    #[test]
+    fn test_connection_lost_opens_reconnect_modal_without_local_fallback() {
+        let (mut app, _tmp, _cmd_rx, _msg_rx) = make_test_app();
+        app.handle_msg(AppMsg::AgentEvent(AgentEvent::ConnectionLost(
+            StoreError::Unreachable("connection refused".to_string()),
+        )));
+        assert!(matches!(app.connection, ConnectionState::Disconnected(_)));
+        assert!(matches!(app.modal, Modal::Reconnect));
+    }
+
+    #[test]
+    fn test_approval_modal_returns_decision() {
+        let (mut app, _tmp, _cmd_rx, _msg_rx) = make_test_app();
+        let (tx, mut rx) = oneshot::channel();
+        app.handle_msg(AppMsg::ApprovalNeeded {
+            id: "1".to_string(),
+            tool_name: "delete_markdown".to_string(),
+            args: serde_json::json!({"filename": "old.md"}),
+            responder: tx,
+        });
+        assert!(matches!(app.modal, Modal::Approval(_)));
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(rx.try_recv().unwrap(), ApprovalDecision::AllowAlways);
+    }
+
+    #[tokio::test]
+    async fn test_create_workspace_modal_saves_project_only_by_default() {
+        let (mut app, tmp, _cmd_rx, _msg_rx) = make_test_app();
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert!(matches!(
+            app.modal,
+            Modal::WorkspaceManager(WorkspaceModalState {
+                mode: WsModalMode::Create,
+                save_target: SaveTarget::Project,
+                ..
+            })
+        ));
+        // Toggle backend to Notes (Field: Name -> WorkDir -> Backend)
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        if let Modal::WorkspaceManager(ref wm) = app.modal {
+            assert_eq!(wm.backend, WorkspaceBackendKind::Notes);
+        } else {
+            panic!("expected workspace modal");
+        }
+        // Submit creation — Project only, Global file must NOT be created
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(tmp.path().join(".rune").join("workspace.toml").is_file());
+        assert!(!app.global_workspaces_path.exists());
+        assert_eq!(
+            app.workspace.as_ref().unwrap().config.backend,
+            WorkspaceBackendKind::Notes
+        );
+    }
+
+    #[tokio::test]
+    async fn test_create_workspace_modal_saves_global_only_when_toggled() {
+        let (mut app, tmp, _cmd_rx, _msg_rx) = make_test_app();
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        // Move to SaveTarget (Local backend: Name -> WorkDir -> Backend -> LocalPath -> SaveTarget)
+        for _ in 0..4 {
+            app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        if let Modal::WorkspaceManager(ref wm) = app.modal {
+            assert_eq!(wm.active_field, CreateField::SaveTarget);
+            assert_eq!(wm.save_target, SaveTarget::Global);
+        } else {
+            panic!("expected workspace modal");
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.global_workspaces_path.is_file());
+        assert!(!tmp.path().join(".rune").join("workspace.toml").exists());
+        assert!(matches!(
+            app.workspace.as_ref().unwrap().source,
+            WorkspaceSource::GlobalRegistry { .. }
+        ));
+    }
+
+    #[test]
+    fn test_workspace_modal_cursor_editing_and_unicode() {
+        let (mut app, _tmp, _cmd_rx, _msg_rx) = make_test_app();
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+
+        // Clear default name and type CJK + ASCII with mid-string cursor moves
+        app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        if let Modal::WorkspaceManager(ref mut wm) = app.modal {
+            wm.name = "筆記".to_string();
+            wm.reset_cursor_to_end();
+        }
+        // Move left 1 char (before '記') and insert 'A'
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE));
+        if let Modal::WorkspaceManager(ref wm) = app.modal {
+            assert_eq!(wm.name, "筆A記");
+            assert_eq!(wm.active_cursor_clamped(), "筆A".len());
+        } else {
+            panic!("expected workspace modal");
+        }
+
+        // Delete forward removes '記'
+        app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        if let Modal::WorkspaceManager(ref wm) = app.modal {
+            assert_eq!(wm.name, "筆A");
+        }
+
+        // Home + insert 'x' prepends
+        app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        if let Modal::WorkspaceManager(ref wm) = app.modal {
+            assert_eq!(wm.name, "x筆A");
+            assert_eq!(wm.active_cursor_clamped(), 1);
+        }
+
+        // Switching field with Tab resets cursor to end of WorkDir
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        if let Modal::WorkspaceManager(ref wm) = app.modal {
+            assert_eq!(wm.active_field, CreateField::WorkDir);
+            assert_eq!(wm.active_cursor_clamped(), wm.work_dir.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_delete_workspace_modal_confirm_and_cancel() {
+        let (mut app, tmp, _cmd_rx, _msg_rx) = make_test_app();
+        let proj_cfg = WorkspaceConfig {
+            name: "proj-ws".to_string(),
+            work_dir: None,
+            backend: WorkspaceBackendKind::Local,
+            notes: None,
+            local: Some(LocalBinding {
+                path: ".rune/notes".to_string(),
+            }),
+        };
+        let proj_file = save_project_workspace(tmp.path(), &proj_cfg).unwrap();
+        let global_cfg = WorkspaceConfig {
+            name: "global-ws".to_string(),
+            work_dir: Some(tmp.path().join("other").to_string_lossy().to_string()),
+            backend: WorkspaceBackendKind::Local,
+            notes: None,
+            local: Some(LocalBinding {
+                path: ".rune/notes".to_string(),
+            }),
+        };
+        upsert_global_workspace(&app.global_workspaces_path, global_cfg, true).unwrap();
+        app.workspace = Some(ResolvedWorkspace {
+            config: proj_cfg,
+            source: WorkspaceSource::ProjectFile(proj_file.clone()),
+            work_dir: tmp.path().to_path_buf(),
+            local_notes_dir: Some(tmp.path().join(".rune").join("notes")),
+        });
+
+        // First entry is project workspace; press 'd' -> ConfirmDelete
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(matches!(
+            app.modal,
+            Modal::WorkspaceManager(WorkspaceModalState {
+                mode: WsModalMode::ConfirmDelete {
+                    ref name,
+                    source: WorkspaceSource::ProjectFile(_),
+                },
+                ..
+            }) if name == "proj-ws"
+        ));
+
+        // Cancel keeps project file intact
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert!(proj_file.exists());
+
+        // Confirm deletes ONLY project file and clears active workspace
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(!proj_file.exists());
+        assert!(app.workspace.is_none());
+        assert_eq!(app.connection, ConnectionState::Unconfigured);
+        // Global entry still remains
+        assert_eq!(
+            load_global_workspaces(&app.global_workspaces_path)
+                .unwrap()
+                .workspaces
+                .len(),
+            1
+        );
+
+        // Delete remaining global entry -> list becomes empty -> switches to Create
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(load_global_workspaces(&app.global_workspaces_path)
+            .unwrap()
+            .workspaces
+            .is_empty());
+        assert!(matches!(
+            app.modal,
+            Modal::WorkspaceManager(WorkspaceModalState {
+                mode: WsModalMode::Create,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_edit_workspace_rename_and_migrate_target() {
+        let (mut app, tmp, _cmd_rx, _msg_rx) = make_test_app();
+        let proj_cfg = WorkspaceConfig {
+            name: "old-name".to_string(),
+            work_dir: None,
+            backend: WorkspaceBackendKind::Local,
+            notes: None,
+            local: Some(LocalBinding {
+                path: ".rune/notes".to_string(),
+            }),
+        };
+        let proj_file = save_project_workspace(tmp.path(), &proj_cfg).unwrap();
+
+        // Open list -> press 'e' -> verify prefilled fields
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        if let Modal::WorkspaceManager(ref wm) = app.modal {
+            assert_eq!(wm.mode, WsModalMode::Create);
+            assert!(wm.editing_original.is_some());
+            assert_eq!(wm.name, "old-name");
+            assert_eq!(wm.save_target, SaveTarget::Project);
+        } else {
+            panic!("expected workspace modal in edit mode");
+        }
+
+        // Rename to "new-name" and switch SaveTarget from Project -> Global
+        if let Modal::WorkspaceManager(ref mut wm) = app.modal {
+            wm.name = "new-name".to_string();
+            wm.reset_cursor_to_end();
+        }
+        // Local backend: Name -> WorkDir -> Backend -> LocalPath -> SaveTarget (4 Tabs)
+        for _ in 0..4 {
+            app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        // Old project file removed, new global entry created
+        assert!(!proj_file.exists());
+        let global = load_global_workspaces(&app.global_workspaces_path).unwrap();
+        assert_eq!(global.workspaces.len(), 1);
+        assert_eq!(global.workspaces[0].name, "new-name");
+        assert_eq!(app.workspace.as_ref().unwrap().config.name, "new-name");
+
+        // Edit the global entry again to rename it -> must NOT leave stale duplicate
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        if let Modal::WorkspaceManager(ref mut wm) = app.modal {
+            wm.name = "renamed-global".to_string();
+            wm.reset_cursor_to_end();
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let global2 = load_global_workspaces(&app.global_workspaces_path).unwrap();
+        assert_eq!(global2.workspaces.len(), 1);
+        assert_eq!(global2.workspaces[0].name, "renamed-global");
+    }
+
+    #[tokio::test]
+    async fn test_workspace_history_persists_restores_and_clears() {
+        let (mut app1, tmp, _cmd_rx1, _msg_rx1) = make_test_app();
+        let cfg = WorkspaceConfig {
+            name: "hist-ws".to_string(),
+            work_dir: None,
+            backend: WorkspaceBackendKind::Local,
+            notes: None,
+            local: Some(LocalBinding {
+                path: ".rune/notes".to_string(),
+            }),
+        };
+        let proj_file = save_project_workspace(tmp.path(), &cfg).unwrap();
+        let ws = ResolvedWorkspace {
+            config: cfg,
+            source: WorkspaceSource::ProjectFile(proj_file),
+            work_dir: tmp.path().to_path_buf(),
+            local_notes_dir: Some(tmp.path().join(".rune").join("notes")),
+        };
+
+        app1.activate_workspace(ws.clone());
+        app1.history.push("remember this".to_string());
+        app1.history.push("/model test-model".to_string());
+        app1.entries
+            .push(ChatEntry::User("remember this".to_string()));
+        app1.entries.push(ChatEntry::Assistant {
+            content: "got it!".to_string(),
+            meta: None,
+        });
+        app1.running = true;
+        app1.handle_msg(AppMsg::TurnMetrics(TurnMeta {
+            model: "test-model".to_string(),
+            thinking: Some("low".to_string()),
+            tokens_in: 1200,
+            tokens_out: 300,
+            total_tokens: 1500,
+            context_tokens: 900,
+            context_window: 128000,
+            steps: 1,
+            duration_ms: 950,
+        }));
+        app1.handle_msg(AppMsg::AgentFinished);
+        let hpath = tmp.path().join(".rune").join("tui_history.json");
+        assert!(hpath.is_file());
+
+        // Fresh App instance restores entries, usage totals, and per-turn meta
+        let (mut app2, _tmp2, mut cmd_rx2, _msg_rx2) = make_test_app();
+        app2.activate_workspace(ws);
+        assert!(app2
+            .entries
+            .iter()
+            .any(|e| matches!(e, ChatEntry::User(s) if s == "remember this")));
+        assert!(app2.entries.iter().any(|e| matches!(
+            e,
+            ChatEntry::Assistant { content, meta: Some(m) }
+                if content == "got it!" && m.tokens_in == 1200 && m.tokens_out == 300
+        )));
+        assert_eq!(app2.usage.tokens_in, 1200);
+        assert_eq!(app2.usage.tokens_out, 300);
+        assert_eq!(app2.usage.context_window, 128000);
+        // Up arrow recalls saved input history (including slash commands)
+        app2.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app2.input, "/model test-model");
+        app2.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app2.input, "remember this");
+
+        let mut saw_restore = false;
+        while let Ok(cmd) = cmd_rx2.try_recv() {
+            if let ActorCmd::RestoreHistory(turns) = cmd {
+                assert_eq!(turns.len(), 2);
+                saw_restore = true;
+            }
+        }
+        assert!(saw_restore);
+
+        // `/clear` wipes entries and removes history file
+        app2.input = "/clear".to_string();
+        app2.cursor = app2.input.len();
+        app2.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app2.entries.is_empty());
+        assert!(!hpath.exists());
+    }
+
+    #[test]
+    fn test_home_end_scroll_when_input_empty_and_move_cursor_when_typing() {
+        let (mut app, _tmp, _cmd_rx, _msg_rx) = make_test_app();
+
+        // Input empty -> Home jumps to top (u16::MAX, clamped on draw), End jumps to bottom (0)
+        app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        assert_eq!(app.scroll_from_bottom, u16::MAX);
+        app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        assert_eq!(app.scroll_from_bottom, 0);
+
+        // Input non-empty -> Home/End move text cursor without changing scroll
+        app.scroll_from_bottom = 7;
+        app.input = "hello".to_string();
+        app.cursor = 3;
+        app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        assert_eq!(app.cursor, 0);
+        assert_eq!(app.scroll_from_bottom, 7);
+        app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        assert_eq!(app.cursor, 5);
+        assert_eq!(app.scroll_from_bottom, 7);
+    }
+
+    #[test]
+    fn test_input_ctrl_a_and_ctrl_e() {
+        let (mut app, _tmp, _cmd_rx, _msg_rx) = make_test_app();
+        app.input = "你好 world".to_string();
+        app.cursor = 6; // middle
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(app.cursor, 0);
+        assert_eq!(app.input, "你好 world");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert_eq!(app.cursor, app.input.len());
+        assert_eq!(app.input, "你好 world");
+    }
+
+    #[test]
+    fn test_input_readline_kill_yank_and_word_shortcuts() {
+        let (mut app, _tmp, _cmd_rx, _msg_rx) = make_test_app();
+        app.input = "alpha beta gamma".to_string();
+        app.cursor = app.input.len();
+
+        // Alt+Backspace kills previous word ("gamma") into kill_buffer
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT));
+        assert_eq!(app.input, "alpha beta ");
+        assert_eq!(app.kill_buffer, "gamma");
+
+        // Ctrl+U kills back to start ("alpha beta ")
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(app.input, "");
+        assert_eq!(app.kill_buffer, "alpha beta ");
+
+        // Ctrl+Y yanks back
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert_eq!(app.input, "alpha beta ");
+        assert_eq!(app.cursor, app.input.len());
+
+        // Move left by word (Alt+B), kill to end (Ctrl+K), yank at start (Ctrl+A + Ctrl+Y)
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
+        assert_eq!(app.input[app.cursor..].to_string(), "beta ");
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(app.input, "alpha ");
+        assert_eq!(app.kill_buffer, "beta ");
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert_eq!(app.input, "beta alpha ");
+
+        // Ctrl+B, Ctrl+D, Ctrl+H, Alt+F, Alt+D, Ctrl+Left/Right
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_eq!(app.input, "eta alpha ");
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT));
+        assert_eq!(&app.input[..app.cursor], "eta");
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL));
+        assert_eq!(app.input, "et alpha ");
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT));
+        assert_eq!(app.input, "et ");
+        assert_eq!(app.kill_buffer, " alpha");
+
+        app.input = "one two".to_string();
+        app.cursor = app.input.len();
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        assert_eq!(&app.input[..app.cursor], "one ");
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert_eq!(&app.input[..app.cursor], "one");
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL));
+        assert_eq!(app.cursor, app.input.len());
+    }
+
+    #[test]
+    fn test_model_and_thinking_pickers() {
+        let (mut app, _tmp, mut cmd_rx, _msg_rx) = make_test_app();
+
+        // Bare `/model` opens picker and requests FetchModels
+        app.input = "/model".to_string();
+        app.cursor = app.input.len();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::ModelPicker(_)));
+        assert!(matches!(cmd_rx.try_recv(), Ok(ActorCmd::FetchModels)));
+
+        app.handle_msg(AppMsg::ModelsLoaded(Ok(vec![
+            crate::provider::ModelInfo {
+                id: "gpt-oss:20b".to_string(),
+                provider: Some("ollama".to_string()),
+                context_window: Some(64000),
+                reasoning_efforts: vec!["low".to_string(), "high".to_string()],
+                supported_endpoints: vec![],
+            },
+            crate::provider::ModelInfo {
+                id: "openrouter/auto".to_string(),
+                provider: Some("openrouter".to_string()),
+                context_window: Some(128000),
+                reasoning_efforts: vec![],
+                supported_endpoints: vec![],
+            },
+        ])));
+
+        // Filter to openrouter and press Enter
+        for c in "open".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.active_model, "openrouter/auto");
+        assert!(matches!(app.modal, Modal::None));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(ActorCmd::SetModel {
+                model,
+                context_window: Some(128000)
+            }) if model == "openrouter/auto"
+        ));
+
+        // Switch active_model to gpt-oss:20b -> bare `/thinking` shows off/low/high
+        app.active_model = "gpt-oss:20b".to_string();
+        app.input = "/thinking".to_string();
+        app.cursor = app.input.len();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        if let Modal::ThinkingPicker(ref tp) = app.modal {
+            assert_eq!(tp.levels, vec!["off", "low", "high"]);
+        } else {
+            panic!("expected thinking picker");
+        }
+        // Move down to "low" -> "high" (initial selected is "low" matching app.thinking_level)
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.thinking_level, "high");
+        assert!(matches!(app.modal, Modal::None));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(ActorCmd::SetThinking(lv)) if lv == "high"
+        ));
+    }
+
+    #[test]
+    fn test_single_ctrl_c_cancels_running_turn_and_double_quits_when_idle() {
+        let (mut app, _tmp, mut cmd_rx, _msg_rx) = make_test_app();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(0u64);
+        app.set_cancel_sender(cancel_tx);
+
+        app.entries.push(ChatEntry::User("long task".to_string()));
+        app.entries.push(ChatEntry::Tool {
+            name: "execute_cmd".to_string(),
+            args_preview: "sleep 60".to_string(),
+            done: false,
+            is_error: false,
+            output_preview: String::new(),
+        });
+        app.running = true;
+
+        // First Ctrl+C while running cancels immediately without quitting
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(matches!(action, UiAction::None));
+        assert!(!app.running);
+        assert!(!app.should_quit);
+        assert_eq!(*cancel_rx.borrow(), 1);
+        assert!(app.entries.iter().any(|e| matches!(
+            e,
+            ChatEntry::Tool {
+                done: true,
+                is_error: true,
+                output_preview,
+                ..
+            } if output_preview == "Cancelled by user"
+        )));
+        assert!(matches!(cmd_rx.try_recv(), Ok(ActorCmd::RestoreHistory(_))));
+
+        // While idle, first Ctrl+C warns, second quits; stale tokens after cancel are ignored
+        app.handle_msg(AppMsg::AgentEvent(AgentEvent::TextToken(
+            "ghost token".to_string(),
+        )));
+        assert!(!app.entries.iter().any(|e| matches!(
+            e,
+            ChatEntry::Assistant { content, .. } if content.contains("ghost token")
+        )));
+
+        let a1 = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(matches!(a1, UiAction::None));
+        assert!(!app.should_quit);
+        let a2 = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(matches!(a2, UiAction::Quit));
+        assert!(app.should_quit);
+    }
+}

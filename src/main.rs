@@ -10,7 +10,9 @@ mod concourse;
 mod config;
 mod embedding;
 mod loop_engine;
+mod markdown_store;
 mod mcp;
+mod notes_auth;
 mod precommands;
 mod provider;
 mod sandbox;
@@ -20,8 +22,11 @@ mod setup;
 mod skills;
 mod tools;
 mod trace;
+#[cfg(feature = "tui")]
+mod tui;
 #[cfg(feature = "vim")]
 mod vim;
+mod workspace;
 
 use tracing_subscriber::EnvFilter;
 
@@ -93,6 +98,25 @@ async fn async_main() {
             .or_else(|| env::var("RUNE_CONFIG").ok());
         setup::run_setup(config_override).await;
         return;
+    }
+
+    // Handle `rune tui` subcommand
+    if args.len() > 1 && args[1] == "tui" {
+        #[cfg(feature = "tui")]
+        {
+            if let Err(e) = tui::run_cli(&args[2..]).await {
+                eprintln!("rune tui error: {}", e);
+                std::process::exit(1);
+            }
+            return;
+        }
+        #[cfg(not(feature = "tui"))]
+        {
+            eprintln!(
+                "Error: rune was built without '--features tui'. Rebuild with '--features tui'."
+            );
+            std::process::exit(1);
+        }
     }
 
     // Handle `rune notes` subcommand

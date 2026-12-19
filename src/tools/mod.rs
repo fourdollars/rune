@@ -80,7 +80,9 @@ impl ToolOutput {
 /// Tool registry — all tools execute through the sandbox.
 pub struct ToolRegistry {
     serve_mode: bool,
+    markdown_workspace_mode: bool,
     agent_skills: bool,
+    work_dir: Option<PathBuf>,
     policy_mode: String,
     policy_allowed_tools: Vec<String>,
     fetch_max_size_kb: Option<usize>,
@@ -103,7 +105,9 @@ impl ToolRegistry {
     pub fn new(allowed_dirs: Vec<PathBuf>) -> Self {
         Self {
             serve_mode: false,
+            markdown_workspace_mode: false,
             agent_skills: false,
+            work_dir: None,
             allowed_dirs,
             allowed_domains: Vec::new(),
             policy_mode: "allowlist".to_string(),
@@ -133,6 +137,26 @@ impl ToolRegistry {
         self.serve_mode
     }
 
+    /// Enable workspace markdown tools (list/read/write/delete/search_markdown).
+    pub fn set_markdown_workspace_mode(&mut self, enabled: bool) {
+        self.markdown_workspace_mode = enabled;
+    }
+
+    /// Check if workspace markdown mode is enabled.
+    pub fn is_markdown_workspace_mode(&self) -> bool {
+        self.markdown_workspace_mode
+    }
+
+    /// Set the active workspace working directory used as effective CWD and RO sandbox boundary.
+    pub fn set_work_dir(&mut self, dir: Option<PathBuf>) {
+        self.work_dir = dir;
+    }
+
+    /// Get the active workspace working directory, if overridden.
+    pub fn work_dir(&self) -> Option<&PathBuf> {
+        self.work_dir.as_ref()
+    }
+
     /// Enable general agent tools and skills in serve mode.
     pub fn set_agent_skills(&mut self, enabled: bool) {
         self.agent_skills = enabled;
@@ -158,6 +182,13 @@ impl ToolRegistry {
                 "search_chat" | "list_markdown" | "read_markdown" | "write_markdown" => {
                     return true
                 }
+                _ => {}
+            }
+        }
+        if self.markdown_workspace_mode {
+            match name {
+                "list_markdown" | "read_markdown" | "write_markdown" | "delete_markdown"
+                | "search_markdown" => return true,
                 _ => {}
             }
         }
@@ -298,6 +329,16 @@ impl ToolRegistry {
             .iter()
             .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
             .collect();
+        // Workspace `work_dir` is read-write by default (unless explicitly denied by policy).
+        if let Some(ref wd) = self.work_dir {
+            let wd_str = wd.to_string_lossy();
+            if !self.is_path_denied(&wd_str) {
+                let canonical = std::fs::canonicalize(wd).unwrap_or_else(|_| wd.clone());
+                if !rw_paths.contains(&canonical) {
+                    rw_paths.push(canonical);
+                }
+            }
+        }
         for p in &self.policy_allowed_paths_rw {
             let pb = std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
             if !rw_paths.contains(&pb) {
@@ -378,30 +419,37 @@ impl ToolRegistry {
 
     /// Run a command in sandbox and return ToolOutput.
     async fn sandboxed_cmd(&self, cmd: &str, timeout_secs: u64, cwd: Option<&str>) -> ToolOutput {
-        let effective_cwd = cwd.map(|s| s.to_string()).or_else(|| {
-            if self.policy_mount_home.is_some() {
-                if let Ok(real_home) = std::env::var("HOME") {
-                    return Some(real_home);
+        let effective_cwd = cwd
+            .map(|s| s.to_string())
+            .or_else(|| {
+                self.work_dir
+                    .as_ref()
+                    .map(|d| d.to_string_lossy().to_string())
+            })
+            .or_else(|| {
+                if self.policy_mount_home.is_some() {
+                    if let Ok(real_home) = std::env::var("HOME") {
+                        return Some(real_home);
+                    }
                 }
-            }
-            if let Ok(current) = std::env::current_dir() {
-                let current_str = current.to_string_lossy().to_string();
-                let is_allowed = self.mount_pwd
-                    || self
-                        .policy_allowed_paths_rw
-                        .iter()
-                        .any(|p| current_str.starts_with(p.trim_end_matches('/')))
-                    || self
-                        .policy_allowed_paths_ro
-                        .iter()
-                        .any(|p| current_str.starts_with(p.trim_end_matches('/')));
+                if let Ok(current) = std::env::current_dir() {
+                    let current_str = current.to_string_lossy().to_string();
+                    let is_allowed = self.mount_pwd
+                        || self
+                            .policy_allowed_paths_rw
+                            .iter()
+                            .any(|p| current_str.starts_with(p.trim_end_matches('/')))
+                        || self
+                            .policy_allowed_paths_ro
+                            .iter()
+                            .any(|p| current_str.starts_with(p.trim_end_matches('/')));
 
-                if is_allowed {
-                    return Some(current_str);
+                    if is_allowed {
+                        return Some(current_str);
+                    }
                 }
-            }
-            None
-        });
+                None
+            });
         let executor = self.sandbox(timeout_secs);
 
         // Build a PATH that includes directories from allowed_paths_ro where allowed
@@ -576,7 +624,7 @@ stderr: {}",
             }));
         }
 
-        // Serve-mode only tools (search_chat, markdown tools)
+        // Serve-mode only tool (search_chat)
         if self.serve_mode {
             tools.push(serde_json::json!({
                 "type": "function",
@@ -592,11 +640,15 @@ stderr: {}",
                     }
                 }
             }));
+        }
+
+        // Notebook / workspace markdown tools
+        if self.serve_mode || self.markdown_workspace_mode {
             tools.push(serde_json::json!({
                 "type": "function",
                 "function": {
                     "name": "list_markdown",
-                    "description": "List all .md files in the current notebook and show which one is active. Call this first whenever you are unsure which files exist.",
+                    "description": "List all .md files in the current notebook/workspace. Call this first whenever you are unsure which files exist.",
                     "parameters": {
                         "type": "object",
                         "properties": {},
@@ -608,7 +660,7 @@ stderr: {}",
                 "type": "function",
                 "function": {
                     "name": "read_markdown",
-                    "description": "Read a notebook file. Content is always plain text (markdown). Omit 'filename' to read the currently active file.",
+                    "description": "Read a notebook/workspace markdown file. Content is always plain text (markdown). Omit 'filename' to read the currently active file.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -622,7 +674,7 @@ stderr: {}",
                 "type": "function",
                 "function": {
                     "name": "write_markdown",
-                    "description": "Write plain-text markdown content to a notebook file. Use 'content' to replace the whole file, or 'search'+'replace' for a targeted edit. Omit 'filename' to write to the active file. Creates the file if it does not exist.",
+                    "description": "Write plain-text markdown content to a notebook/workspace file. Use 'content' to replace the whole file, or 'search'+'replace' for a targeted edit. Omit 'filename' to write to the active file. Creates the file if it does not exist.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -632,6 +684,39 @@ stderr: {}",
                             "replace": { "type": "string", "description": "Replacement text for the first match of 'search'." }
                         },
                         "required": []
+                    }
+                }
+            }));
+        }
+
+        // Extended workspace markdown tools (TUI workspace mode)
+        if self.markdown_workspace_mode {
+            tools.push(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "delete_markdown",
+                    "description": "Delete a markdown file from the current workspace/notebook. Requires a bare .md filename.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "filename": { "type": "string", "description": "Bare .md filename to delete (e.g. 'old-draft.md'). No paths or subdirectories." }
+                        },
+                        "required": ["filename"]
+                    }
+                }
+            }));
+            tools.push(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "search_markdown",
+                    "description": "Case-insensitive full-text search across markdown files in the current workspace/notebook. Returns matching filenames, line numbers, and snippets.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string", "description": "Keyword or phrase to search for." },
+                            "limit": { "type": "integer", "description": "Optional maximum number of matching lines to return (default: 50, max: 200)." }
+                        },
+                        "required": ["query"]
                     }
                 }
             }));
@@ -703,6 +788,7 @@ stderr: {}",
         if !self.policy_allowed_paths_rw.is_empty()
             && !self.is_path_in_list(path, &self.policy_allowed_paths_rw)
             && !self.is_file_in_list(path, &self.policy_allowed_files_rw)
+            && !self.is_path_in_work_dir(path)
         {
             return ToolOutput::err(format!(
                 "BLOCKED by policy: path '{}' is not in allowed_paths_rw",
@@ -736,10 +822,23 @@ stderr: {}",
             .or_else(|| args.get("directory"))
             .or_else(|| args.get("folder"))
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .unwrap_or(".");
         info!(path = %path, "list_dir (sandboxed)");
         let cmd = format!("ls -1F '{}'", path.replace('\'', "'\\''"));
         self.sandboxed_cmd(&cmd, 10, None).await
+    }
+
+    fn is_path_in_work_dir(&self, path: &str) -> bool {
+        let Some(ref wd) = self.work_dir else {
+            return false;
+        };
+        let raw = PathBuf::from(path);
+        let candidate = if raw.is_absolute() { raw } else { wd.join(raw) };
+        let wd_canon = std::fs::canonicalize(wd).unwrap_or_else(|_| wd.clone());
+        let cand_canon = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+        cand_canon.starts_with(&wd_canon)
     }
 
     async fn execute_cmd(&self, args: serde_json::Value) -> ToolOutput {
@@ -2543,6 +2642,66 @@ mod tests {
             schema.contains("list_markdown"),
             "serve mode should keep list_markdown"
         );
+    }
+
+    #[test]
+    fn test_markdown_workspace_mode_tool_definitions_and_allowlist() {
+        let mut reg = ToolRegistry::new(vec![]);
+        reg.set_markdown_workspace_mode(true);
+        let schema = serde_json::to_string(&reg.tool_definitions()).unwrap();
+
+        for tool in [
+            "list_markdown",
+            "read_markdown",
+            "write_markdown",
+            "delete_markdown",
+            "search_markdown",
+        ] {
+            assert!(schema.contains(tool), "workspace mode missing '{}'", tool);
+            assert!(
+                reg.is_tool_allowed(tool),
+                "workspace mode should allow '{}'",
+                tool
+            );
+        }
+        assert!(
+            !schema.contains("search_chat"),
+            "workspace mode must not expose serve-only search_chat"
+        );
+        assert!(
+            !reg.is_tool_allowed("search_chat"),
+            "workspace mode must not allow serve-only search_chat"
+        );
+
+        let wd = PathBuf::from("/tmp/rune-ws-test");
+        reg.set_work_dir(Some(wd.clone()));
+        assert_eq!(reg.work_dir(), Some(&wd));
+        reg.set_work_dir(None);
+        assert_eq!(reg.work_dir(), None);
+    }
+
+    #[test]
+    fn test_work_dir_is_rw_and_revoked_on_switch() {
+        let tmp_a = tempfile::tempdir().unwrap();
+        let tmp_b = tempfile::tempdir().unwrap();
+        let mut reg = ToolRegistry::new(vec![]);
+
+        reg.set_work_dir(Some(tmp_a.path().to_path_buf()));
+        assert!(reg.is_path_in_work_dir("README.md"));
+        assert!(reg.is_path_in_work_dir(&tmp_a.path().join("src/main.rs").to_string_lossy()));
+        assert!(!reg.is_path_in_work_dir(&tmp_b.path().join("other.rs").to_string_lossy()));
+        let cfg_a = reg.sandbox(10).config().clone();
+        let a_canon = std::fs::canonicalize(tmp_a.path()).unwrap();
+        assert!(cfg_a.read_write_paths.contains(&a_canon));
+
+        // Switch to workspace B -> A must no longer be RW
+        reg.set_work_dir(Some(tmp_b.path().to_path_buf()));
+        assert!(!reg.is_path_in_work_dir(&tmp_a.path().join("src/main.rs").to_string_lossy()));
+        assert!(reg.is_path_in_work_dir(&tmp_b.path().join("other.rs").to_string_lossy()));
+        let cfg_b = reg.sandbox(10).config().clone();
+        let b_canon = std::fs::canonicalize(tmp_b.path()).unwrap();
+        assert!(!cfg_b.read_write_paths.contains(&a_canon));
+        assert!(cfg_b.read_write_paths.contains(&b_canon));
     }
 
     #[tokio::test]

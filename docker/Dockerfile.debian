@@ -1,4 +1,4 @@
-# Rebuild trigger: include rune notes serve mode
+# Rebuild trigger: include rune notes serve mode and rune tui
 FROM rust:bookworm AS builder
 WORKDIR /app
 
@@ -15,7 +15,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY build.rs ./
 COPY src ./src
 COPY web ./web
-RUN cargo build --release --locked --features notes \
+RUN cargo build --release --locked --features notes,tui \
     && upx --best --lzma /app/target/release/rune
 
 FROM debian:bookworm-slim

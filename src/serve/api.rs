@@ -1149,12 +1149,156 @@ pub async fn file_create_handler(
     Json(ApiResponse::success())
 }
 
+pub(crate) fn is_safe_note_id(note_id: &str) -> bool {
+    !note_id.is_empty()
+        && !note_id.contains("..")
+        && !note_id.contains('/')
+        && !note_id.contains('\\')
+}
+
+pub async fn files_list_handler(
+    State(state): State<ServerState>,
+    axum::extract::Path(note_id): axum::extract::Path<String>,
+    req_ext: Option<axum::extract::Extension<crate::serve::AuthenticatedUser>>,
+) -> impl IntoResponse {
+    if !is_safe_note_id(&note_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Invalid note id" })),
+        );
+    }
+
+    let is_guest = req_ext
+        .as_ref()
+        .map(|e| e.role == crate::serve::oauth::Role::Guest)
+        .unwrap_or(false);
+
+    let db_note = state
+        .chat_db
+        .list_notes()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|n| n.id == note_id);
+    let md_dir = state.note_markdown_dir(&note_id);
+
+    if is_guest {
+        match db_note {
+            Some(ref n) if n.public => {}
+            _ => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "ok": false, "error": "Forbidden" })),
+                );
+            }
+        }
+    } else if db_note.is_none() && !md_dir.exists() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(
+                serde_json::json!({ "ok": false, "error": format!("Note not found: {}", note_id) }),
+            ),
+        );
+    }
+
+    let mut files = Vec::new();
+    if let Ok(mut rd) = tokio::fs::read_dir(&md_dir).await {
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(".md") && (!is_guest || state.chat_db.is_file_public(&note_id, &name))
+            {
+                files.push(name);
+            }
+        }
+    }
+    files.sort();
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "note_id": note_id,
+            "files": files
+        })),
+    )
+}
+
+pub async fn file_get_handler(
+    State(state): State<ServerState>,
+    axum::extract::Path((note_id, filename)): axum::extract::Path<(String, String)>,
+    req_ext: Option<axum::extract::Extension<crate::serve::AuthenticatedUser>>,
+) -> impl IntoResponse {
+    if !is_safe_note_id(&note_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Invalid note id" })),
+        );
+    }
+    if !is_valid_filename(&filename) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(
+                serde_json::json!({ "ok": false, "error": format!("Invalid filename: {}", filename) }),
+            ),
+        );
+    }
+
+    let is_guest = req_ext
+        .as_ref()
+        .map(|e| e.role == crate::serve::oauth::Role::Guest)
+        .unwrap_or(false);
+
+    if is_guest {
+        let is_note_public = state
+            .chat_db
+            .list_notes()
+            .unwrap_or_default()
+            .into_iter()
+            .any(|n| n.id == note_id && n.public);
+        if !is_note_public || !state.chat_db.is_file_public(&note_id, &filename) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "ok": false, "error": "Forbidden" })),
+            );
+        }
+    }
+
+    let file_path = state.note_markdown_dir(&note_id).join(&filename);
+    match tokio::fs::read_to_string(&file_path).await {
+        Ok(content) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "note_id": note_id,
+                "filename": filename,
+                "content": content
+            })),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("File not found: {}", filename)
+            })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("Failed to read file: {}", e)
+            })),
+        ),
+    }
+}
+
 pub async fn file_delete_handler(
     State(state): State<ServerState>,
     axum::extract::Path((note_id, name)): axum::extract::Path<(String, String)>,
 ) -> Json<ApiResponse> {
-    if note_id.is_empty() {
-        return Json(ApiResponse::err("No note selected"));
+    if !is_safe_note_id(&note_id) {
+        return Json(ApiResponse::err("No note selected or invalid note id"));
+    }
+    if !is_valid_filename(&name) {
+        return Json(ApiResponse::err(format!("Invalid filename: {}", name)));
     }
 
     let md_dir = state.note_markdown_dir(&note_id);
@@ -1307,16 +1451,28 @@ pub async fn file_update_handler(
     axum::extract::Path((note_id, filename)): axum::extract::Path<(String, String)>,
     Json(req): Json<FileUpdateReq>,
 ) -> Json<ApiResponse> {
-    if note_id.is_empty() {
-        return Json(ApiResponse::err("No note selected"));
+    if !is_safe_note_id(&note_id) {
+        return Json(ApiResponse::err("No note selected or invalid note id"));
     }
     if filename.is_empty() || !is_valid_filename(&filename) {
         return Json(ApiResponse::err("Invalid or missing filename"));
     }
 
-    let file_path = state.note_markdown_dir(&note_id).join(&filename);
+    let md_dir = state.note_markdown_dir(&note_id);
+    let file_path = md_dir.join(&filename);
+    let existed = file_path.exists();
+    if let Err(e) = tokio::fs::create_dir_all(&md_dir).await {
+        return Json(ApiResponse::err(format!(
+            "Failed to create note directory: {}",
+            e
+        )));
+    }
     if let Err(e) = atomic_write_file(&file_path, &req.content).await {
         return Json(ApiResponse::err(format!("Failed to write: {}", e)));
+    }
+
+    if !existed {
+        broadcast_file_list(&state, &note_id).await;
     }
 
     let room = state.get_or_create_room(&note_id).await;
@@ -3466,14 +3622,23 @@ pub(crate) async fn broadcast_note_list(state: &ServerState) {
 /// GET /api/notes — JSON list of notes (authenticated users only)
 pub async fn notes_list_json_handler(
     State(state): State<ServerState>,
+    req_ext: Option<axum::extract::Extension<crate::serve::AuthenticatedUser>>,
     headers: axum::http::HeaderMap,
 ) -> Json<serde_json::Value> {
-    let sid = crate::serve::oauth::get_cookie(&headers, "rune_sid");
-    let session = match sid {
-        Some(ref id) => state.sessions.get(id).await,
-        None => None,
+    let is_guest = if let Some(ext) = req_ext {
+        ext.role == crate::serve::oauth::Role::Guest
+    } else {
+        let sid = crate::serve::oauth::get_cookie(&headers, "rune_sid");
+        match sid {
+            Some(ref id) => state
+                .sessions
+                .get(id)
+                .await
+                .map(|s| s.is_guest())
+                .unwrap_or(false),
+            None => false,
+        }
     };
-    let is_guest = session.as_ref().map(|s| s.is_guest()).unwrap_or(false);
     let notes = build_note_list(&state, is_guest).await;
     Json(serde_json::json!({ "ok": true, "notes": notes }))
 }
@@ -9125,5 +9290,241 @@ mod isolation_tests {
         }
         assert!(saw_chat_done, "Expected chat_done broadcast for main");
         assert!(saw_idle, "Expected status:idle broadcast for main");
+    }
+
+    #[tokio::test]
+    async fn test_phase0_notes_list_bearer_guest_filtering() {
+        use axum::extract::State;
+        let (state, _tmp) = make_state();
+        state
+            .chat_db
+            .create_note("pub-note", "Public Note", None)
+            .unwrap();
+        state.chat_db.set_note_public("pub-note", true).unwrap();
+        state
+            .chat_db
+            .create_note("priv-note", "Private Note", None)
+            .unwrap();
+
+        let headers = axum::http::HeaderMap::new();
+        let guest_ext = Some(axum::extract::Extension(crate::serve::AuthenticatedUser {
+            login: "guest".to_string(),
+            role: crate::serve::oauth::Role::Guest,
+        }));
+        let guest_res = crate::serve::api::notes_list_json_handler(
+            State(state.clone()),
+            guest_ext,
+            headers.clone(),
+        )
+        .await;
+        let guest_ids: Vec<&str> = guest_res.0["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(guest_ids, vec!["pub-note"]);
+
+        let user_ext = Some(axum::extract::Extension(crate::serve::AuthenticatedUser {
+            login: "alice".to_string(),
+            role: crate::serve::oauth::Role::User,
+        }));
+        let user_res =
+            crate::serve::api::notes_list_json_handler(State(state), user_ext, headers).await;
+        let user_ids: Vec<&str> = user_res.0["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap())
+            .collect();
+        assert!(user_ids.contains(&"pub-note"));
+        assert!(user_ids.contains(&"priv-note"));
+    }
+
+    #[tokio::test]
+    async fn test_phase0_files_list_and_get_handlers() {
+        use axum::extract::{Path, State};
+        use axum::response::IntoResponse;
+
+        let (state, _tmp) = make_state();
+        state
+            .chat_db
+            .create_note("pub-note", "Public", None)
+            .unwrap();
+        state.chat_db.set_note_public("pub-note", true).unwrap();
+        state
+            .chat_db
+            .create_note("priv-note", "Private", None)
+            .unwrap();
+
+        // Create files via file_update_handler (also tests auto create_dir_all + file_list broadcast)
+        let pub_dir = state.note_markdown_dir("pub-note");
+        assert!(!pub_dir.exists());
+        let room = state.get_or_create_room("pub-note").await;
+        let mut rx = room.broadcast_tx.subscribe();
+
+        let res = crate::serve::api::file_update_handler(
+            State(state.clone()),
+            Path(("pub-note".to_string(), "b.md".to_string())),
+            axum::Json(crate::serve::api::FileUpdateReq {
+                content: "hello b".to_string(),
+            }),
+        )
+        .await;
+        assert!(res.0.ok);
+        let res = crate::serve::api::file_update_handler(
+            State(state.clone()),
+            Path(("pub-note".to_string(), "a.md".to_string())),
+            axum::Json(crate::serve::api::FileUpdateReq {
+                content: "hello a".to_string(),
+            }),
+        )
+        .await;
+        assert!(res.0.ok);
+        let mut saw_file_list = false;
+        while let Ok(msg) = rx.try_recv() {
+            if msg.contains(r#""type":"file_list""#) {
+                saw_file_list = true;
+            }
+        }
+        assert!(
+            saw_file_list,
+            "Expected file_list broadcast on new file via PUT"
+        );
+
+        state
+            .chat_db
+            .set_file_public("pub-note", "a.md", true)
+            .unwrap();
+
+        let user_ext = Some(axum::extract::Extension(crate::serve::AuthenticatedUser {
+            login: "alice".to_string(),
+            role: crate::serve::oauth::Role::User,
+        }));
+        let guest_ext = Some(axum::extract::Extension(crate::serve::AuthenticatedUser {
+            login: "guest".to_string(),
+            role: crate::serve::oauth::Role::Guest,
+        }));
+
+        // User sees both sorted files
+        let resp = crate::serve::api::files_list_handler(
+            State(state.clone()),
+            Path("pub-note".to_string()),
+            user_ext.clone(),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["files"], serde_json::json!(["a.md", "b.md"]));
+
+        // Guest only sees public file a.md
+        let resp = crate::serve::api::files_list_handler(
+            State(state.clone()),
+            Path("pub-note".to_string()),
+            guest_ext.clone(),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["files"], serde_json::json!(["a.md"]));
+
+        // Guest denied on private note list and private file get
+        let resp = crate::serve::api::files_list_handler(
+            State(state.clone()),
+            Path("priv-note".to_string()),
+            guest_ext.clone(),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN);
+
+        let resp = crate::serve::api::file_get_handler(
+            State(state.clone()),
+            Path(("pub-note".to_string(), "b.md".to_string())),
+            guest_ext.clone(),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN);
+
+        // Guest allowed on public file get
+        let resp = crate::serve::api::file_get_handler(
+            State(state.clone()),
+            Path(("pub-note".to_string(), "a.md".to_string())),
+            guest_ext,
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["content"], "hello a");
+
+        // User reads private file, gets 404 on missing, 400 on traversal
+        let resp = crate::serve::api::file_get_handler(
+            State(state.clone()),
+            Path(("pub-note".to_string(), "b.md".to_string())),
+            user_ext.clone(),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+
+        let resp = crate::serve::api::file_get_handler(
+            State(state.clone()),
+            Path(("pub-note".to_string(), "missing.md".to_string())),
+            user_ext.clone(),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND);
+
+        let resp = crate::serve::api::file_get_handler(
+            State(state.clone()),
+            Path(("pub-note".to_string(), "../evil.md".to_string())),
+            user_ext.clone(),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+
+        let resp = crate::serve::api::files_list_handler(
+            State(state.clone()),
+            Path("../evil".to_string()),
+            user_ext.clone(),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+
+        let resp = crate::serve::api::files_list_handler(
+            State(state.clone()),
+            Path("does-not-exist".to_string()),
+            user_ext,
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND);
+
+        // Delete rejects path traversal
+        let del_res = crate::serve::api::file_delete_handler(
+            State(state),
+            Path(("pub-note".to_string(), "../evil.md".to_string())),
+        )
+        .await;
+        assert!(!del_res.0.ok);
     }
 }

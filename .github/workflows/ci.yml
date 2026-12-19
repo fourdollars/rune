@@ -37,7 +37,9 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --features notes,tui -- -D warnings
 
       - name: Enable unprivileged user namespaces (for sandbox tests)
         run: |
@@ -82,18 +84,24 @@ jobs:
           cargo build --release --features notes
           cp target/release/rune target/release/rune-notes
 
+      - name: Build release (notes,tui features)
+        run: |
+          cargo build --release --features notes,tui
+          cp target/release/rune target/release/rune-notes-tui
+
       - name: Compress binaries with UPX
         run: |
           upx --best --lzma target/release/rune-base
           upx --best --lzma target/release/rune-notes
+          upx --best --lzma target/release/rune-notes-tui
 
       - name: Binary size
         run: |
           echo '## 📦 Binary Sizes' >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
-          ls -lh target/release/rune-base target/release/rune-notes >> $GITHUB_STEP_SUMMARY
+          ls -lh target/release/rune-base target/release/rune-notes target/release/rune-notes-tui >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
-          ls -lh target/release/rune-base target/release/rune-notes
+          ls -lh target/release/rune-base target/release/rune-notes target/release/rune-notes-tui
 
       - name: Upload binaries
         uses: actions/upload-artifact@v7
@@ -102,6 +110,7 @@ jobs:
           path: |
             target/release/rune-base
             target/release/rune-notes
+            target/release/rune-notes-tui
           retention-days: 30
 
       - name: Build and package browser extensions

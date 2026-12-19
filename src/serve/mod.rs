@@ -926,10 +926,14 @@ pub async fn run(config: RuneConfig, opts: NotesOptions) {
             "/api/notes/{note}",
             patch(api::note_patch_handler).delete(api::note_delete_handler),
         )
-        .route("/api/notes/{note}/files", post(api::file_create_handler))
+        .route(
+            "/api/notes/{note}/files",
+            get(api::files_list_handler).post(api::file_create_handler),
+        )
         .route(
             "/api/notes/{note}/files/{file}",
-            put(api::file_update_handler)
+            get(api::file_get_handler)
+                .put(api::file_update_handler)
                 .patch(api::file_patch_handler)
                 .delete(api::file_delete_handler),
         )

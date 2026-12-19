@@ -2,7 +2,7 @@
 # scripts/release.sh — Build release binary with optional UPX compression
 #
 # Usage:
-#   ./scripts/release.sh                     # build release with default features (notes,line)
+#   ./scripts/release.sh                     # build release with default features (notes,line,tui)
 #   ./scripts/release.sh --base              # build minimal release CLI (no notes)
 #   ./scripts/release.sh --features <feats>  # build release with custom features
 #   ./scripts/release.sh --no-upx            # build release without UPX compression
@@ -12,7 +12,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-FEATURES="notes,line"
+FEATURES="notes,line,tui"
 ENABLE_UPX=true
 
 while [ $# -gt 0 ]; do

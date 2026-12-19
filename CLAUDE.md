@@ -4,13 +4,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Rune is a single-binary Rust application that is **three things in one**, chosen at runtime:
+Rune is a single-binary Rust application that is **four things in one**, chosen at runtime:
 
 1. **Interactive / pipe CLI** — zero-trust AI agent (default invocation `rune` / `echo ... | rune`)
-2. **Concourse CI resource type** — same binary, behavior selected by `argv[0]` (`check` / `in` / `out` symlinks)
-3. **Notes web server** — `rune notes` starts an embedded Axum HTTP server with collaborative Markdown UI
+2. **TUI workspace client** — `rune tui` (`--features tui`) full-screen ratatui UI with local `work_dir` sandbox and `rune notes` notebooks (or local directories) as Markdown workspace storage
+3. **Concourse CI resource type** — same binary, behavior selected by `argv[0]` (`check` / `in` / `out` symlinks)
+4. **Notes web server** — `rune notes` starts an embedded Axum HTTP server with collaborative Markdown UI
 
-`src/main.rs` dispatches all three modes (plus internal sandbox subcommands) before clap parses anything. When changing entry-point behavior, check the dispatch ladder in `main.rs` first — clap does not see those args.
+`src/main.rs` dispatches all modes (plus internal sandbox subcommands) before clap parses anything. When changing entry-point behavior, check the dispatch ladder in `main.rs` first — clap does not see those args.
 
 ## Build, Test, Lint
 
@@ -66,7 +67,7 @@ Path-based auto-allow: `read_file`/`read_markdown` skip the prompt if the resolv
 
 ## Tools
 
-9 built-in tools live in `src/tools/mod.rs`. Five (`read_file`, `write_file`, `list_dir`, `execute_cmd`, `fetch_url`) are always present. Four (`search_chat`, `list_markdown`, `read_markdown`, `write_markdown`) are **only registered in `rune notes` serve mode** — do not assume they exist in CLI flows.
+11 built-in tools live in `src/tools/mod.rs`. Five (`read_file`, `write_file`, `list_dir`, `execute_cmd`, `fetch_url`) are always present. Four (`search_chat`, `list_markdown`, `read_markdown`, `write_markdown`) are registered in `rune notes` serve mode; in `rune tui` workspace mode (`markdown_workspace_mode`), the five markdown tools (`list_markdown`, `read_markdown`, `write_markdown`, `delete_markdown`, `search_markdown`) are exposed without `search_chat`. Do not assume markdown tools exist in plain CLI flows.
 
 Adding a tool: implement in `src/tools/mod.rs`, add JSON schema in `tool_definitions()`. The sandbox layer handles execution; no per-tool sandbox plumbing needed.
 
@@ -82,7 +83,7 @@ Three-role access control (admin / user / guest) is enforced in `src/serve/mod.r
 
 ## File Layout Conventions
 
-- `src/<module>/mod.rs` — single-file modules; no submodule directories except `sandbox/` and `serve/` which have multiple files
+- `src/<module>/mod.rs` — single-file modules; submodule directories exist for `sandbox/`, `serve/`, `markdown_store/`, and `tui/`
 - `skills/` and `.rune/` are gitignored — never commit user-installed skills or local config
 - `docs/` is a static GitHub Pages site, not source documentation
 - `tests/` mixes shell (`e2e.sh`), JavaScript (`*.js` Playwright/Puppeteer probes), and Python (`ws_e2e.py`); only `e2e.sh` runs in CI

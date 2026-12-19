@@ -137,7 +137,7 @@ guests = []
 - Copilot tokens (`ghu_` / `ghp_`) are auto-refreshed before LLM calls.
 - Sandbox allowlists can be provided in the resource source (`network.allowed_domains`, `filesystem.read_write_paths`, `filesystem.read_only_paths`).
 
-## Built-in Tools (9)
+## Built-in Tools (11)
 
 | Tool | Sandboxed | Dangerous* | Notes |
 |------|-----------|-----------|-------|
@@ -146,10 +146,12 @@ guests = []
 | `list_dir` | ✓ | ✗ | Always auto-approved |
 | `execute_cmd` | ✓ | ✓ | Per-cmd timeout, pipeline-aware policy |
 | `fetch_url` | Native | ✓ | In-process HTTP client, HTML-to-Markdown, `save_to` download, SSRF & domain protection |
-| `search_chat` | ✓ | ✗ | Semantic search over conversation history |
-| `list_markdown` | ✓ | ✗ | List notes/files in serve mode |
-| `read_markdown` | ✓ | ✓† | Read a markdown note file |
-| `write_markdown` | ✓ | ✓† | Write/update a markdown note file |
+| `search_chat` | ✓ | ✗ | Semantic search over conversation history (serve mode only) |
+| `list_markdown` | ✓ | ✗ | List notes/files (serve & TUI workspace modes) |
+| `read_markdown` | ✓ | ✓† | Read a markdown note file (serve & TUI workspace modes) |
+| `write_markdown` | ✓ | ✓† | Write/update a markdown note file (serve & TUI workspace modes) |
+| `delete_markdown` | ✓ | ✓ | Delete a markdown note file (TUI workspace mode) |
+| `search_markdown` | ✓ | ✗ | Search markdown note files (TUI workspace mode) |
 
 *"Dangerous" = requires user confirmation in `confirm` mode.
 
@@ -238,6 +240,16 @@ When `trace = true`, the agent records structured JSON traces to `.rune/traces/`
 | `/exit` | Exit |
 | `/quit` | Exit |
 
+**TUI workspace mode** (`--features tui`):
+```bash
+rune tui
+rune tui login --notes-url https://notes.example.com
+```
+- Uses the local sandboxed Agent with **Rune Notes** notebooks (or local directories) as Markdown workspace storage; never silently falls back to local disk on disconnect/401.
+- Workspace precedence: CLI flags > nearest `.rune/workspace.toml` > `~/.rune/workspaces.toml` `default_workspace` > onboarding modal.
+- `work_dir` is mounted read-write by default (unless in `denied_paths`) and revoked immediately when switching workspaces.
+- Key controls: `Ctrl+W` (workspaces), `Ctrl+F` (markdown files), `Ctrl+R` (reconnect), `/model` & `/thinking` pickers, `?` (color-coded scrollable help), single `Ctrl+C` to cancel an active turn (double-press to quit).
+
 **Serve mode** (starts the Notes web server):
 ```bash
 rune notes --bind 0.0.0.0
@@ -313,6 +325,10 @@ src/
 ├── concourse/       — AI-driven resource type (sandboxed check/in/out + Copilot refresh)
 ├── mcp/             — MCP client (stdio JSON-RPC)
 ├── cli/             — interactive CLI, slash commands, persistent history
+├── markdown_store/  — MarkdownStore trait (local dir & rune notes REST client)
+├── workspace.rs     — project (.rune/workspace.toml) & global (~/.rune/workspaces.toml) config
+├── notes_auth.rs    — OAuth PKCE & local auth credential store (0600)
+├── tui/             — full-screen ratatui UI (--features tui)
 ├── serve/           — Notes HTTP server (serve mode)
 │   ├── mod.rs           — server setup, routing, middleware, session auth
 │   ├── api.rs           — REST + SSE API handlers
@@ -349,6 +365,12 @@ echo "Explain this codebase" | docker run --rm -i \
   -v ~/.rune:/home/rune/.rune \
   -v $(pwd):/workspace -w /workspace \
   ghcr.io/fourdollars/rune --json --yes
+
+# TUI workspace mode
+docker run --rm -it \
+  -v ~/.rune:/home/rune/.rune \
+  -v $(pwd):/workspace -w /workspace \
+  ghcr.io/fourdollars/rune tui
 
 # Serve mode (Notes web UI)
 docker run --rm -it \
