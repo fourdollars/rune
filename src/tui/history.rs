@@ -52,7 +52,7 @@ impl TurnMeta {
             parts.push(format!("{} {}", self.steps, unit));
         }
         if self.duration_ms > 0 {
-            parts.push(format!("{:.1}s", self.duration_ms as f64 / 1000.0));
+            parts.push(format_duration(self.duration_ms));
         }
         parts.join(" · ")
     }
@@ -113,6 +113,25 @@ impl SessionUsage {
             ));
         }
         s
+    }
+}
+
+/// Format a duration compactly (`1.8s`, `20m4.8s`, `1h5m3.2s`).
+pub fn format_duration(duration_ms: u64) -> String {
+    let total_tenths = duration_ms.saturating_add(50) / 100;
+    let tenths = total_tenths % 10;
+    let total_secs = total_tenths / 10;
+    let secs = total_secs % 60;
+    let total_mins = total_secs / 60;
+    let mins = total_mins % 60;
+    let hours = total_mins / 60;
+
+    if hours > 0 {
+        format!("{}h{}m{}.{}s", hours, mins, secs, tenths)
+    } else if total_mins > 0 {
+        format!("{}m{}.{}s", mins, secs, tenths)
+    } else {
+        format!("{}.{}s", secs, tenths)
     }
 }
 
@@ -458,5 +477,15 @@ mod tests {
             &loaded[1],
             ChatEntry::Assistant { content, meta: None } if content == "old a"
         ));
+    }
+
+    #[test]
+    fn test_format_duration() {
+        assert_eq!(format_duration(950), "1.0s");
+        assert_eq!(format_duration(1_840), "1.8s");
+        assert_eq!(format_duration(59_949), "59.9s");
+        assert_eq!(format_duration(59_950), "1m0.0s");
+        assert_eq!(format_duration(1_204_800), "20m4.8s");
+        assert_eq!(format_duration(3_661_200), "1h1m1.2s");
     }
 }
