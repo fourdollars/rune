@@ -106,7 +106,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         ConnectionState::AuthRequired(_) => (Color::Yellow, "Auth Required"),
         ConnectionState::Unconfigured => (Color::DarkGray, "unconfigured"),
     };
-    let mut spans = rainbow_spans(" Rune", app.started_at.elapsed().as_secs_f32());
+    let mut spans = rainbow_spans(" ᚱᚢᚾᛖ", app.started_at.elapsed().as_secs_f32());
     spans.extend([
         Span::raw(" │ "),
         Span::styled(
