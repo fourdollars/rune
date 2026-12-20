@@ -74,43 +74,64 @@ jobs:
       - name: Build release
         run: |
           cargo build --release
-          cp target/release/rune target/release/rune-base
+          cp target/release/rune target/release/rune-core
 
       - name: E2E tests
         run: ./tests/e2e.sh
+
+      - name: Build release (vim feature)
+        run: |
+          cargo build --release --features vim
+          cp target/release/rune target/release/rune-vim
+
+      - name: Build release (tui feature)
+        run: |
+          cargo build --release --features tui
+          cp target/release/rune target/release/rune-tui
 
       - name: Build release (notes feature)
         run: |
           cargo build --release --features notes
           cp target/release/rune target/release/rune-notes
 
-      - name: Build release (notes,tui features)
+      - name: Build release (notes,line features)
         run: |
-          cargo build --release --features notes,tui
-          cp target/release/rune target/release/rune-notes-tui
+          cargo build --release --features notes,line
+          cp target/release/rune target/release/rune-notes-line
+
+      - name: Build release (full features)
+        run: |
+          cargo build --release --features notes,line,tui,vim
+          cp target/release/rune target/release/rune-full
 
       - name: Compress binaries with UPX
         run: |
-          upx --best --lzma target/release/rune-base
+          upx --best --lzma target/release/rune-core
+          upx --best --lzma target/release/rune-vim
+          upx --best --lzma target/release/rune-tui
           upx --best --lzma target/release/rune-notes
-          upx --best --lzma target/release/rune-notes-tui
+          upx --best --lzma target/release/rune-notes-line
+          upx --best --lzma target/release/rune-full
 
       - name: Binary size
         run: |
           echo '## 📦 Binary Sizes' >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
-          ls -lh target/release/rune-base target/release/rune-notes target/release/rune-notes-tui >> $GITHUB_STEP_SUMMARY
+          ls -lh target/release/rune-core target/release/rune-vim target/release/rune-tui target/release/rune-notes target/release/rune-notes-line target/release/rune-full >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
-          ls -lh target/release/rune-base target/release/rune-notes target/release/rune-notes-tui
+          ls -lh target/release/rune-core target/release/rune-vim target/release/rune-tui target/release/rune-notes target/release/rune-notes-line target/release/rune-full
 
       - name: Upload binaries
         uses: actions/upload-artifact@v7
         with:
           name: release-binaries
           path: |
-            target/release/rune-base
+            target/release/rune-core
+            target/release/rune-vim
+            target/release/rune-tui
             target/release/rune-notes
-            target/release/rune-notes-tui
+            target/release/rune-notes-line
+            target/release/rune-full
           retention-days: 30
 
       - name: Build and package browser extensions
