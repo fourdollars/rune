@@ -16,37 +16,7 @@ use std::path::{Path, PathBuf};
         env!("BUILD_DATE"),
         ")"
     ),
-    about = "ᚱ Rune — High-performance zero-trust AI Agent",
-    long_about = "ᚱ Rune — High-performance zero-trust AI Agent\n\
-\n\
-Single binary, dual mode: interactive CLI assistant and Concourse CI\n\
-resource type. Every tool execution is sandboxed through 5 kernel-level\n\
-isolation layers (cgroups, seccomp, landlock, net-guard, namespace).\n\
-\n\
-SUBCOMMANDS:\n\
-  rune init              Interactive setup wizard\n\
-\n\
-EXAMPLES:\n\
-  rune                   Start interactive CLI (streaming, confirm mode)\n\
-  rune init              Run first-time setup wizard\n\
-  rune --provider gemini Start with Google Gemini\n\
-  rune --model gpt-4o    Override model\n\
-  rune --yes             Auto-approve tool execution\n\
-  rune --json            Machine-readable JSON output\n\
-  echo \"...\" | rune     Pipe mode (one-shot, non-interactive)\n\
-\n\
-CONFIG PRECEDENCE:\n\
-  --config file > CLI flags > env vars (RUNE_*) > ./rune.toml > .rune/rune.toml > ~/.rune/rune.toml > defaults\n\
-\n\
-TOOLS (built-in, all sandboxed):\n\
-  read_file, write_file, list_dir, execute_cmd, fetch_url\n\
-\n\
-SANDBOX LAYERS:\n\
-  1. cgroups v2 (memory + process limits)\n\
-  2. net-guard (seccomp user notification — per-domain network filter)\n\
-  3. seccomp BPF (syscall filter)\n\
-  4. landlock (filesystem restriction)\n\
-  5. DNS allowlist (wildcard domain support)"
+    about = "ᚱ Rune — High-performance zero-trust AI Agent"
 )]
 pub(crate) struct CliArgs {
     /// Path to rune.toml config file [highest priority, hard-fails if missing or invalid]
@@ -316,10 +286,122 @@ pub(crate) fn post_process_config(cfg: &mut RuneConfig) {
     expand_tilde_vec(&mut cfg.policy.denied_paths);
 }
 
+pub(crate) fn wants_help(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--help" || a == "-h")
+}
+
+pub(crate) fn build_long_about_with_features(
+    has_tui: bool,
+    has_vim: bool,
+    has_notes: bool,
+) -> String {
+    let mut modes = vec!["interactive CLI assistant", "Concourse CI resource type"];
+    if has_tui {
+        modes.push("workspace TUI");
+    }
+    if has_vim {
+        modes.push("Vim/Neovim integration");
+    }
+    if has_notes {
+        modes.push("Rune Notes server");
+    }
+    let intro = if modes.len() == 2 {
+        "Single binary, dual mode: interactive CLI assistant and Concourse CI\n\
+resource type. Every tool execution is sandboxed through 5 kernel-level\n\
+isolation layers (cgroups, seccomp, landlock, net-guard, namespace)."
+            .to_string()
+    } else {
+        let last = modes.pop().unwrap();
+        format!(
+            "Single binary, multi-mode: {}, and {}.\n\
+Every tool execution is sandboxed through 5 kernel-level\n\
+isolation layers (cgroups, seccomp, landlock, net-guard, namespace).",
+            modes.join(", "),
+            last
+        )
+    };
+
+    let mut subcommands = String::from("  rune init              Interactive setup wizard\n");
+    let mut examples = String::new();
+    examples.push_str("  rune                   Start interactive CLI (streaming, confirm mode)\n");
+    examples.push_str("  rune init              Run first-time setup wizard\n");
+    examples.push_str("  rune --provider gemini Start with Google Gemini\n");
+    examples.push_str("  rune --model gpt-4o    Override model\n");
+    examples.push_str("  rune --yes             Auto-approve tool execution\n");
+    examples.push_str("  rune --json            Machine-readable JSON output\n");
+    examples.push_str("  echo \"...\" | rune      Pipe mode (one-shot, non-interactive)\n");
+
+    if has_tui {
+        subcommands.push_str("  rune tui               Launch full-screen workspace TUI\n");
+        subcommands
+            .push_str("    [-c/--config <path>] [-w/--workspace <name>] [--notes-url <url>]\n");
+        subcommands.push_str("    [--notebook <name>] [--local-dir <path>] [--work-dir <path>]\n");
+        subcommands.push_str("  rune tui login         Authenticate with a Rune Notes server\n");
+        subcommands.push_str("    --notes-url <url> [--local --username <user>]\n");
+        examples.push_str("  rune tui login --notes-url https://notes.example.com\n");
+        examples
+            .push_str("                         Authenticate with a Rune Notes server for TUI\n");
+        examples.push_str("  rune tui               Launch full-screen workspace TUI\n");
+    }
+
+    if has_vim {
+        subcommands.push_str(
+            "  rune vim install       Install rune.vim plugin (~/.vim, ~/.config/nvim)\n",
+        );
+        subcommands.push_str("  rune vim stdio         Start Vim JSON-RPC stdio daemon\n");
+        examples.push_str("  rune vim install       Install the embedded Vim/Neovim plugin\n");
+        examples.push_str("  rune vim stdio         Start Vim JSON-RPC stdio daemon\n");
+    }
+
+    if has_notes {
+        subcommands.push_str("  rune notes             Start Rune Notes web server & API\n");
+        subcommands.push_str("    [-c/--config <path>] [-b/--bind <addr>] [-p/--port <port>]\n");
+        subcommands.push_str(
+            "    [-H/--mount-home [PATH]] [-M/--mount-rw [PATH]] [-m/--mount-ro [PATH]]\n",
+        );
+        examples.push_str("  rune notes --bind 0.0.0.0 --port 9527\n");
+        examples.push_str("                         Start Rune Notes web server on port 9527\n");
+    }
+
+    let footer = "\
+CONFIG PRECEDENCE:
+  --config file > CLI flags > env vars (RUNE_*) > ./rune.toml > .rune/rune.toml > ~/.rune/rune.toml > defaults
+
+TOOLS (built-in, all sandboxed):
+  read_file, write_file, list_dir, execute_cmd, fetch_url
+
+SANDBOX LAYERS:
+  1. cgroups v2 (memory + process limits)
+  2. net-guard (seccomp user notification — per-domain network filter)
+  3. seccomp BPF (syscall filter)
+  4. landlock (filesystem restriction)
+  5. DNS allowlist (wildcard domain support)";
+
+    format!(
+        "ᚱ Rune — High-performance zero-trust AI Agent\n\n{intro}\n\nSUBCOMMANDS:\n{subcommands}\nEXAMPLES:\n{examples}\n{footer}"
+    )
+}
+
+pub(crate) fn build_long_about() -> String {
+    build_long_about_with_features(
+        cfg!(feature = "tui"),
+        cfg!(feature = "vim"),
+        cfg!(feature = "notes"),
+    )
+}
+
+pub(crate) fn build_cli_command() -> clap::Command {
+    <CliArgs as clap::CommandFactory>::command().long_about(build_long_about())
+}
+
 /// Load configuration with precedence:
 /// CLI flags > env vars > .rune/rune.toml (cwd) > ~/.rune/rune.toml > defaults
 pub fn load() -> anyhow::Result<RuneConfig> {
-    let cli = <CliArgs as clap::Parser>::parse();
+    let matches = build_cli_command().get_matches();
+    let cli =
+        <CliArgs as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
     // Environment variables
     let env_partial = PartialConfig {

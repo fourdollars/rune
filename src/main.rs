@@ -30,6 +30,46 @@ mod workspace;
 
 use tracing_subscriber::EnvFilter;
 
+fn init_help_text() -> &'static str {
+    "Usage: rune init [OPTIONS]
+
+Run the interactive setup wizard to create or update rune.toml.
+
+Options:
+  -c, --config <path/rune.toml>  Path to rune.toml config file [env: RUNE_CONFIG]
+  -h, --help                     Print help
+"
+}
+
+fn notes_help_text_with_line(has_line: bool) -> String {
+    let mut text = String::from(
+        "Usage: rune notes [OPTIONS]
+
+Start the embedded Rune Notes HTTP server (web UI, REST API, SSE, and MCP endpoint).
+
+Options:
+  -c, --config <path/rune.toml>  Path to rune.toml config file [env: RUNE_CONFIG]
+  -b, --bind <addr>              Bind IP address [default: 127.0.0.1]
+  -p, --port <port>              Listen port [default: 9527]
+  -H, --mount-home [<PATH>]      Mount folder over HOME with RW access (defaults to CWD if omitted)
+  -M, --mount-rw [<PATH>]        Mount path(s) or file(s) as Read-Write (defaults to CWD, repeatable)
+  -m, --mount-ro [<PATH>]        Mount path(s) or file(s) as Read-Only (defaults to CWD, repeatable)
+  -h, --help                     Print help
+
+Config precedence:
+  CLI flags > env vars (RUNE_CONFIG) > [notes] in rune.toml > defaults
+",
+    );
+    if has_line {
+        text.push_str("\nLINE Bot webhook support enabled (/webhook/line/{nickname}).\n");
+    }
+    text
+}
+
+fn notes_help_text() -> String {
+    notes_help_text_with_line(cfg!(feature = "line"))
+}
+
 fn main() {
     provider::init_crypto_provider();
     // Internal sandbox subcommands — synchronous, must run before tokio.
@@ -53,7 +93,8 @@ fn main() {
                 #[cfg(feature = "vim")]
                 {
                     if let Err(e) = vim::handle_vim_cli(&args) {
-                        eprintln!("vim error: {}", e);
+                        eprintln!("{}", e);
+                        std::process::exit(1);
                     }
                     return;
                 }
@@ -82,6 +123,10 @@ async fn async_main() {
     let args: Vec<String> = env::args().collect();
 
     if args.len() > 1 && args[1] == "init" {
+        if config::loader::wants_help(&args[2..]) {
+            print!("{}", init_help_text());
+            return;
+        }
         // Extract --config / -c from remaining args for init
         let config_override = args
             .iter()
@@ -123,6 +168,10 @@ async fn async_main() {
     if args.len() > 1 && args[1] == "notes" {
         #[cfg(feature = "notes")]
         {
+            if config::loader::wants_help(&args[2..]) {
+                print!("{}", notes_help_text());
+                return;
+            }
             let config_path = args.iter().enumerate().find_map(|(i, a)| {
                 if (a == "--config" || a == "-c") && i + 1 < args.len() {
                     Some(args[i + 1].as_str())
@@ -271,4 +320,30 @@ async fn async_main() {
         .init();
 
     cli::run().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_init_help_text() {
+        let help = init_help_text();
+        assert!(help.contains("Usage: rune init [OPTIONS]"));
+        assert!(help.contains("\n  -c, --config"));
+        assert!(help.contains("\n  -h, --help"));
+    }
+
+    #[test]
+    fn test_notes_help_text_line_feature() {
+        let without_line = notes_help_text_with_line(false);
+        assert!(without_line.contains("Usage: rune notes [OPTIONS]"));
+        assert!(without_line.contains("\n  -b, --bind"));
+        assert!(without_line.contains("\n  -p, --port"));
+        assert!(without_line.contains("\n  -H, --mount-home"));
+        assert!(!without_line.contains("LINE Bot webhook"));
+
+        let with_line = notes_help_text_with_line(true);
+        assert!(with_line.contains("LINE Bot webhook support enabled (/webhook/line/{nickname})."));
+    }
 }

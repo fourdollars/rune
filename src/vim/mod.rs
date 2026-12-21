@@ -482,18 +482,70 @@ async fn handle_rpc_request(
     }
 }
 
+pub fn format_vim_help() -> &'static str {
+    "Usage: rune vim <COMMAND>
+
+Vim/Neovim integration (embedded plugin and JSON-RPC stdio daemon).
+
+Commands:
+  install  Install rune.vim plugin into ~/.vim and ~/.config/nvim
+  stdio    Start Vim JSON-RPC stdio daemon
+
+Options:
+  -h, --help  Print help
+"
+}
+
+pub fn format_vim_install_help() -> &'static str {
+    "Usage: rune vim install
+
+Install the embedded rune.vim plugin into ~/.vim/plugin/rune.vim and
+~/.config/nvim/plugin/rune.vim.
+
+Options:
+  -h, --help  Print help
+"
+}
+
+pub fn format_vim_stdio_help() -> &'static str {
+    "Usage: rune vim stdio
+
+Start the Vim JSON-RPC stdio daemon for inline completion and chat commands.
+
+Options:
+  -h, --help  Print help
+"
+}
+
 pub fn handle_vim_cli(args: &[String]) -> anyhow::Result<()> {
-    if args.len() > 2 && args[2] == "install" {
-        plugin::install_plugin()?;
-    } else if args.len() > 2 && args[2] == "stdio" {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?
-            .block_on(run_stdio_server(None))?;
-    } else {
-        println!("Usage:");
-        println!("  rune vim stdio     — Start Vim JSON-RPC stdio daemon");
-        println!("  rune vim install   — Install rune.vim plugin into ~/.vim and ~/.config/nvim");
+    match args.get(2).map(|s| s.as_str()) {
+        Some("install") => {
+            if crate::config::loader::wants_help(&args[3..]) {
+                print!("{}", format_vim_install_help());
+                return Ok(());
+            }
+            plugin::install_plugin()?;
+        }
+        Some("stdio") => {
+            if crate::config::loader::wants_help(&args[3..]) {
+                print!("{}", format_vim_stdio_help());
+                return Ok(());
+            }
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(run_stdio_server(None))?;
+        }
+        None | Some("--help") | Some("-h") => {
+            print!("{}", format_vim_help());
+        }
+        Some(unknown) => {
+            anyhow::bail!(
+                "Unknown vim subcommand: {}\n\n{}",
+                unknown,
+                format_vim_help().trim_end()
+            );
+        }
     }
     Ok(())
 }
@@ -575,5 +627,26 @@ mod tests {
             status_res.available_levels,
             vec!["off", "low", "medium", "high", "xhigh"]
         );
+    }
+
+    #[test]
+    fn test_vim_help_and_unknown_subcommand() {
+        assert!(format_vim_help().contains("Usage: rune vim <COMMAND>"));
+        assert!(format_vim_help().contains("\n  install  "));
+        assert!(format_vim_help().contains("\n  -h, --help"));
+        assert!(format_vim_install_help().contains("Usage: rune vim install"));
+        assert!(format_vim_install_help().contains("\n  -h, --help"));
+        assert!(format_vim_stdio_help().contains("Usage: rune vim stdio"));
+        assert!(format_vim_stdio_help().contains("\n  -h, --help"));
+
+        let s = |v: &str| v.to_string();
+        assert!(handle_vim_cli(&[s("rune"), s("vim")]).is_ok());
+        assert!(handle_vim_cli(&[s("rune"), s("vim"), s("--help")]).is_ok());
+        assert!(handle_vim_cli(&[s("rune"), s("vim"), s("-h")]).is_ok());
+        assert!(handle_vim_cli(&[s("rune"), s("vim"), s("install"), s("--help")]).is_ok());
+        assert!(handle_vim_cli(&[s("rune"), s("vim"), s("stdio"), s("-h")]).is_ok());
+
+        let err = handle_vim_cli(&[s("rune"), s("vim"), s("unknown")]).unwrap_err();
+        assert!(err.to_string().contains("Unknown vim subcommand: unknown"));
     }
 }

@@ -1443,6 +1443,76 @@ fn test_mount_flags_parsing() {
 }
 
 #[test]
+fn test_wants_help() {
+    let s = |v: &str| v.to_string();
+    assert!(!wants_help(&[]));
+    assert!(!wants_help(&[s("--config"), s("rune.toml")]));
+    assert!(wants_help(&[s("--help")]));
+    assert!(wants_help(&[s("-h")]));
+    assert!(wants_help(&[s("--config"), s("rune.toml"), s("--help")]));
+    assert!(!wants_help(&[s("--"), s("--help")]));
+    assert!(!wants_help(&[s("--"), s("-h")]));
+}
+
+#[test]
+fn test_long_about_feature_sections() {
+    let none = build_long_about_with_features(false, false, false);
+    assert!(none.contains("Single binary, dual mode:"));
+    assert!(!none.contains("multi-mode:"));
+    assert!(none.contains("\n  --config file"));
+    assert!(none.contains("\n  read_file, write_file"));
+    assert!(none.contains("\n  1. cgroups v2"));
+    assert!(none.contains("rune init"));
+    assert!(!none.contains("rune tui"));
+    assert!(!none.contains("rune vim"));
+    assert!(!none.contains("rune notes"));
+
+    let tui_only = build_long_about_with_features(true, false, false);
+    assert!(tui_only.contains("Single binary, multi-mode:"));
+    assert!(tui_only.contains("workspace TUI"));
+    assert!(tui_only.contains("rune tui"));
+    assert!(tui_only.contains("rune tui login"));
+    assert!(tui_only.contains("--notes-url"));
+    assert!(!tui_only.contains("rune vim"));
+    assert!(!tui_only.contains("rune notes"));
+
+    let vim_only = build_long_about_with_features(false, true, false);
+    assert!(vim_only.contains("Single binary, multi-mode:"));
+    assert!(vim_only.contains("Vim/Neovim integration"));
+    assert!(vim_only.contains("rune vim install"));
+    assert!(vim_only.contains("rune vim stdio"));
+    assert!(!vim_only.contains("rune tui"));
+    assert!(!vim_only.contains("rune notes"));
+
+    let notes_only = build_long_about_with_features(false, false, true);
+    assert!(notes_only.contains("Single binary, multi-mode:"));
+    assert!(notes_only.contains("Rune Notes server"));
+    assert!(notes_only.contains("rune notes"));
+    assert!(notes_only.contains("--bind"));
+    assert!(notes_only.contains("--port"));
+    assert!(!notes_only.contains("rune tui"));
+    assert!(!notes_only.contains("rune vim"));
+
+    let all = build_long_about_with_features(true, true, true);
+    assert!(all.contains(
+        "Single binary, multi-mode: interactive CLI assistant, Concourse CI resource type, workspace TUI, Vim/Neovim integration, and Rune Notes server."
+    ));
+    assert!(all.contains("rune init"));
+    assert!(all.contains("rune tui"));
+    assert!(all.contains("rune vim install"));
+    assert!(all.contains("rune notes"));
+}
+
+#[test]
+fn test_build_cli_command_matches_compiled_features() {
+    let help = build_cli_command().render_long_help().to_string();
+    assert!(help.contains("rune init"));
+    assert_eq!(help.contains("rune tui"), cfg!(feature = "tui"));
+    assert_eq!(help.contains("rune vim"), cfg!(feature = "vim"));
+    assert_eq!(help.contains("rune notes"), cfg!(feature = "notes"));
+}
+
+#[test]
 fn test_apply_mount_flags() {
     let mut policy = PolicyConfig::default();
     let temp_dir = tempfile::tempdir().unwrap();

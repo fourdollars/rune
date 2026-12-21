@@ -86,7 +86,53 @@ pub fn parse_args(args: &[String]) -> TuiCliArgs {
     parsed
 }
 
+pub fn format_tui_help() -> &'static str {
+    "Usage: rune tui [OPTIONS]
+       rune tui login --notes-url <url> [OPTIONS]
+
+Launch the full-screen workspace TUI backed by Rune Notes or a local directory.
+
+Commands:
+  login  Authenticate with a Rune Notes server (OAuth PKCE or local login)
+
+Options:
+  -c, --config <path>      Path to rune.toml config file
+  -w, --workspace <name>   Select workspace by name
+      --notes-url <url>    Rune Notes server URL
+      --notebook <name>    Remote Rune Notes notebook name
+      --local-dir <path>   Local directory for markdown storage
+      --work-dir <path>    Local working directory for file/shell tools
+  -h, --help               Print help
+
+Workspace precedence:
+  CLI flags > nearest .rune/workspace.toml > ~/.rune/workspaces.toml (default_workspace) > onboarding modal
+"
+}
+
+pub fn format_tui_login_help() -> &'static str {
+    "Usage: rune tui login --notes-url <url> [OPTIONS]
+
+Authenticate with a Rune Notes server and save credentials (mode 0600).
+
+Options:
+      --notes-url <url>    Rune Notes server base URL (required)
+      --local              Use local username/password login instead of OAuth PKCE
+  -u, --username <user>    Username for local login (prompted if omitted)
+  -h, --help               Print help
+"
+}
+
 pub async fn run_cli(raw_args: &[String]) -> Result<(), String> {
+    if raw_args.first().map(|s| s.as_str()) == Some("login") {
+        if config::loader::wants_help(&raw_args[1..]) {
+            print!("{}", format_tui_login_help());
+            return Ok(());
+        }
+    } else if config::loader::wants_help(raw_args) {
+        print!("{}", format_tui_help());
+        return Ok(());
+    }
+
     let args = parse_args(raw_args);
     if args.is_login {
         return run_login_cli(&args).await;
@@ -568,5 +614,31 @@ mod tests {
         assert!(login.is_login);
         assert!(login.local_login);
         assert_eq!(login.username.as_deref(), Some("admin"));
+    }
+
+    #[test]
+    fn test_format_tui_help_texts() {
+        let help = format_tui_help();
+        assert!(help.contains("Usage: rune tui [OPTIONS]"));
+        assert!(help.contains("\n  login  "));
+        assert!(help.contains("\n      --notes-url"));
+        assert!(help.contains("\n      --work-dir"));
+
+        let login_help = format_tui_login_help();
+        assert!(login_help.contains("Usage: rune tui login --notes-url <url> [OPTIONS]"));
+        assert!(login_help.contains("\n      --local"));
+        assert!(login_help.contains("\n  -u, --username"));
+    }
+
+    #[tokio::test]
+    async fn test_run_cli_help_flags_return_ok() {
+        assert!(run_cli(&["--help".to_string()]).await.is_ok());
+        assert!(run_cli(&["-h".to_string()]).await.is_ok());
+        assert!(run_cli(&["login".to_string(), "--help".to_string()])
+            .await
+            .is_ok());
+        assert!(run_cli(&["login".to_string(), "-h".to_string()])
+            .await
+            .is_ok());
     }
 }
