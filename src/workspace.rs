@@ -301,8 +301,10 @@ fn resolve_from_config(
 /// Resolve the active workspace following the finalized precedence order:
 /// 1. CLI overrides (`--notes-url`/`--notebook`, `--local-dir`, or `--workspace <name>`)
 /// 2. Nearest `.rune/workspace.toml` searching upward from `cwd`
-/// 3. `~/.rune/workspaces.toml` `default_workspace`
-/// 4. `None` (no workspace configured yet — TUI opens onboarding/selector)
+/// 3. Global `~/.rune/workspaces.toml` entry whose explicit `work_dir` is the deepest match for `cwd`
+///    (preferring `default_workspace` on identical `work_dir` ties)
+/// 4. `~/.rune/workspaces.toml` `default_workspace`
+/// 5. `None` (no workspace configured yet — TUI opens onboarding/selector)
 pub fn resolve_workspace(
     cwd: &Path,
     global_path: &Path,
@@ -399,9 +401,51 @@ pub fn resolve_workspace(
         )));
     }
 
-    // 3. Global `~/.rune/workspaces.toml` default_workspace
+    // 3. Global `~/.rune/workspaces.toml`:
+    //    3a. Deepest explicit `work_dir` matching `cwd` (component-aware prefix match)
+    //    3b. Fall back to `default_workspace`
     let global = load_global_workspaces(global_path)?;
-    if let Some(default_name) = global.default_workspace {
+    let cwd_canon = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let default_name = global.default_workspace.clone();
+
+    let best_match = global
+        .workspaces
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, cfg)| {
+            let raw = cfg.work_dir.as_deref()?.trim();
+            if raw.is_empty() {
+                return None;
+            }
+            let expanded = expand_tilde(raw);
+            if !expanded.is_absolute() {
+                return None;
+            }
+            let wd_canon = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+            if cwd_canon.starts_with(&wd_canon) {
+                let depth = wd_canon.components().count();
+                let is_default = default_name.as_deref() == Some(cfg.name.as_str());
+                Some((idx, depth, is_default))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|&(_, depth, is_default)| (depth, is_default));
+
+    if let Some((idx, _, _)) = best_match {
+        let cfg = global.workspaces.into_iter().nth(idx).unwrap();
+        let name = cfg.name.clone();
+        return Ok(Some(resolve_from_config(
+            cfg,
+            WorkspaceSource::GlobalRegistry {
+                name,
+                path: global_path.to_path_buf(),
+            },
+            None,
+        )));
+    }
+
+    if let Some(default_name) = default_name {
         if let Some(cfg) = global
             .workspaces
             .into_iter()
@@ -418,7 +462,7 @@ pub fn resolve_workspace(
         }
     }
 
-    // 4. None configured
+    // 5. None configured
     Ok(None)
 }
 
@@ -560,5 +604,98 @@ mod tests {
         assert_eq!(loaded.default_workspace, None);
         assert_eq!(loaded.workspaces.len(), 1);
         assert_eq!(loaded.workspaces[0].name, "beta");
+    }
+
+    #[test]
+    fn test_resolve_global_workspace_matches_cwd_over_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let global_path = tmp.path().join("workspaces.toml");
+
+        let rune_dir = tmp.path().join("side").join("rune");
+        let rune_sub = rune_dir.join("src").join("tui");
+        let rune_sibling = tmp.path().join("side").join("rune-extra");
+        let nested_dir = rune_dir.join("vendor").join("subproj");
+        let pipelines_dir = tmp.path().join("work").join("concourse-pipelines");
+        let elsewhere = tmp.path().join("other");
+
+        for d in [
+            &rune_sub,
+            &rune_sibling,
+            &nested_dir,
+            &pipelines_dir,
+            &elsewhere,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let mk_ws = |name: &str, dir: &Path| WorkspaceConfig {
+            name: name.to_string(),
+            work_dir: Some(dir.to_string_lossy().to_string()),
+            backend: WorkspaceBackendKind::Notes,
+            notes: Some(NotesBinding {
+                url: "https://example.com".to_string(),
+                notebook: name.to_string(),
+            }),
+            local: None,
+        };
+
+        upsert_global_workspace(&global_path, mk_ws("rune", &rune_dir), false).unwrap();
+        upsert_global_workspace(&global_path, mk_ws("subproj", &nested_dir), false).unwrap();
+        // concourse-pipelines is the default_workspace
+        upsert_global_workspace(
+            &global_path,
+            mk_ws("concourse-pipelines", &pipelines_dir),
+            true,
+        )
+        .unwrap();
+
+        let cli = CliWorkspaceOverride::default();
+
+        // In rune/src/tui -> matches `rune` even though default_workspace is concourse-pipelines
+        let r_rune = resolve_workspace(&rune_sub, &global_path, &cli)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_rune.config.name, "rune");
+
+        // In nested subproj -> deepest match `subproj` wins over `rune`
+        let r_sub = resolve_workspace(&nested_dir, &global_path, &cli)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_sub.config.name, "subproj");
+
+        // Sibling prefix collision `rune-extra` must NOT match `rune` -> falls back to default
+        let r_sib = resolve_workspace(&rune_sibling, &global_path, &cli)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_sib.config.name, "concourse-pipelines");
+
+        // Unrelated directory -> falls back to default_workspace
+        let r_other = resolve_workspace(&elsewhere, &global_path, &cli)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_other.config.name, "concourse-pipelines");
+
+        // Tie on identical work_dir -> prefers default_workspace
+        upsert_global_workspace(&global_path, mk_ws("rune-alt", &rune_dir), true).unwrap();
+        let r_tie = resolve_workspace(&rune_dir, &global_path, &cli)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_tie.config.name, "rune-alt");
+
+        // Project .rune/workspace.toml still beats global work_dir matching
+        let proj_cfg = WorkspaceConfig {
+            name: "proj-override".to_string(),
+            work_dir: None,
+            backend: WorkspaceBackendKind::Local,
+            notes: None,
+            local: Some(LocalBinding {
+                path: ".rune/notes".to_string(),
+            }),
+        };
+        save_project_workspace(&rune_dir, &proj_cfg).unwrap();
+        let r_proj = resolve_workspace(&rune_sub, &global_path, &cli)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_proj.config.name, "proj-override");
     }
 }
