@@ -1505,15 +1505,21 @@ impl App {
                                 }
                                 _ => None,
                             };
-                            let work_dir = cfg
-                                .work_dir
-                                .as_deref()
-                                .map(expand_tilde)
-                                .unwrap_or_else(|| {
-                                    base_dir
-                                        .clone()
-                                        .unwrap_or_else(|| default_global_work_dir(&cfg.name))
-                                });
+                            let work_dir = match cfg.work_dir.as_deref() {
+                                Some(raw) if !raw.trim().is_empty() => {
+                                    let expanded = expand_tilde(raw.trim());
+                                    if expanded.is_absolute() {
+                                        expanded
+                                    } else if let Some(ref base) = base_dir {
+                                        base.join(expanded)
+                                    } else {
+                                        expanded
+                                    }
+                                }
+                                _ => base_dir
+                                    .clone()
+                                    .unwrap_or_else(|| default_global_work_dir(&cfg.name)),
+                            };
                             let local_notes_dir = if cfg.backend == WorkspaceBackendKind::Local {
                                 Some(
                                     cfg.local

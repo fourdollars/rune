@@ -562,6 +562,9 @@ impl SandboxExecutor {
             }
 
             for p in &overlay_paths {
+                if !p.exists() {
+                    continue;
+                }
                 if let Ok(rel) = p.strip_prefix(real_home_path) {
                     if rel.as_os_str().is_empty() {
                         continue;
@@ -569,20 +572,40 @@ impl SandboxExecutor {
 
                     let target_in_custom = custom_home.join(rel);
                     if !target_in_custom.exists() {
-                        if p.is_dir() {
-                            cleanup_dirs.push(target_in_custom.clone());
-                        } else {
-                            cleanup_files.push(target_in_custom.clone());
+                        let is_dir = p.is_dir();
+                        let mut missing_dirs: Vec<PathBuf> = Vec::new();
+                        if is_dir {
+                            missing_dirs.push(target_in_custom.clone());
                         }
                         let mut parent = target_in_custom.parent();
                         while let Some(pr) = parent {
                             if pr == custom_home || !pr.starts_with(custom_home) {
                                 break;
                             }
-                            if !pr.exists() && !cleanup_dirs.contains(&pr.to_path_buf()) {
-                                cleanup_dirs.push(pr.to_path_buf());
+                            if !pr.exists() && !missing_dirs.contains(&pr.to_path_buf()) {
+                                missing_dirs.push(pr.to_path_buf());
                             }
                             parent = pr.parent();
+                        }
+                        if is_dir {
+                            let _ = std::fs::create_dir_all(&target_in_custom);
+                        } else {
+                            if let Some(pr) = target_in_custom.parent() {
+                                let _ = std::fs::create_dir_all(pr);
+                            }
+                            let _ = std::fs::OpenOptions::new()
+                                .create(true)
+                                .write(true)
+                                .truncate(false)
+                                .open(&target_in_custom);
+                            if target_in_custom.exists() {
+                                cleanup_files.push(target_in_custom.clone());
+                            }
+                        }
+                        for d in missing_dirs {
+                            if d.is_dir() && !cleanup_dirs.contains(&d) {
+                                cleanup_dirs.push(d);
+                            }
                         }
                     }
 
@@ -1601,6 +1624,56 @@ mod tests {
         assert!(
             entries.is_empty(),
             "custom_home should not contain any leftover placeholder files/dirs, found: {:?}",
+            entries.iter().map(|e| e.file_name()).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sandbox_mount_home_overlay_dir_accessible_as_cwd() {
+        let custom_home = tempfile::tempdir_in("/var/tmp").expect("tempdir custom home");
+        let real_home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+        let real_home_path = PathBuf::from(&real_home);
+        if !real_home_path.exists() {
+            return;
+        }
+        // Only run when HOME is writable (e.g. skip inside read-only sandboxes).
+        let Ok(test_proj) = tempfile::tempdir_in(&real_home_path) else {
+            return;
+        };
+        let marker = test_proj.path().join("overlay_marker.txt");
+        std::fs::write(&marker, "ok").expect("write marker");
+
+        let mut config = SandboxConfig::default();
+        config.mount_home = Some(custom_home.path().to_path_buf());
+        config
+            .read_write_paths
+            .push(custom_home.path().to_path_buf());
+        config.read_write_paths.push(test_proj.path().to_path_buf());
+
+        let cwd_str = test_proj.path().to_string_lossy().to_string();
+        let executor = SandboxExecutor::new(config);
+        let result = executor
+            .run_shell_command("ls -1F '.'", Some(&cwd_str), None)
+            .await
+            .expect("should execute");
+        assert_eq!(
+            result.exit_code, 0,
+            "overlay workspace dir must be readable as '.', stderr={}",
+            result.stderr
+        );
+        assert!(
+            result.stdout.contains("overlay_marker.txt"),
+            "stdout should contain marker, got: {}",
+            result.stdout
+        );
+
+        let entries: Vec<_> = std::fs::read_dir(custom_home.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "custom_home placeholder should be cleaned up, found: {:?}",
             entries.iter().map(|e| e.file_name()).collect::<Vec<_>>()
         );
     }

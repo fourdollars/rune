@@ -2790,7 +2790,8 @@ impl Agent {
                 if let Some(path) = raw_path {
                     let p = self.resolve_tool_path(path);
                     return self.is_path_in_list(&p, &self.config.policy.allowed_paths_ro)
-                        || self.is_path_in_list(&p, &self.config.policy.allowed_paths_rw);
+                        || self.is_path_in_list(&p, &self.config.policy.allowed_paths_rw)
+                        || self.tools.is_path_in_work_dir(&p);
                 }
                 false
             }
@@ -2803,7 +2804,8 @@ impl Agent {
                     .and_then(|v| v.as_str());
                 if let Some(path) = raw_path {
                     let p = self.resolve_tool_path(path);
-                    return self.is_path_in_list(&p, &self.config.policy.allowed_paths_rw);
+                    return self.is_path_in_list(&p, &self.config.policy.allowed_paths_rw)
+                        || self.tools.is_path_in_work_dir(&p);
                 }
                 false
             }
@@ -2842,15 +2844,18 @@ impl Agent {
     }
 
     /// Resolve a potentially relative path to absolute for policy matching.
+    /// Uses the active workspace `work_dir` when set, otherwise `std::env::current_dir()`.
     fn resolve_tool_path(&self, path: &str) -> String {
         if path.starts_with('/') {
             path.to_string()
         } else {
-            format!(
-                "{}/{}",
-                std::env::current_dir().unwrap_or_default().display(),
-                path
-            )
+            let base = self
+                .tools
+                .work_dir()
+                .cloned()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_default();
+            format!("{}/{}", base.display(), path)
         }
     }
 
@@ -5363,6 +5368,42 @@ read(3, "root:x:0:0:...", 4096) = 1234"#;
             recorded,
             vec!["start:delete_markdown", "end:delete_markdown:false"]
         );
+    }
+
+    #[test]
+    fn test_is_already_allowed_and_resolve_respect_work_dir() {
+        let tmp_ws = tempfile::tempdir().unwrap();
+        let tmp_other = tempfile::tempdir().unwrap();
+        let mut config = RuneConfig::default();
+        config.policy.allowed_paths_ro.clear();
+        config.policy.allowed_paths_rw.clear();
+        let provider = ProviderRegistry::new();
+        let mut agent = Agent::new(config, provider, false, None);
+        agent.set_work_dir(Some(tmp_ws.path().to_path_buf()));
+
+        let rel_path = "README.md";
+        assert_eq!(
+            agent.resolve_tool_path(rel_path),
+            format!("{}/README.md", tmp_ws.path().display())
+        );
+        assert!(agent.is_already_allowed("read_file", &serde_json::json!({ "path": rel_path })));
+        assert!(agent.is_already_allowed("write_file", &serde_json::json!({ "path": rel_path })));
+
+        let abs_ws = tmp_ws
+            .path()
+            .join("src/main.rs")
+            .to_string_lossy()
+            .to_string();
+        assert!(agent.is_already_allowed("read_file", &serde_json::json!({ "path": abs_ws })));
+        assert!(agent.is_already_allowed("write_file", &serde_json::json!({ "path": abs_ws })));
+
+        let abs_other = tmp_other
+            .path()
+            .join("secret.rs")
+            .to_string_lossy()
+            .to_string();
+        assert!(!agent.is_already_allowed("read_file", &serde_json::json!({ "path": abs_other })));
+        assert!(!agent.is_already_allowed("write_file", &serde_json::json!({ "path": abs_other })));
     }
     #[tokio::test]
     async fn test_tool_status_callback_sequential_emits_start_and_end() {

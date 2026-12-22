@@ -316,17 +316,21 @@ impl ToolRegistry {
                 }
             }
         }
-        // Always include CWD and its parents so sandboxed commands can access the working directory.
-        // Landlock requires rules on parent directories for path traversal.
-        if let Ok(cwd) = std::env::current_dir() {
-            if !read_only.contains(&cwd) {
-                read_only.push(cwd);
+        // Always include CWD so non-workspace sandboxed commands can access the working directory.
+        // In workspace mode (`work_dir` is set), grant only the active `work_dir` so startup PWD
+        // does not leak across workspace switches.
+        if self.work_dir.is_none() {
+            if let Ok(cwd) = std::env::current_dir() {
+                if !read_only.contains(&cwd) {
+                    read_only.push(cwd);
+                }
             }
         }
-        // Canonicalize allowed_dirs (resolve "." to absolute path for Landlock)
+        // Canonicalize allowed_dirs (skip implicit "." when a workspace `work_dir` overrides CWD).
         let mut rw_paths: Vec<PathBuf> = self
             .allowed_dirs
             .iter()
+            .filter(|p| self.work_dir.is_none() || p.as_path() != std::path::Path::new("."))
             .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
             .collect();
         // Workspace `work_dir` is read-write by default (unless explicitly denied by policy).
@@ -830,7 +834,7 @@ stderr: {}",
         self.sandboxed_cmd(&cmd, 10, None).await
     }
 
-    fn is_path_in_work_dir(&self, path: &str) -> bool {
+    pub fn is_path_in_work_dir(&self, path: &str) -> bool {
         let Some(ref wd) = self.work_dir else {
             return false;
         };
@@ -1562,13 +1566,18 @@ impl ToolRegistry {
     }
 
     /// Resolve a relative path to absolute for policy matching.
+    /// Uses the active workspace `work_dir` when set, otherwise `std::env::current_dir()`.
     fn resolve_path(&self, path: &str) -> String {
         if path.starts_with('/') {
             Self::normalize_path(path)
         } else {
-            let abs = std::env::current_dir()
-                .map(|cwd| format!("{}/{}", cwd.display(), path))
-                .unwrap_or_else(|_| path.to_string());
+            let base = self
+                .work_dir
+                .clone()
+                .or_else(|| std::env::current_dir().ok());
+            let abs = base
+                .map(|dir| format!("{}/{}", dir.display(), path))
+                .unwrap_or_else(|| path.to_string());
             Self::normalize_path(&abs)
         }
     }
@@ -2702,6 +2711,36 @@ mod tests {
         let b_canon = std::fs::canonicalize(tmp_b.path()).unwrap();
         assert!(!cfg_b.read_write_paths.contains(&a_canon));
         assert!(cfg_b.read_write_paths.contains(&b_canon));
+    }
+
+    #[test]
+    fn test_work_dir_overrides_relative_resolve_and_skips_startup_cwd() {
+        let tmp_ws = tempfile::tempdir().unwrap();
+        let startup_cwd = std::env::current_dir().unwrap();
+        let startup_canon =
+            std::fs::canonicalize(&startup_cwd).unwrap_or_else(|_| startup_cwd.clone());
+        let ws_canon = std::fs::canonicalize(tmp_ws.path()).unwrap();
+
+        let mut reg = ToolRegistry::new(vec![PathBuf::from("/tmp"), PathBuf::from(".")]);
+        reg.set_work_dir(Some(tmp_ws.path().to_path_buf()));
+
+        // Relative resolve_path uses active work_dir, not startup cwd
+        assert_eq!(
+            reg.resolve_path("src/main.rs"),
+            format!("{}/src/main.rs", tmp_ws.path().display())
+        );
+
+        // Sandbox grants active work_dir RW and does not leak startup cwd via "." or read_only
+        let cfg = reg.sandbox(10).config().clone();
+        assert!(cfg.read_write_paths.contains(&ws_canon));
+        assert!(
+            !cfg.read_write_paths.contains(&startup_canon),
+            "implicit '.' should be skipped when work_dir is set"
+        );
+        assert!(
+            !cfg.read_only_paths.contains(&startup_cwd),
+            "startup cwd should not be added to read_only_paths when work_dir is set"
+        );
     }
 
     #[tokio::test]
