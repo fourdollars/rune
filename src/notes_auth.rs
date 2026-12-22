@@ -8,6 +8,149 @@ use sha2::{Digest, Sha256};
 
 use crate::markdown_store::NotesAuth;
 
+pub const DEVICE_CODE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
+
+/// Error returned when starting the RFC 8628 device authorization flow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceCodeError {
+    /// Server does not implement `/oauth/device/code` (HTTP 404/405).
+    Unsupported(String),
+    /// Network, parse, or server error.
+    Other(String),
+}
+
+impl std::fmt::Display for DeviceCodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported(msg) | Self::Other(msg) => write!(f, "{}", msg),
+        }
+    }
+}
+
+/// Detect whether the current terminal session is headless/remote and should not launch a browser.
+pub fn is_headless_env() -> bool {
+    is_headless_with(|k| std::env::var(k).ok(), cfg!(target_os = "linux"))
+}
+
+/// Testable helper for headless/remote detection.
+pub fn is_headless_with<F>(getenv: F, check_linux_display: bool) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let non_empty = |k: &str| getenv(k).is_some_and(|v| !v.trim().is_empty());
+    if non_empty("SSH_CONNECTION") || non_empty("SSH_CLIENT") || non_empty("SSH_TTY") {
+        return true;
+    }
+    if check_linux_display && !non_empty("DISPLAY") && !non_empty("WAYLAND_DISPLAY") {
+        return true;
+    }
+    false
+}
+
+/// Best-effort attempt to open `url` in the system browser. Returns `true` if spawn succeeded.
+pub fn open_browser(url: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(url).spawn().is_ok()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parse manually pasted OAuth callback input.
+/// Accepts a full callback URL (`http://127.0.0.1:PORT/callback?code=...&state=...`),
+/// a query string (`code=...&state=...`), or a bare authorization code.
+pub fn parse_callback_input(input: &str) -> Result<(String, Option<String>), String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("empty callback input".to_string());
+    }
+    let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+    let query = if let Some((_, q)) = without_fragment.split_once('?') {
+        Some(q)
+    } else if without_fragment.contains('=') {
+        Some(without_fragment)
+    } else {
+        None
+    };
+
+    let Some(q) = query else {
+        return Ok((trimmed.to_string(), None));
+    };
+
+    let mut code = None;
+    let mut state = None;
+    let mut err = None;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "code" => code = Some(percent_decode(v)),
+                "state" => state = Some(percent_decode(v)),
+                "error" => err = Some(percent_decode(v)),
+                _ => {}
+            }
+        }
+    }
+    if let Some(e) = err {
+        return Err(format!("authorization error: {}", e));
+    }
+    let code = code
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing code parameter in callback input".to_string())?;
+    Ok((code, state))
+}
+
 /// Stored credential type for a `rune notes` server URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -215,6 +358,150 @@ pub async fn exchange_code_for_token(
     })
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct DeviceAuthorizationResponse {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    #[serde(default)]
+    pub verification_uri_complete: Option<String>,
+    pub expires_in: u64,
+    #[serde(default = "default_device_poll_interval")]
+    pub interval: u64,
+}
+
+fn default_device_poll_interval() -> u64 {
+    5
+}
+
+#[derive(Debug, Deserialize)]
+struct OAuthErrorResponse {
+    error: String,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+/// Start RFC 8628 device authorization via `POST /oauth/device/code`.
+pub async fn request_device_code(
+    base_url: &str,
+    client_id: &str,
+) -> Result<DeviceAuthorizationResponse, DeviceCodeError> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| DeviceCodeError::Other(format!("failed to build HTTP client: {}", e)))?;
+    let url = format!("{}/oauth/device/code", normalize_url(base_url));
+    let body_encoded = format!("client_id={}", percent_encode(client_id));
+    let resp = client
+        .post(&url)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(body_encoded)
+        .send()
+        .await
+        .map_err(|e| DeviceCodeError::Other(format!("device code request failed: {}", e)))?;
+    let status = resp.status();
+    let body = resp.text().await.map_err(|e| {
+        DeviceCodeError::Other(format!("failed to read device code response: {}", e))
+    })?;
+    if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+    {
+        return Err(DeviceCodeError::Unsupported(format!(
+            "server does not support device authorization ({})",
+            status
+        )));
+    }
+    if !status.is_success() {
+        return Err(DeviceCodeError::Other(format!(
+            "device code request failed ({}): {}",
+            status, body
+        )));
+    }
+    serde_json::from_str(&body)
+        .map_err(|e| DeviceCodeError::Other(format!("invalid device code response JSON: {}", e)))
+}
+
+/// Poll `POST /oauth/token` using RFC 8628 device_code grant until approved, denied, or expired.
+pub async fn poll_device_token(
+    base_url: &str,
+    device_code: &str,
+    initial_interval_secs: u64,
+    expires_in_secs: u64,
+) -> Result<CredentialEntry, String> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("failed to build HTTP client: {}", e))?;
+    let url = format!("{}/oauth/token", normalize_url(base_url));
+    let body_encoded = format!(
+        "grant_type={}&device_code={}",
+        percent_encode(DEVICE_CODE_GRANT_TYPE),
+        percent_encode(device_code),
+    );
+    let mut interval_secs = initial_interval_secs.clamp(1, 30);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(expires_in_secs);
+
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err("device authorization timed out".to_string());
+        }
+        let sleep_dur = std::time::Duration::from_secs(interval_secs)
+            .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        tokio::time::sleep(sleep_dur).await;
+
+        let resp = client
+            .post(&url)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(body_encoded.clone())
+            .send()
+            .await
+            .map_err(|e| format!("device token poll failed: {}", e))?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("failed to read token response: {}", e))?;
+        if status.is_success() {
+            let parsed: TokenResponse = serde_json::from_str(&body)
+                .map_err(|e| format!("invalid token response JSON: {}", e))?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let expires_at = parsed.expires_in.map(|secs| now + secs);
+            return Ok(CredentialEntry {
+                kind: AuthKind::Bearer,
+                secret: parsed.access_token,
+                login: None,
+                expires_at,
+            });
+        }
+        if let Ok(err) = serde_json::from_str::<OAuthErrorResponse>(&body) {
+            match err.error.as_str() {
+                "authorization_pending" => continue,
+                "slow_down" => {
+                    interval_secs = (interval_secs + 5).min(30);
+                    continue;
+                }
+                "access_denied" => return Err("authorization denied by user".to_string()),
+                "expired_token" => return Err("device authorization code expired".to_string()),
+                _ => {
+                    let detail = err.error_description.unwrap_or(err.error);
+                    return Err(format!("device authorization failed: {}", detail));
+                }
+            }
+        }
+        return Err(format!("device token poll failed ({}): {}", status, body));
+    }
+}
+
 /// Authenticate using `POST /auth/local` and extract the `rune_sid` session cookie.
 pub async fn local_login(
     base_url: &str,
@@ -392,6 +679,154 @@ mod tests {
             NotesAuth::Bearer("tok-123".to_string())
         );
         assert_eq!(loaded.notes_auth_for("http://other:9527"), NotesAuth::None);
+    }
+
+    #[test]
+    fn test_is_headless_with() {
+        let env_from = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_string())
+            }
+        };
+
+        // Desktop Linux with DISPLAY
+        assert!(!is_headless_with(env_from(&[("DISPLAY", ":0")]), true));
+        // Desktop Linux with Wayland
+        assert!(!is_headless_with(
+            env_from(&[("WAYLAND_DISPLAY", "wayland-0")]),
+            true
+        ));
+        // Headless Linux without DISPLAY/WAYLAND_DISPLAY
+        assert!(is_headless_with(env_from(&[]), true));
+        // macOS without DISPLAY (not headless)
+        assert!(!is_headless_with(env_from(&[]), false));
+        // SSH session on any platform
+        assert!(is_headless_with(
+            env_from(&[
+                ("DISPLAY", ":0"),
+                ("SSH_CONNECTION", "1.2.3.4 22 5.6.7.8 22")
+            ]),
+            true
+        ));
+        assert!(is_headless_with(
+            env_from(&[("SSH_CLIENT", "1.2.3.4 22 22")]),
+            false
+        ));
+        assert!(is_headless_with(
+            env_from(&[("SSH_TTY", "/dev/pts/0")]),
+            false
+        ));
+    }
+
+    #[test]
+    fn test_parse_callback_input() {
+        assert_eq!(
+            parse_callback_input("http://127.0.0.1:38683/callback?code=abc123&state=st%2D1")
+                .unwrap(),
+            ("abc123".to_string(), Some("st-1".to_string()))
+        );
+        assert_eq!(
+            parse_callback_input("?code=xyz&state=s1#frag").unwrap(),
+            ("xyz".to_string(), Some("s1".to_string()))
+        );
+        assert_eq!(
+            parse_callback_input("code=xyz&state=s2").unwrap(),
+            ("xyz".to_string(), Some("s2".to_string()))
+        );
+        assert_eq!(
+            parse_callback_input("  bare_code_99  ").unwrap(),
+            ("bare_code_99".to_string(), None)
+        );
+        assert!(parse_callback_input("   ").is_err());
+        assert!(parse_callback_input("http://127.0.0.1:1/callback?error=access_denied").is_err());
+        assert!(parse_callback_input("http://127.0.0.1:1/callback?state=only_state").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_request_device_code_unsupported_on_404() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        crate::provider::init_crypto_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let err = request_device_code(&format!("http://{}", addr), "rune-tui")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DeviceCodeError::Unsupported(_)));
+    }
+
+    #[tokio::test]
+    async fn test_poll_device_token_pending_slow_down_then_success() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        crate::provider::init_crypto_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let responses = [
+                (
+                    "400 Bad Request",
+                    r#"{"error":"authorization_pending","error_description":"pending"}"#,
+                ),
+                (
+                    "200 OK",
+                    r#"{"access_token":"dev-tok-99","token_type":"Bearer","expires_in":3600}"#,
+                ),
+            ];
+            for (status, body) in responses {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        status,
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+        let entry = poll_device_token(&format!("http://{}", addr), "dc-1", 1, 15)
+            .await
+            .unwrap();
+        assert_eq!(entry.kind, AuthKind::Bearer);
+        assert_eq!(entry.secret, "dev-tok-99");
+        assert!(entry.expires_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_poll_device_token_access_denied() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        crate::provider::init_crypto_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"error":"access_denied","error_description":"denied"}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let err = poll_device_token(&format!("http://{}", addr), "dc-2", 1, 15)
+            .await
+            .unwrap_err();
+        assert!(err.contains("denied"));
     }
 
     #[tokio::test]

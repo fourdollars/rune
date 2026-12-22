@@ -1123,6 +1123,15 @@ pub async fn run(config: RuneConfig, opts: NotesOptions) {
             get(oauth_pkce::oauth_protected_resource_handler),
         )
         .route("/oauth/authorize", get(oauth_pkce::oauth_authorize_handler))
+        .route("/oauth/device", get(oauth_pkce::oauth_device_page_handler))
+        .route(
+            "/oauth/device/code",
+            post(oauth_pkce::oauth_device_code_handler),
+        )
+        .route(
+            "/oauth/device/approve",
+            post(oauth_pkce::oauth_device_approve_handler),
+        )
         .route("/oauth/token", post(oauth_pkce::oauth_token_handler))
         .route("/oauth/register", post(oauth_pkce::oauth_register_handler))
         .route("/oauth/revoke", post(oauth_pkce::oauth_revoke_handler));

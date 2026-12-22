@@ -23,7 +23,9 @@ use crate::config;
 use crate::markdown_store::{LocalDirStore, MarkdownStore, NotesAuth, RuneNotesStore};
 use crate::notes_auth::{
     build_authorize_url, default_credentials_path, exchange_code_for_token, generate_pkce_pair,
-    local_login, random_urlsafe_token, start_loopback_callback, CredentialsStore,
+    is_headless_env, local_login, open_browser, parse_callback_input, poll_device_token,
+    random_urlsafe_token, request_device_code, start_loopback_callback, CredentialsStore,
+    DeviceCodeError,
 };
 use crate::tui::app::{ActorCmd, App, AppMsg, UiAction};
 use crate::workspace::{
@@ -37,6 +39,8 @@ pub struct TuiCliArgs {
     pub ws_override: CliWorkspaceOverride,
     pub local_login: bool,
     pub username: Option<String>,
+    pub no_browser: bool,
+    pub force_browser: bool,
 }
 
 pub fn parse_args(args: &[String]) -> TuiCliArgs {
@@ -79,6 +83,12 @@ pub fn parse_args(args: &[String]) -> TuiCliArgs {
                 parsed.username = Some(args[i + 1].clone());
                 i += 1;
             }
+            "--no-browser" | "--device" => {
+                parsed.no_browser = true;
+            }
+            "--browser" => {
+                parsed.force_browser = true;
+            }
             _ => {}
         }
         i += 1;
@@ -93,7 +103,7 @@ pub fn format_tui_help() -> &'static str {
 Launch the full-screen workspace TUI backed by Rune Notes or a local directory.
 
 Commands:
-  login  Authenticate with a Rune Notes server (OAuth PKCE or local login)
+  login  Authenticate with a Rune Notes server (OAuth PKCE, device flow, or local login)
 
 Options:
   -c, --config <path>      Path to rune.toml config file
@@ -113,11 +123,17 @@ pub fn format_tui_login_help() -> &'static str {
     "Usage: rune tui login --notes-url <url> [OPTIONS]
 
 Authenticate with a Rune Notes server and save credentials (mode 0600).
+Uses OAuth PKCE loopback in desktop environments and automatically switches
+to RFC 8628 device authorization in headless/SSH sessions (falling back to
+manual callback paste if the server does not support device flow).
 
 Options:
       --notes-url <url>    Rune Notes server base URL (required)
-      --local              Use local username/password login instead of OAuth PKCE
+      --local              Use local username/password login instead of OAuth
   -u, --username <user>    Username for local login (prompted if omitted)
+      --no-browser         Skip opening a browser and use device authorization flow
+      --device             Alias for --no-browser
+      --browser            Force browser loopback OAuth PKCE flow even over SSH/headless
   -h, --help               Print help
 "
 }
@@ -140,9 +156,150 @@ pub async fn run_cli(raw_args: &[String]) -> Result<(), String> {
     run_tui(args).await
 }
 
+async fn run_device_login_flow(
+    base_url: &str,
+) -> Result<crate::notes_auth::CredentialEntry, DeviceCodeError> {
+    let device = request_device_code(base_url, "rune-tui").await?;
+    println!(
+        "To authorize Rune TUI, visit:\n\n  {}\n\nand enter code:\n\n  {}\n",
+        device.verification_uri, device.user_code
+    );
+    if let Some(ref complete) = device.verification_uri_complete {
+        println!("Or open this link directly:\n\n  {}\n", complete);
+    }
+    let mins = device.expires_in.div_ceil(60);
+    println!("Waiting for authorization (expires in {} min)...", mins);
+    poll_device_token(
+        base_url,
+        &device.device_code,
+        device.interval,
+        device.expires_in,
+    )
+    .await
+    .map_err(DeviceCodeError::Other)
+}
+
+async fn wait_for_callback_or_stdin(
+    rx: tokio::sync::oneshot::Receiver<Result<(String, String), String>>,
+    expected_state: &str,
+    timeout_dur: Duration,
+) -> Result<String, String> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<String>(4);
+    let stdin_task = tokio::spawn(async move {
+        let mut lines = BufReader::new(tokio::io::stdin()).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if !line.trim().is_empty() && stdin_tx.send(line).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let deadline = tokio::time::Instant::now() + timeout_dur;
+    let mut loopback_rx = rx;
+    let mut stdin_open = true;
+
+    let result = loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break Err(format!(
+                "authorization timed out after {}s",
+                timeout_dur.as_secs()
+            ));
+        }
+
+        if stdin_open {
+            tokio::select! {
+                _ = tokio::time::sleep(remaining) => {
+                    break Err(format!("authorization timed out after {}s", timeout_dur.as_secs()));
+                }
+                res = &mut loopback_rx => {
+                    let (code, returned_state) = res
+                        .map_err(|_| "authorization callback channel closed".to_string())??;
+                    if returned_state != expected_state {
+                        break Err("OAuth state mismatch — aborting".to_string());
+                    }
+                    break Ok(code);
+                }
+                maybe_line = stdin_rx.recv() => {
+                    match maybe_line {
+                        Some(line) => {
+                            match parse_callback_input(&line) {
+                                Ok((code, maybe_state)) => {
+                                    if let Some(s) = maybe_state {
+                                        if s != expected_state {
+                                            break Err("OAuth state mismatch — aborting".to_string());
+                                        }
+                                    }
+                                    break Ok(code);
+                                }
+                                Err(e) => {
+                                    eprintln!("Invalid callback input ({}). Please paste the full redirect URL or code:", e);
+                                }
+                            }
+                        }
+                        None => {
+                            stdin_open = false;
+                        }
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                _ = tokio::time::sleep(remaining) => {
+                    break Err(format!("authorization timed out after {}s", timeout_dur.as_secs()));
+                }
+                res = &mut loopback_rx => {
+                    let (code, returned_state) = res
+                        .map_err(|_| "authorization callback channel closed".to_string())??;
+                    if returned_state != expected_state {
+                        break Err("OAuth state mismatch — aborting".to_string());
+                    }
+                    break Ok(code);
+                }
+            }
+        }
+    };
+
+    stdin_task.abort();
+    result
+}
+
+async fn run_manual_pkce_flow(
+    base_url: &str,
+    prefetched: Option<(
+        String,
+        String,
+        String,
+        String,
+        tokio::sync::oneshot::Receiver<Result<(String, String), String>>,
+    )>,
+) -> Result<crate::notes_auth::CredentialEntry, String> {
+    let (verifier, state, redirect_uri, auth_url, rx) = match prefetched {
+        Some(p) => p,
+        None => {
+            let (verifier, challenge) = generate_pkce_pair()?;
+            let state = random_urlsafe_token(16)?;
+            let (redirect_uri, rx) = start_loopback_callback().await?;
+            let auth_url = build_authorize_url(base_url, &redirect_uri, &challenge, &state);
+            (verifier, state, redirect_uri, auth_url, rx)
+        }
+    };
+    println!(
+        "Open this URL in your browser to authorize Rune TUI:\n\n  {}\n",
+        auth_url
+    );
+    println!(
+        "Waiting for callback, or paste the redirected callback URL (or code) here and press Enter:"
+    );
+    let code = wait_for_callback_or_stdin(rx, &state, Duration::from_secs(180)).await?;
+    exchange_code_for_token(base_url, &code, &redirect_uri, &verifier).await
+}
+
 async fn run_login_cli(args: &TuiCliArgs) -> Result<(), String> {
     let base_url = args.ws_override.notes_url.clone().ok_or_else(|| {
-        "usage: rune tui login --notes-url <url> [--local --username <user>]".to_string()
+        "usage: rune tui login --notes-url <url> [--local --username <user>] [--no-browser|--device|--browser]".to_string()
     })?;
     let creds_path = default_credentials_path();
     let mut store = CredentialsStore::load(&creds_path)?;
@@ -165,27 +322,60 @@ async fn run_login_cli(args: &TuiCliArgs) -> Result<(), String> {
             .read_line(&mut password)
             .map_err(|e| format!("failed to read password: {}", e))?;
         local_login(&base_url, &username, password.trim()).await?
+    } else if args.no_browser || (!args.force_browser && is_headless_env()) {
+        if !args.no_browser {
+            println!("Headless/SSH environment detected — using device authorization flow.");
+        }
+        match run_device_login_flow(&base_url).await {
+            Ok(entry) => entry,
+            Err(DeviceCodeError::Unsupported(_)) => {
+                eprintln!(
+                    "Server does not support device authorization yet; falling back to manual callback paste."
+                );
+                run_manual_pkce_flow(&base_url, None).await?
+            }
+            Err(DeviceCodeError::Other(e)) => return Err(e),
+        }
     } else {
         let (verifier, challenge) = generate_pkce_pair()?;
         let state = random_urlsafe_token(16)?;
         let (redirect_uri, rx) = start_loopback_callback().await?;
         let auth_url = build_authorize_url(&base_url, &redirect_uri, &challenge, &state);
-        println!(
-            "Open this URL in your browser to authorize Rune TUI:\n\n  {}\n",
-            auth_url
-        );
-        let _ = std::process::Command::new("xdg-open")
-            .arg(&auth_url)
-            .spawn();
-
-        let (code, returned_state) = tokio::time::timeout(Duration::from_secs(180), rx)
-            .await
-            .map_err(|_| "authorization timed out after 180s".to_string())?
-            .map_err(|_| "authorization callback channel closed".to_string())??;
-        if returned_state != state {
-            return Err("OAuth state mismatch — aborting".to_string());
+        if open_browser(&auth_url) {
+            println!(
+                "Opening your browser to authorize Rune TUI. If it doesn't open, visit:\n\n  {}\n",
+                auth_url
+            );
+            println!(
+                "Waiting for callback (or paste the redirected callback URL / code and press Enter):"
+            );
+            let code = wait_for_callback_or_stdin(rx, &state, Duration::from_secs(180)).await?;
+            exchange_code_for_token(&base_url, &code, &redirect_uri, &verifier).await?
+        } else if !args.force_browser {
+            println!(
+                "Could not launch a browser automatically — falling back to device authorization flow."
+            );
+            match run_device_login_flow(&base_url).await {
+                Ok(entry) => entry,
+                Err(DeviceCodeError::Unsupported(_)) => {
+                    eprintln!(
+                        "Server does not support device authorization yet; falling back to manual callback paste."
+                    );
+                    run_manual_pkce_flow(
+                        &base_url,
+                        Some((verifier, state, redirect_uri, auth_url, rx)),
+                    )
+                    .await?
+                }
+                Err(DeviceCodeError::Other(e)) => return Err(e),
+            }
+        } else {
+            run_manual_pkce_flow(
+                &base_url,
+                Some((verifier, state, redirect_uri, auth_url, rx)),
+            )
+            .await?
         }
-        exchange_code_for_token(&base_url, &code, &redirect_uri, &verifier).await?
     };
 
     store.set(&base_url, entry);
@@ -614,6 +804,35 @@ mod tests {
         assert!(login.is_login);
         assert!(login.local_login);
         assert_eq!(login.username.as_deref(), Some("admin"));
+        assert!(!login.no_browser);
+        assert!(!login.force_browser);
+
+        let no_browser_raw: Vec<String> = vec![
+            "login",
+            "--notes-url",
+            "https://example.com",
+            "--no-browser",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let nb = parse_args(&no_browser_raw);
+        assert!(nb.no_browser);
+        assert!(!nb.force_browser);
+
+        let device_raw: Vec<String> =
+            vec!["login", "--notes-url", "https://example.com", "--device"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+        assert!(parse_args(&device_raw).no_browser);
+
+        let browser_raw: Vec<String> =
+            vec!["login", "--notes-url", "https://example.com", "--browser"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+        assert!(parse_args(&browser_raw).force_browser);
     }
 
     #[test]
@@ -628,6 +847,9 @@ mod tests {
         assert!(login_help.contains("Usage: rune tui login --notes-url <url> [OPTIONS]"));
         assert!(login_help.contains("\n      --local"));
         assert!(login_help.contains("\n  -u, --username"));
+        assert!(login_help.contains("\n      --no-browser"));
+        assert!(login_help.contains("\n      --device"));
+        assert!(login_help.contains("\n      --browser"));
     }
 
     #[tokio::test]
