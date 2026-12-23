@@ -208,9 +208,13 @@ pub async fn handle_tool_call(
 ) -> Result<Value, String> {
     match name {
         "list_notebooks" => {
+            let is_guest = role == Role::Guest;
             let notes = state.chat_db.list_notes().map_err(|e| e.to_string())?;
             let mut result = Vec::new();
             for n in notes {
+                if is_guest && !n.public {
+                    continue;
+                }
                 result.push(json!({
                     "id": n.id,
                     "name": n.name,
@@ -229,12 +233,21 @@ pub async fn handle_tool_call(
                 .get("note_id")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing note_id")?;
+            if !crate::serve::api::is_safe_note_id(note_id) {
+                return Err("Invalid note id".to_string());
+            }
+            let is_guest = role == Role::Guest;
+            if is_guest && !state.chat_db.is_note_public(note_id) {
+                return Err("Forbidden: notebook is private".to_string());
+            }
             let md_dir = state.note_markdown_dir(note_id);
             let mut files: Vec<String> = Vec::new();
             if let Ok(mut rd) = tokio::fs::read_dir(&md_dir).await {
                 while let Ok(Some(entry)) = rd.next_entry().await {
                     let name = entry.file_name().to_string_lossy().to_string();
-                    if name.ends_with(".md") {
+                    if name.ends_with(".md")
+                        && (!is_guest || state.chat_db.is_file_public(note_id, &name))
+                    {
                         files.push(name);
                     }
                 }
@@ -256,6 +269,18 @@ pub async fn handle_tool_call(
                 .get("filename")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing filename")?;
+            if !crate::serve::api::is_safe_note_id(note_id) {
+                return Err("Invalid note id".to_string());
+            }
+            if !crate::serve::api::is_valid_filename(filename) {
+                return Err(format!("Invalid filename: {}", filename));
+            }
+            if role == Role::Guest
+                && (!state.chat_db.is_note_public(note_id)
+                    || !state.chat_db.is_file_public(note_id, filename))
+            {
+                return Err("Forbidden: note or file is private".to_string());
+            }
             let file_path = state.note_markdown_dir(note_id).join(filename);
             let content = tokio::fs::read_to_string(&file_path)
                 .await
@@ -272,27 +297,48 @@ pub async fn handle_tool_call(
                 .get("query")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing query")?;
+            let is_guest = role == Role::Guest;
             let notes = state.chat_db.list_notes().map_err(|e| e.to_string())?;
+            let q_lower = query.to_lowercase();
             let mut matches = Vec::new();
 
             for n in notes {
+                if is_guest && !n.public {
+                    continue;
+                }
+                let public_files = if is_guest {
+                    Some(
+                        state
+                            .chat_db
+                            .list_public_files(&n.id)
+                            .into_iter()
+                            .collect::<std::collections::HashSet<String>>(),
+                    )
+                } else {
+                    None
+                };
                 let md_dir = state.note_markdown_dir(&n.id);
                 if let Ok(mut rd) = tokio::fs::read_dir(&md_dir).await {
                     while let Ok(Some(entry)) = rd.next_entry().await {
                         let fname = entry.file_name().to_string_lossy().to_string();
-                        if fname.ends_with(".md") {
-                            let file_path = entry.path();
-                            if let Ok(content) = tokio::fs::read_to_string(&file_path).await {
-                                let c_lower = content.to_lowercase();
-                                let q_lower = query.to_lowercase();
-                                let f_lower = fname.to_lowercase();
-                                if c_lower.contains(&q_lower) || f_lower.contains(&q_lower) {
-                                    matches.push(json!({
-                                        "note_id": n.id,
-                                        "note_name": n.name,
-                                        "filename": fname,
-                                    }));
-                                }
+                        if !fname.ends_with(".md") {
+                            continue;
+                        }
+                        if let Some(ref allowed) = public_files {
+                            if !allowed.contains(&fname) {
+                                continue;
+                            }
+                        }
+                        let file_path = entry.path();
+                        if let Ok(content) = tokio::fs::read_to_string(&file_path).await {
+                            let c_lower = content.to_lowercase();
+                            let f_lower = fname.to_lowercase();
+                            if c_lower.contains(&q_lower) || f_lower.contains(&q_lower) {
+                                matches.push(json!({
+                                    "note_id": n.id,
+                                    "note_name": n.name,
+                                    "filename": fname,
+                                }));
                             }
                         }
                     }
@@ -1190,5 +1236,214 @@ mod tests {
                 name
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_mcp_read_tools_enforce_visibility_for_guest() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(&tmp);
+
+        // Private notebook with a private file and a file individually marked public
+        state
+            .chat_db
+            .create_note("priv-note", "Private Note", None)
+            .unwrap();
+        state.chat_db.set_note_public("priv-note", false).unwrap();
+        let priv_dir = state.note_markdown_dir("priv-note");
+        tokio::fs::create_dir_all(&priv_dir).await.unwrap();
+        tokio::fs::write(priv_dir.join("secret.md"), "# TOP SECRET PRIVATE")
+            .await
+            .unwrap();
+        tokio::fs::write(priv_dir.join("flagged-pub.md"), "# STILL PRIVATE NOTE")
+            .await
+            .unwrap();
+        state
+            .chat_db
+            .set_file_public("priv-note", "flagged-pub.md", true)
+            .unwrap();
+
+        // Public notebook with one public file and one private file
+        state
+            .chat_db
+            .create_note("pub-note", "Public Note", None)
+            .unwrap();
+        state.chat_db.set_note_public("pub-note", true).unwrap();
+        let pub_dir = state.note_markdown_dir("pub-note");
+        tokio::fs::create_dir_all(&pub_dir).await.unwrap();
+        tokio::fs::write(pub_dir.join("open.md"), "# PUBLIC HELLO")
+            .await
+            .unwrap();
+        tokio::fs::write(pub_dir.join("hidden.md"), "# HIDDEN IN PUBLIC")
+            .await
+            .unwrap();
+        state
+            .chat_db
+            .set_file_public("pub-note", "open.md", true)
+            .unwrap();
+        state
+            .chat_db
+            .set_file_public("pub-note", "hidden.md", false)
+            .unwrap();
+
+        // Guest list_notebooks: only pub-note
+        let res = handle_tool_call(&state, "list_notebooks", json!({}), Role::Guest)
+            .await
+            .unwrap();
+        let text = res["content"][0]["text"].as_str().unwrap();
+        let notes: Vec<Value> = serde_json::from_str(text).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["id"], "pub-note");
+
+        // Guest list_note_files: blocked on private note, filtered on public note
+        let err = handle_tool_call(
+            &state,
+            "list_note_files",
+            json!({"note_id": "priv-note"}),
+            Role::Guest,
+        )
+        .await;
+        assert!(err.is_err(), "Guest must not list private notebook files");
+
+        let res = handle_tool_call(
+            &state,
+            "list_note_files",
+            json!({"note_id": "pub-note"}),
+            Role::Guest,
+        )
+        .await
+        .unwrap();
+        let files: Vec<String> =
+            serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(files, vec!["open.md"]);
+
+        // Guest read_note_file: blocked on private note and private file; allowed on public file
+        for (note_id, filename) in [
+            ("priv-note", "secret.md"),
+            ("priv-note", "flagged-pub.md"),
+            ("pub-note", "hidden.md"),
+        ] {
+            let err = handle_tool_call(
+                &state,
+                "read_note_file",
+                json!({"note_id": note_id, "filename": filename}),
+                Role::Guest,
+            )
+            .await;
+            assert!(err.is_err(), "Guest must not read {}/{}", note_id, filename);
+        }
+
+        let res = handle_tool_call(
+            &state,
+            "read_note_file",
+            json!({"note_id": "pub-note", "filename": "open.md"}),
+            Role::Guest,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["content"][0]["text"], "# PUBLIC HELLO");
+
+        // Guest search_notes: never matches private notes or private files (content or filename)
+        for query in [
+            "TOP SECRET",
+            "STILL PRIVATE",
+            "HIDDEN IN PUBLIC",
+            "secret",
+            "hidden",
+        ] {
+            let res =
+                handle_tool_call(&state, "search_notes", json!({"query": query}), Role::Guest)
+                    .await
+                    .unwrap();
+            let matches: Vec<Value> =
+                serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert!(
+                matches.is_empty(),
+                "Guest search for '{}' leaked matches: {:?}",
+                query,
+                matches
+            );
+        }
+
+        let res = handle_tool_call(
+            &state,
+            "search_notes",
+            json!({"query": "PUBLIC"}),
+            Role::Guest,
+        )
+        .await
+        .unwrap();
+        let matches: Vec<Value> =
+            serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["note_id"], "pub-note");
+        assert_eq!(matches[0]["filename"], "open.md");
+
+        // User and Admin keep full read access (consistent with REST/SSE API)
+        for role in [Role::User, Role::Admin] {
+            let res = handle_tool_call(&state, "list_notebooks", json!({}), role.clone())
+                .await
+                .unwrap();
+            let notes: Vec<Value> =
+                serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(notes.len(), 2);
+
+            let res = handle_tool_call(
+                &state,
+                "read_note_file",
+                json!({"note_id": "priv-note", "filename": "secret.md"}),
+                role.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(res["content"][0]["text"], "# TOP SECRET PRIVATE");
+
+            let res =
+                handle_tool_call(&state, "search_notes", json!({"query": "TOP SECRET"}), role)
+                    .await
+                    .unwrap();
+            let matches: Vec<Value> =
+                serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0]["note_id"], "priv-note");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mcp_read_tools_reject_invalid_ids_and_filenames() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(&tmp);
+
+        state
+            .chat_db
+            .create_note("pub-note", "pub-note", None)
+            .unwrap();
+        state.chat_db.set_note_public("pub-note", true).unwrap();
+
+        assert!(handle_tool_call(
+            &state,
+            "list_note_files",
+            json!({"note_id": "../escape"}),
+            Role::Admin,
+        )
+        .await
+        .is_err());
+
+        assert!(handle_tool_call(
+            &state,
+            "read_note_file",
+            json!({"note_id": "../escape", "filename": "secret.md"}),
+            Role::Admin,
+        )
+        .await
+        .is_err());
+
+        assert!(handle_tool_call(
+            &state,
+            "read_note_file",
+            json!({"note_id": "pub-note", "filename": "../secret.md"}),
+            Role::Admin,
+        )
+        .await
+        .is_err());
     }
 }

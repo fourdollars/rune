@@ -256,7 +256,7 @@ pub async fn handle_mcp_post(
             }
         }
         "resources/list" => {
-            let res_list = resources::list_resources(&state).await;
+            let res_list = resources::list_resources(&state, role.clone()).await;
             let resp = McpJsonRpcResponse::success(req.id, json!({ "resources": res_list }));
             json_response(resp)
         }
@@ -264,7 +264,7 @@ pub async fn handle_mcp_post(
             let params = req.params.clone().unwrap_or(Value::Null);
             let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
 
-            match resources::read_resource(&state, uri).await {
+            match resources::read_resource(&state, uri, role.clone()).await {
                 Ok(res) => {
                     let resp = McpJsonRpcResponse::success(req.id, res);
                     json_response(resp)
@@ -608,5 +608,126 @@ mod tests {
         let body: Value = serde_json::from_slice(&body_bytes).unwrap();
         assert_eq!(body["id"], 2);
         assert_eq!(body["error"]["code"], -32601);
+    }
+
+    #[tokio::test]
+    async fn test_handle_mcp_post_guest_visibility_enforced() {
+        use axum::extract::State;
+        use axum::http::HeaderValue;
+        use http_body_util::BodyExt;
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (admin_broadcast_tx, _) = tokio::sync::broadcast::channel(256);
+        let db_path = tmp.path().join("test.db");
+        let db = crate::serve::ChatDb::open(&db_path).unwrap();
+        let state = ServerState {
+            config: Arc::new(std::sync::RwLock::new(crate::config::RuneConfig::default())),
+            config_meta: Arc::new(crate::serve::ConfigMeta::default()),
+            sessions: crate::serve::oauth::SessionStore::new(),
+            files: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            active_file: Arc::new(tokio::sync::RwLock::new(String::new())),
+            models: Arc::new(tokio::sync::RwLock::new(vec![])),
+            rooms: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            global_default_model: Arc::new(tokio::sync::RwLock::new("gpt-5-mini".into())),
+            admin_broadcast_tx,
+            chat_db: db,
+            data_dir: tmp.path().join(".rune"),
+            oauth_codes: crate::serve::oauth_pkce::AuthCodeStore::new(),
+            oauth_tokens: crate::serve::oauth_pkce::OAuthTokenStore::new(),
+            oauth_providers: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            mcp_sessions: crate::mcp::mcp_session::McpSessionStore::new(),
+            provider_registry: Arc::new(tokio::sync::RwLock::new(
+                crate::provider::ProviderRegistry::new(),
+            )),
+            running_cron_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+            search_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+        };
+
+        // Private notebook
+        state
+            .chat_db
+            .create_note("secret-project", "secret-project", None)
+            .unwrap();
+        state
+            .chat_db
+            .set_note_public("secret-project", false)
+            .unwrap();
+        let priv_dir = state.note_markdown_dir("secret-project");
+        tokio::fs::create_dir_all(&priv_dir).await.unwrap();
+        tokio::fs::write(priv_dir.join("classified.md"), "# TOP SECRET")
+            .await
+            .unwrap();
+
+        // Guest session
+        let guest_session = crate::serve::oauth::Session {
+            id: "guest_sid".to_string(),
+            login: "guest".to_string(),
+            role: crate::serve::oauth::Role::Guest,
+            avatar_url: "".to_string(),
+            expires_at: (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 3600) as i64,
+        };
+        state.sessions.insert(guest_session).await;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            HeaderValue::from_str("rune_sid=guest_sid").unwrap(),
+        );
+
+        // resources/list omits private notebook
+        let req_body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "resources/list",
+            "params": {}
+        }))
+        .unwrap();
+        let resp = handle_mcp_post(State(state.clone()), headers.clone(), req_body.into()).await;
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let uris: Vec<&str> = body["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["uri"].as_str())
+            .collect();
+        assert!(!uris.iter().any(|u| u.contains("secret-project")));
+
+        // resources/read returns error on private file
+        let req_body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "resources/read",
+            "params": { "uri": "rune://notes/secret-project/classified.md" }
+        }))
+        .unwrap();
+        let resp = handle_mcp_post(State(state.clone()), headers.clone(), req_body.into()).await;
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(body.get("error").is_some());
+
+        // tools/call read_note_file returns isError: true on private file
+        let req_body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "read_note_file",
+                "arguments": {
+                    "note_id": "secret-project",
+                    "filename": "classified.md"
+                }
+            }
+        }))
+        .unwrap();
+        let resp = handle_mcp_post(State(state), headers, req_body.into()).await;
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["result"]["isError"], true);
     }
 }
