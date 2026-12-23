@@ -93,6 +93,25 @@ fn rainbow_spans(text: &str, phase_secs: f32) -> Vec<Span<'static>> {
         .collect()
 }
 
+fn copilot_braille_meter(pct: Option<f64>) -> String {
+    const LEFT_COL: [u32; 5] = [0x00, 0x40, 0x44, 0x46, 0x47];
+    const RIGHT_COL: [u32; 5] = [0x00, 0x80, 0xA0, 0xB0, 0xB8];
+    let total_dots = match pct {
+        Some(p) => ((p.clamp(0.0, 100.0) / 100.0) * 16.0).round() as usize,
+        None => 16,
+    };
+    let mut out = String::with_capacity(6);
+    for cell_idx in 0..2 {
+        let cell_dots = total_dots.saturating_sub(cell_idx * 8).min(8);
+        let left = cell_dots.min(4);
+        let right = cell_dots.saturating_sub(4);
+        if let Some(ch) = char::from_u32(0x2800 + (LEFT_COL[left] | RIGHT_COL[right])) {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn format_copilot_quota_badge(
     usage: &crate::provider::ProviderUsageStats,
 ) -> Option<(String, Style)> {
@@ -119,25 +138,40 @@ fn format_copilot_quota_badge(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
+    if unlimited {
+        return None;
+    }
+
+    let meter = copilot_braille_meter(pct);
+    let style = match pct {
+        Some(p) if p >= 75.0 => Style::default().fg(Color::Green),
+        Some(p) if p >= 25.0 => Style::default().fg(Color::Yellow),
+        Some(_) => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        None => Style::default().fg(Color::Green),
+    };
+
     let text = match (usage.quota_remaining, usage.quota_entitlement, pct) {
         (Some(rem), Some(ent), Some(p)) if ent > 0 => {
-            format!("Copilot {}/{} ({:.0}%)", rem, ent, p)
+            format!("[{}] {}/{} ({:.0}%)", meter, rem, ent, p)
         }
-        (Some(rem), Some(ent), None) if ent > 0 => format!("Copilot {}/{}", rem, ent),
-        (Some(rem), _, Some(p)) if rem > 0 => format!("Copilot {} ({:.0}%)", rem, p),
-        (Some(rem), _, None) if rem > 0 => format!("Copilot {}", rem),
-        _ if unlimited => "Copilot ∞".to_string(),
-        (_, _, Some(p)) => format!("Copilot {:.0}%", p),
+        (Some(rem), Some(ent), None) if ent > 0 => format!("[{}] {}/{}", meter, rem, ent),
+        (Some(rem), _, Some(p)) if rem > 0 => format!("[{}] {} ({:.0}%)", meter, rem, p),
+        (Some(rem), _, None) if rem > 0 => format!("[{}] {}", meter, rem),
+        (_, _, Some(p)) => format!("[{}] {:.0}%", meter, p),
         _ => return None,
     };
 
-    let style = match pct {
-        Some(p) if p <= 20.0 => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        Some(p) if p <= 50.0 => Style::default().fg(Color::Yellow),
-        _ => Style::default().fg(Color::Green),
-    };
-
     Some((text, style))
+}
+
+fn format_policy_badge(mode: &str) -> (String, Style) {
+    let style = match mode {
+        "unrestricted" => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        "confirm" => Style::default().fg(Color::Yellow),
+        "allowlist" => Style::default().fg(Color::Green),
+        _ => Style::default().fg(Color::Yellow),
+    };
+    (format!(" [{}] ", mode), style)
 }
 
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
@@ -185,25 +219,19 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     ]);
     let left_line = Line::from(spans);
 
-    if let Some((badge_text, badge_style)) = app
-        .provider_usage
-        .as_ref()
-        .and_then(format_copilot_quota_badge)
-    {
-        let padded = format!(" {} ", badge_text);
-        let badge_w = Span::raw(&padded).width() as u16;
-        if area.width > badge_w + 6 {
-            let cols = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Min(0), Constraint::Length(badge_w)])
-                .split(area);
-            frame.render_widget(Paragraph::new(left_line), cols[0]);
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(padded, badge_style))),
-                cols[1],
-            );
-            return;
-        }
+    let (policy_text, policy_style) = format_policy_badge(&app.policy_mode);
+    let badge_w = Span::raw(&policy_text).width() as u16;
+    if area.width > badge_w + 6 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(0), Constraint::Length(badge_w)])
+            .split(area);
+        frame.render_widget(Paragraph::new(left_line), cols[0]);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(policy_text, policy_style))),
+            cols[1],
+        );
+        return;
     }
 
     frame.render_widget(Paragraph::new(left_line), area);
@@ -481,29 +509,108 @@ fn draw_input(
 }
 
 fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
-    let mut spans = vec![Span::styled(
-        format!(" [{}] ", app.policy_mode),
-        Style::default().fg(Color::Yellow),
-    )];
+    let usage_badge = (!app.usage.is_empty()).then(|| app.usage.status_badge());
+    let quota_badge = app
+        .provider_usage
+        .as_ref()
+        .and_then(format_copilot_quota_badge);
+
+    let build_right = |show_usage: bool, show_quota: bool| -> (Vec<Span<'static>>, u16) {
+        let mut r: Vec<Span<'static>> = Vec::new();
+        if show_usage {
+            if let Some(ref u) = usage_badge {
+                r.push(Span::raw(" "));
+                r.push(Span::styled(u.clone(), Style::default().fg(Color::Cyan)));
+            }
+        }
+        if show_quota {
+            if let Some((ref text, style)) = quota_badge {
+                if !r.is_empty() {
+                    r.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+                } else {
+                    r.push(Span::raw(" "));
+                }
+                r.push(Span::styled(text.clone(), style));
+            }
+        }
+        if !r.is_empty() {
+            r.push(Span::raw(" "));
+        }
+        let w = r.iter().map(|s| s.width()).sum::<usize>() as u16;
+        (r, w)
+    };
+
+    let min_left: u16 = if app.running { 12 } else { 4 };
+    let (right_spans, right_w) = {
+        let full = build_right(usage_badge.is_some(), quota_badge.is_some());
+        if full.1 > 0 && area.width >= full.1.saturating_add(min_left) {
+            full
+        } else if quota_badge.is_some() {
+            let q_only = build_right(false, true);
+            if area.width > q_only.1.saturating_add(2) {
+                q_only
+            } else {
+                (Vec::new(), 0)
+            }
+        } else if usage_badge.is_some() {
+            let u_only = build_right(true, false);
+            if area.width >= u_only.1.saturating_add(min_left) {
+                u_only
+            } else {
+                (Vec::new(), 0)
+            }
+        } else {
+            (Vec::new(), 0)
+        }
+    };
+
+    let left_avail = area.width.saturating_sub(right_w) as usize;
+    let mut left_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    let mut used = 1usize;
     if app.running {
-        spans.push(Span::styled(
-            "running... │ ",
+        let run_text = "running...";
+        left_spans.push(Span::styled(
+            run_text,
             Style::default()
                 .fg(Color::Green)
                 .add_modifier(Modifier::BOLD),
         ));
+        used += Span::raw(run_text).width();
     }
-    if !app.usage.is_empty() {
-        spans.push(Span::styled(
-            format!("{} │ ", app.usage.status_badge()),
-            Style::default().fg(Color::Cyan),
+
+    let compact_hint = "[?] Help";
+    let sep = if app.running { " │ " } else { "" };
+    let sep_w = Span::raw(sep).width();
+    let full_w = Span::raw(STATUS_HINTS).width();
+    let compact_w = Span::raw(compact_hint).width();
+    if used + sep_w + full_w <= left_avail {
+        if !sep.is_empty() {
+            left_spans.push(Span::styled(sep, Style::default().fg(Color::DarkGray)));
+        }
+        left_spans.push(Span::styled(
+            STATUS_HINTS,
+            Style::default().fg(Color::DarkGray),
+        ));
+    } else if used + sep_w + compact_w <= left_avail {
+        if !sep.is_empty() {
+            left_spans.push(Span::styled(sep, Style::default().fg(Color::DarkGray)));
+        }
+        left_spans.push(Span::styled(
+            compact_hint,
+            Style::default().fg(Color::DarkGray),
         ));
     }
-    spans.push(Span::styled(
-        STATUS_HINTS,
-        Style::default().fg(Color::DarkGray),
-    ));
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+
+    if right_w > 0 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(0), Constraint::Length(right_w)])
+            .split(area);
+        frame.render_widget(Paragraph::new(Line::from(left_spans)), cols[0]);
+        frame.render_widget(Paragraph::new(Line::from(right_spans)), cols[1]);
+    } else {
+        frame.render_widget(Paragraph::new(Line::from(left_spans)), area);
+    }
 }
 
 fn draw_autocomplete(frame: &mut Frame, ac: &crate::tui::app::AutocompleteState, input_area: Rect) {
@@ -1529,7 +1636,8 @@ mod tests {
         let row_text = |y: u16| -> String { (0..80).map(|x| buf[(x, y)].symbol()).collect() };
         assert!(!row_text(9).contains("/ commands"));
         assert!(row_text(10).starts_with("> "));
-        assert!(row_text(11).contains("[allowlist]"));
+        assert!(row_text(0).ends_with(" [allowlist] "));
+        assert!(row_text(11).contains("[Ctrl+W] WS"));
         let cur = terminal.get_cursor_position().unwrap();
         assert_eq!((cur.x, cur.y), (2, 10));
 
@@ -1546,7 +1654,8 @@ mod tests {
         assert!(row_text2(8).starts_with("> a"));
         assert!(row_text2(9).starts_with("  b"));
         assert!(row_text2(10).starts_with("  c"));
-        assert!(row_text2(11).contains("[allowlist]"));
+        assert!(row_text2(0).ends_with(" [allowlist] "));
+        assert!(row_text2(11).contains("[Ctrl+W] WS"));
         let cur2 = terminal.get_cursor_position().unwrap();
         assert_eq!((cur2.x, cur2.y), (3, 10));
     }
@@ -1642,7 +1751,7 @@ mod tests {
     }
 
     #[test]
-    fn test_header_renders_copilot_quota_top_right() {
+    fn test_header_policy_top_right_and_status_metrics_bottom_right() {
         let tmp = tempfile::tempdir().unwrap();
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
         let (msg_tx, _msg_rx) = mpsc::unbounded_channel();
@@ -1658,6 +1767,10 @@ mod tests {
         app.store_label =
             "https://notes.example.com/edit/VeryLongNotebookNameForTesting".to_string();
         app.connection = ConnectionState::Connected;
+        app.usage.tokens_in = 4100;
+        app.usage.tokens_out = 310;
+        app.usage.context_tokens = 3100;
+        app.usage.context_window = 128000;
         app.provider_usage = Some(crate::provider::ProviderUsageStats {
             provider: "github-copilot".to_string(),
             plan_name: "Copilot Pro".to_string(),
@@ -1667,7 +1780,8 @@ mod tests {
             ..Default::default()
         });
 
-        let width: u16 = 90;
+        // Wide terminal: full hints on bottom-left, combined usage + Copilot quota on bottom-right
+        let width: u16 = 120;
         let backend = TestBackend::new(width, 10);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
@@ -1678,40 +1792,105 @@ mod tests {
 
         let buf = terminal.backend().buffer();
         let header: String = (0..width).map(|x| buf[(x, 0)].symbol()).collect();
+        let status: String = (0..width).map(|x| buf[(x, 9)].symbol()).collect();
         assert!(
-            header.ends_with(" Copilot 247/300 (82%) "),
-            "expected copilot quota flush at top-right, got:\n{:?}",
+            header.ends_with(" [allowlist] "),
+            "expected policy badge flush at top-right, got:\n{:?}",
             header
         );
         assert!(header.contains("ᚱᚢᚾᛖ"));
-        // 82.4% should render in green
         assert_eq!(buf[(width - 2, 0)].fg, Color::Green);
+        assert!(status.starts_with(" [Ctrl+W] WS"));
+        assert!(
+            status.ends_with(" in:4.1k out:310 ctx:3.1k/128k │ [⣿⣇] 247/300 (82%) "),
+            "expected combined metrics flush at bottom-right, got:\n{:?}",
+            status
+        );
+        assert_eq!(buf[(width - 2, 9)].fg, Color::Green);
+
+        // 80-col running terminal: compact hint on bottom-left, combined metrics still intact on bottom-right
+        app.running = true;
+        let narrow_w: u16 = 80;
+        let backend = TestBackend::new(narrow_w, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                draw(f, &app);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let narrow_status: String = (0..narrow_w).map(|x| buf[(x, 9)].symbol()).collect();
+        assert!(
+            narrow_status.starts_with(" running... │ [?] Help"),
+            "expected compact hint alongside running..., got:\n{:?}",
+            narrow_status
+        );
+        assert!(
+            narrow_status.ends_with(" in:4.1k out:310 ctx:3.1k/128k │ [⣿⣇] 247/300 (82%) "),
+            "expected combined metrics intact on 80 cols, got:\n{:?}",
+            narrow_status
+        );
+
+        // Policy badge colors
+        let (_, confirm_style) = format_policy_badge("confirm");
+        assert_eq!(confirm_style.fg, Some(Color::Yellow));
+        let (_, unrestricted_style) = format_policy_badge("unrestricted");
+        assert_eq!(unrestricted_style.fg, Some(Color::Red));
+        assert!(unrestricted_style.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]
     fn test_header_copilot_quota_thresholds_and_provider_filter() {
-        let low = crate::provider::ProviderUsageStats {
-            provider: "github-copilot".to_string(),
-            quota_percent_remaining: Some(15.0),
-            quota_remaining: Some(45),
-            quota_entitlement: Some(300),
-            ..Default::default()
-        };
-        let (text, style) = format_copilot_quota_badge(&low).unwrap();
-        assert_eq!(text, "Copilot 45/300 (15%)");
-        assert_eq!(style.fg, Some(Color::Red));
-        assert!(style.add_modifier.contains(Modifier::BOLD));
-
-        let mid = crate::provider::ProviderUsageStats {
-            provider: "github-copilot".to_string(),
-            quota_percent_remaining: None,
-            quota_remaining: Some(120),
-            quota_entitlement: Some(300),
-            ..Default::default()
-        };
-        let (text, style) = format_copilot_quota_badge(&mid).unwrap();
-        assert_eq!(text, "Copilot 120/300 (40%)");
-        assert_eq!(style.fg, Some(Color::Yellow));
+        let cases = [
+            (
+                300,
+                300,
+                Some(100.0),
+                "[⣿⣿] 300/300 (100%)",
+                Color::Green,
+                false,
+            ),
+            (
+                270,
+                300,
+                Some(90.0),
+                "[⣿⣧] 270/300 (90%)",
+                Color::Green,
+                false,
+            ),
+            (
+                225,
+                300,
+                Some(75.0),
+                "[⣿⡇] 225/300 (75%)",
+                Color::Green,
+                false,
+            ),
+            (150, 300, None, "[⣿⠀] 150/300 (50%)", Color::Yellow, false),
+            (
+                75,
+                300,
+                Some(25.0),
+                "[⡇⠀] 75/300 (25%)",
+                Color::Yellow,
+                false,
+            ),
+            (45, 300, Some(15.0), "[⡄⠀] 45/300 (15%)", Color::Red, true),
+            (0, 300, Some(0.0), "[⠀⠀] 0/300 (0%)", Color::Red, true),
+        ];
+        for (rem, ent, pct, expected_text, expected_color, expected_bold) in cases {
+            let stats = crate::provider::ProviderUsageStats {
+                provider: "github-copilot".to_string(),
+                quota_percent_remaining: pct,
+                quota_remaining: Some(rem),
+                quota_entitlement: Some(ent),
+                ..Default::default()
+            };
+            let (text, style) = format_copilot_quota_badge(&stats).unwrap();
+            assert_eq!(text, expected_text);
+            assert_eq!(style.fg, Some(expected_color));
+            assert_eq!(style.add_modifier.contains(Modifier::BOLD), expected_bold);
+        }
 
         let unlimited = crate::provider::ProviderUsageStats {
             provider: "github-copilot".to_string(),
@@ -1727,9 +1906,7 @@ mod tests {
             })),
             ..Default::default()
         };
-        let (text, style) = format_copilot_quota_badge(&unlimited).unwrap();
-        assert_eq!(text, "Copilot ∞");
-        assert_eq!(style.fg, Some(Color::Green));
+        assert!(format_copilot_quota_badge(&unlimited).is_none());
 
         let other = crate::provider::ProviderUsageStats {
             provider: "openrouter".to_string(),
