@@ -746,6 +746,15 @@ pub trait Provider: Send + Sync {
         self.usage()
     }
 
+    /// Refresh usage/quota statistics from the provider backend if supported.
+    /// Defaults to returning cached `usage()`.
+    fn refresh_usage(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Option<ProviderUsageStats>> + Send + '_>> {
+        let current = self.usage();
+        Box::pin(async move { current })
+    }
+
     /// List available models from this provider. Default: empty (not supported).
     fn list_models(&self) -> Pin<Box<dyn Future<Output = Result<Vec<ModelInfo>>> + Send + '_>> {
         Box::pin(async { Ok(Vec::new()) })
@@ -1739,18 +1748,7 @@ impl CopilotProvider {
         // Fetch /copilot_internal/user for rich quota snapshots if missing
         if stats.quota_remaining.is_none() {
             if let Some((pct, rem, ent, snapshots)) = self.fetch_user_quota().await {
-                stats.quota_percent_remaining = Some(pct);
-                stats.quota_remaining = Some(rem);
-                stats.quota_entitlement = Some(ent);
-                if let Some(ref mut det) = stats.details {
-                    if let Some(obj) = det.as_object_mut() {
-                        obj.insert("quota_snapshots".to_string(), snapshots);
-                    }
-                } else {
-                    let mut obj = serde_json::Map::new();
-                    obj.insert("quota_snapshots".to_string(), snapshots);
-                    stats.details = Some(serde_json::Value::Object(obj));
-                }
+                Self::apply_quota_snapshot(&mut stats, pct, rem, ent, snapshots);
             }
         }
 
@@ -1765,6 +1763,27 @@ impl CopilotProvider {
         }
 
         Ok((token, endpoint))
+    }
+
+    fn apply_quota_snapshot(
+        stats: &mut CopilotUsageStats,
+        pct: f64,
+        rem: u64,
+        ent: u64,
+        snapshots: serde_json::Value,
+    ) {
+        stats.quota_percent_remaining = Some(pct);
+        stats.quota_remaining = Some(rem);
+        stats.quota_entitlement = Some(ent);
+        if let Some(ref mut det) = stats.details {
+            if let Some(obj) = det.as_object_mut() {
+                obj.insert("quota_snapshots".to_string(), snapshots);
+            }
+        } else {
+            let mut obj = serde_json::Map::new();
+            obj.insert("quota_snapshots".to_string(), snapshots);
+            stats.details = Some(serde_json::Value::Object(obj));
+        }
     }
 
     async fn fetch_user_quota(&self) -> Option<(f64, u64, u64, serde_json::Value)> {
@@ -1867,6 +1886,30 @@ impl Provider for CopilotProvider {
                 .load(std::sync::atomic::Ordering::Relaxed);
         }
         stats
+    }
+
+    fn refresh_usage(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Option<ProviderUsageStats>> + Send + '_>> {
+        Box::pin(async move {
+            let had_stats = self
+                .usage_stats
+                .lock()
+                .ok()
+                .and_then(|u| u.as_ref().map(|_| ()))
+                .is_some();
+            if !had_stats {
+                // get_token() populates usage_stats and fetches /copilot_internal/user when needed.
+                let _ = self.get_token().await;
+            } else if let Some((pct, rem, ent, snapshots)) = self.fetch_user_quota().await {
+                if let Ok(mut guard) = self.usage_stats.lock() {
+                    if let Some(ref mut stats) = *guard {
+                        Self::apply_quota_snapshot(stats, pct, rem, ent, snapshots);
+                    }
+                }
+            }
+            self.usage()
+        })
     }
 
     fn list_models(&self) -> Pin<Box<dyn Future<Output = Result<Vec<ModelInfo>>> + Send + '_>> {
@@ -3049,6 +3092,15 @@ impl ProviderRegistry {
     /// Return Copilot usage statistics (backward compatibility helper).
     pub fn copilot_usage(&self) -> Option<CopilotUsageStats> {
         self.usage()
+    }
+
+    /// Refresh usage/quota statistics from the active provider backend if supported.
+    pub async fn refresh_usage(&self) -> Option<ProviderUsageStats> {
+        if self.providers.is_empty() {
+            return None;
+        }
+        let idx = self.default_provider.min(self.providers.len() - 1);
+        self.providers[idx].refresh_usage().await
     }
 
     /// Call default provider, fallback only on transient failure.

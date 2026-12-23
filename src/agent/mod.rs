@@ -312,6 +312,10 @@ impl Agent {
         self.provider.usage()
     }
 
+    pub async fn refresh_provider_usage(&self) -> Option<crate::provider::ProviderUsageStats> {
+        self.provider.refresh_usage().await
+    }
+
     pub fn copilot_usage(&self) -> Option<crate::provider::CopilotUsageStats> {
         self.provider.copilot_usage()
     }

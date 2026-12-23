@@ -428,6 +428,7 @@ pub enum ActorCmd {
     RestoreHistory(Vec<(String, String)>),
     ClearHistory,
     FetchModels,
+    FetchQuota,
     SetModel {
         model: String,
         context_window: Option<usize>,
@@ -452,6 +453,7 @@ pub enum AppMsg {
     FilesRefreshed(Result<Vec<String>, StoreError>),
     EditorResult(Result<String, String>),
     ModelsLoaded(Result<Vec<crate::provider::ModelInfo>, String>),
+    ProviderUsageUpdated(Option<crate::provider::ProviderUsageStats>),
     TurnMetrics(TurnMeta),
     AgentFinished,
     SystemNotice(String),
@@ -479,6 +481,7 @@ pub struct App {
     pub workspace: Option<ResolvedWorkspace>,
     pub history_path: Option<PathBuf>,
     pub usage: SessionUsage,
+    pub provider_usage: Option<crate::provider::ProviderUsageStats>,
     pub store_label: String,
     pub connection: ConnectionState,
     pub markdown_files: Vec<String>,
@@ -527,6 +530,7 @@ impl App {
             workspace: None,
             history_path: None,
             usage: SessionUsage::default(),
+            provider_usage: None,
             store_label: "none".to_string(),
             connection: ConnectionState::Unconfigured,
             markdown_files: Vec::new(),
@@ -957,6 +961,9 @@ impl App {
                     self.entries
                         .push(ChatEntry::System(format!("Failed to list models: {}", err)));
                 }
+            }
+            AppMsg::ProviderUsageUpdated(usage) => {
+                self.provider_usage = usage;
             }
             AppMsg::TurnMetrics(meta) => {
                 if !self.running {
@@ -2654,5 +2661,36 @@ mod tests {
         let a2 = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(matches!(a2, UiAction::Quit));
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn test_handle_msg_updates_provider_usage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (msg_tx, _msg_rx) = mpsc::unbounded_channel();
+        let mut app = App::new(
+            tmp.path().to_path_buf(),
+            "gpt-4.1".to_string(),
+            "low".to_string(),
+            "allowlist".to_string(),
+            vec![],
+            cmd_tx,
+            msg_tx,
+        );
+        assert!(app.provider_usage.is_none());
+
+        let stats = crate::provider::ProviderUsageStats {
+            provider: "github-copilot".to_string(),
+            plan_name: "Copilot Pro".to_string(),
+            quota_percent_remaining: Some(75.0),
+            quota_remaining: Some(225),
+            quota_entitlement: Some(300),
+            ..Default::default()
+        };
+        app.handle_msg(AppMsg::ProviderUsageUpdated(Some(stats.clone())));
+        assert_eq!(app.provider_usage, Some(stats));
+
+        app.handle_msg(AppMsg::ProviderUsageUpdated(None));
+        assert!(app.provider_usage.is_none());
     }
 }

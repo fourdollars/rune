@@ -93,6 +93,53 @@ fn rainbow_spans(text: &str, phase_secs: f32) -> Vec<Span<'static>> {
         .collect()
 }
 
+fn format_copilot_quota_badge(
+    usage: &crate::provider::ProviderUsageStats,
+) -> Option<(String, Style)> {
+    if usage.provider != "github-copilot" {
+        return None;
+    }
+
+    let pct = usage.quota_percent_remaining.or_else(|| {
+        match (usage.quota_remaining, usage.quota_entitlement) {
+            (Some(rem), Some(ent)) if ent > 0 => Some((rem as f64 / ent as f64) * 100.0),
+            _ => None,
+        }
+    });
+
+    let unlimited = usage
+        .details
+        .as_ref()
+        .and_then(|d| d.get("quota_snapshots"))
+        .and_then(|qs| {
+            qs.get("premium_interactions")
+                .or_else(|| qs.as_object().and_then(|m| m.values().next()))
+        })
+        .and_then(|snap| snap.get("unlimited"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let text = match (usage.quota_remaining, usage.quota_entitlement, pct) {
+        (Some(rem), Some(ent), Some(p)) if ent > 0 => {
+            format!("Copilot {}/{} ({:.0}%)", rem, ent, p)
+        }
+        (Some(rem), Some(ent), None) if ent > 0 => format!("Copilot {}/{}", rem, ent),
+        (Some(rem), _, Some(p)) if rem > 0 => format!("Copilot {} ({:.0}%)", rem, p),
+        (Some(rem), _, None) if rem > 0 => format!("Copilot {}", rem),
+        _ if unlimited => "Copilot ∞".to_string(),
+        (_, _, Some(p)) => format!("Copilot {:.0}%", p),
+        _ => return None,
+    };
+
+    let style = match pct {
+        Some(p) if p <= 20.0 => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        Some(p) if p <= 50.0 => Style::default().fg(Color::Yellow),
+        _ => Style::default().fg(Color::Green),
+    };
+
+    Some((text, style))
+}
+
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     let ws_name = app
         .workspace
@@ -136,9 +183,30 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(Color::Cyan),
         ),
     ]);
-    let line = Line::from(spans);
-    let widget = Paragraph::new(line);
-    frame.render_widget(widget, area);
+    let left_line = Line::from(spans);
+
+    if let Some((badge_text, badge_style)) = app
+        .provider_usage
+        .as_ref()
+        .and_then(format_copilot_quota_badge)
+    {
+        let padded = format!(" {} ", badge_text);
+        let badge_w = Span::raw(&padded).width() as u16;
+        if area.width > badge_w + 6 {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Min(0), Constraint::Length(badge_w)])
+                .split(area);
+            frame.render_widget(Paragraph::new(left_line), cols[0]);
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(padded, badge_style))),
+                cols[1],
+            );
+            return;
+        }
+    }
+
+    frame.render_widget(Paragraph::new(left_line), area);
 }
 
 fn flatten_single_line(s: &str) -> String {
@@ -1571,5 +1639,105 @@ mod tests {
         let reply_row: String = (0..40).map(|x| buf[(x, 4)].symbol()).collect();
         assert!(reply_row.starts_with("world"));
         assert_ne!(buf[(0, 4)].bg, USER_MSG_BG);
+    }
+
+    #[test]
+    fn test_header_renders_copilot_quota_top_right() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (msg_tx, _msg_rx) = mpsc::unbounded_channel();
+        let mut app = App::new(
+            tmp.path().to_path_buf(),
+            "gpt-4.1".to_string(),
+            "low".to_string(),
+            "allowlist".to_string(),
+            vec![],
+            cmd_tx,
+            msg_tx,
+        );
+        app.store_label =
+            "https://notes.example.com/edit/VeryLongNotebookNameForTesting".to_string();
+        app.connection = ConnectionState::Connected;
+        app.provider_usage = Some(crate::provider::ProviderUsageStats {
+            provider: "github-copilot".to_string(),
+            plan_name: "Copilot Pro".to_string(),
+            quota_percent_remaining: Some(82.4),
+            quota_remaining: Some(247),
+            quota_entitlement: Some(300),
+            ..Default::default()
+        });
+
+        let width: u16 = 90;
+        let backend = TestBackend::new(width, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                draw(f, &app);
+            })
+            .unwrap();
+
+        let buf = terminal.backend().buffer();
+        let header: String = (0..width).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(
+            header.ends_with(" Copilot 247/300 (82%) "),
+            "expected copilot quota flush at top-right, got:\n{:?}",
+            header
+        );
+        assert!(header.contains("ᚱᚢᚾᛖ"));
+        // 82.4% should render in green
+        assert_eq!(buf[(width - 2, 0)].fg, Color::Green);
+    }
+
+    #[test]
+    fn test_header_copilot_quota_thresholds_and_provider_filter() {
+        let low = crate::provider::ProviderUsageStats {
+            provider: "github-copilot".to_string(),
+            quota_percent_remaining: Some(15.0),
+            quota_remaining: Some(45),
+            quota_entitlement: Some(300),
+            ..Default::default()
+        };
+        let (text, style) = format_copilot_quota_badge(&low).unwrap();
+        assert_eq!(text, "Copilot 45/300 (15%)");
+        assert_eq!(style.fg, Some(Color::Red));
+        assert!(style.add_modifier.contains(Modifier::BOLD));
+
+        let mid = crate::provider::ProviderUsageStats {
+            provider: "github-copilot".to_string(),
+            quota_percent_remaining: None,
+            quota_remaining: Some(120),
+            quota_entitlement: Some(300),
+            ..Default::default()
+        };
+        let (text, style) = format_copilot_quota_badge(&mid).unwrap();
+        assert_eq!(text, "Copilot 120/300 (40%)");
+        assert_eq!(style.fg, Some(Color::Yellow));
+
+        let unlimited = crate::provider::ProviderUsageStats {
+            provider: "github-copilot".to_string(),
+            quota_percent_remaining: None,
+            quota_remaining: Some(0),
+            quota_entitlement: Some(0),
+            details: Some(serde_json::json!({
+                "quota_snapshots": {
+                    "premium_interactions": {
+                        "unlimited": true
+                    }
+                }
+            })),
+            ..Default::default()
+        };
+        let (text, style) = format_copilot_quota_badge(&unlimited).unwrap();
+        assert_eq!(text, "Copilot ∞");
+        assert_eq!(style.fg, Some(Color::Green));
+
+        let other = crate::provider::ProviderUsageStats {
+            provider: "openrouter".to_string(),
+            quota_percent_remaining: Some(80.0),
+            quota_remaining: Some(800),
+            quota_entitlement: Some(1000),
+            ..Default::default()
+        };
+        assert!(format_copilot_quota_badge(&other).is_none());
     }
 }

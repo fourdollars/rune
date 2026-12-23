@@ -532,6 +532,13 @@ async fn run_tui(args: TuiCliArgs) -> Result<(), String> {
                 ActorCmd::FetchModels => {
                     let res = agent.list_models().await.map_err(|e| e.to_string());
                     let _ = msg_tx_actor.send(AppMsg::ModelsLoaded(res));
+                    if let Some(usage) = agent.provider_usage() {
+                        let _ = msg_tx_actor.send(AppMsg::ProviderUsageUpdated(Some(usage)));
+                    }
+                }
+                ActorCmd::FetchQuota => {
+                    let usage = agent.refresh_provider_usage().await;
+                    let _ = msg_tx_actor.send(AppMsg::ProviderUsageUpdated(usage));
                 }
                 ActorCmd::SetModel {
                     model,
@@ -571,6 +578,8 @@ async fn run_tui(args: TuiCliArgs) -> Result<(), String> {
                         let _ = msg_tx_actor.send(AppMsg::TurnMetrics(meta));
                         let _ = msg_tx_actor.send(AppMsg::AgentEvent(AgentEvent::Done(stop)));
                         let _ = msg_tx_actor.send(AppMsg::AgentFinished);
+                        let usage = agent.refresh_provider_usage().await;
+                        let _ = msg_tx_actor.send(AppMsg::ProviderUsageUpdated(usage));
                     }
                 }
             }
@@ -600,6 +609,7 @@ async fn run_tui(args: TuiCliArgs) -> Result<(), String> {
             app.open_workspace_modal();
         }
     }
+    let _ = app.cmd_tx.send(ActorCmd::FetchQuota);
 
     // Install panic hook to guarantee terminal restoration on crash
     let prev_hook = std::panic::take_hook();
