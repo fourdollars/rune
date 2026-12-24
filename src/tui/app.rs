@@ -7,6 +7,10 @@ use tokio::sync::{mpsc, oneshot};
 use crate::agent::{AgentEvent, ApprovalDecision};
 use crate::markdown_store::{LocalDirStore, MarkdownStore, RuneNotesStore, StoreError};
 use crate::notes_auth::{default_credentials_path, CredentialsStore};
+use crate::tui::bang_history::{
+    current_unix_secs, default_bang_history_path, format_shell_context, parse_bang_input,
+    truncate_utf8_bytes, BangHistory, BangInput, DEFAULT_SHELL_OUTPUT_LIMIT,
+};
 use crate::tui::history::{
     clear_history_file, history_path_for, load_history_bundle, save_history_bundle, to_agent_turns,
     SessionUsage, TurnMeta,
@@ -41,6 +45,15 @@ pub enum ChatEntry {
         done: bool,
         is_error: bool,
         output_preview: String,
+    },
+    Shell {
+        id: u64,
+        command: String,
+        output: String,
+        done: bool,
+        exit_code: Option<i32>,
+        duration_ms: u64,
+        record: bool,
     },
     System(String),
 }
@@ -401,10 +414,12 @@ pub struct ThinkingPickerState {
 
 #[derive(Debug, Clone)]
 pub struct AutocompleteState {
-    pub trigger: char, // '/', '+', '@'
+    pub trigger: char, // '/', '!', '+', '@'
     pub query: String,
     pub items: Vec<(String, String)>, // (insert_value, label)
     pub selected: usize,
+    pub selection_touched: bool,
+    pub total_count: usize,
 }
 
 pub enum Modal {
@@ -427,6 +442,7 @@ pub enum ActorCmd {
     },
     RestoreHistory(Vec<(String, String)>),
     ClearHistory,
+    InjectUserMessage(String),
     FetchModels,
     FetchQuota,
     SetModel {
@@ -455,6 +471,18 @@ pub enum AppMsg {
     ModelsLoaded(Result<Vec<crate::provider::ModelInfo>, String>),
     ProviderUsageUpdated(Option<crate::provider::ProviderUsageStats>),
     TurnMetrics(TurnMeta),
+    ShellOutput {
+        id: u64,
+        chunk: String,
+    },
+    ShellFinished {
+        id: u64,
+        command: String,
+        output: String,
+        exit_code: Option<i32>,
+        duration_ms: u64,
+        record: bool,
+    },
     AgentFinished,
     SystemNotice(String),
 }
@@ -473,6 +501,9 @@ pub struct App {
     pub kill_buffer: String,
     pub history: Vec<String>,
     pub history_idx: Option<usize>,
+    pub bang_history: BangHistory,
+    pub bang_history_path: PathBuf,
+    pub next_shell_id: u64,
     pub scroll_from_bottom: u16,
     pub running: bool,
     pub active_model: String,
@@ -513,6 +544,8 @@ impl App {
         msg_tx: mpsc::UnboundedSender<AppMsg>,
     ) -> Self {
         let local_files = scan_local_files(&cwd);
+        let bang_history_path = default_bang_history_path();
+        let bang_history = BangHistory::load(&bang_history_path);
         Self {
             entries: vec![ChatEntry::System(
                 "Rune TUI ready. Press Ctrl+W to manage workspaces or ? for help.".to_string(),
@@ -522,6 +555,9 @@ impl App {
             kill_buffer: String::new(),
             history: Vec::new(),
             history_idx: None,
+            bang_history,
+            bang_history_path,
+            next_shell_id: 1,
             scroll_from_bottom: 0,
             running: false,
             active_model,
@@ -586,6 +622,192 @@ impl App {
         self.entries
             .push(ChatEntry::System("Cancelled by user.".to_string()));
         self.persist_history();
+    }
+
+    pub fn active_work_dir_path(&self) -> PathBuf {
+        self.workspace
+            .as_ref()
+            .map(|w| w.work_dir.clone())
+            .unwrap_or_else(|| self.cwd.clone())
+    }
+
+    pub fn active_workspace_key(&self) -> String {
+        self.active_work_dir_path().to_string_lossy().to_string()
+    }
+
+    fn spawn_shell_command(&mut self, command: String, record: bool) {
+        let id = self.next_shell_id;
+        self.next_shell_id = self.next_shell_id.saturating_add(1);
+        let work_dir = self.active_work_dir_path();
+        let msg_tx = self.msg_tx.clone();
+
+        self.entries.push(ChatEntry::Shell {
+            id,
+            command: command.clone(),
+            output: String::new(),
+            done: false,
+            exit_code: None,
+            duration_ms: 0,
+            record,
+        });
+        self.scroll_from_bottom = 0;
+
+        tokio::spawn(async move {
+            use std::process::Stdio;
+            use tokio::io::AsyncReadExt;
+
+            let started = std::time::Instant::now();
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.arg("-c")
+                .arg(&command)
+                .current_dir(&work_dir)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = msg_tx.send(AppMsg::ShellFinished {
+                        id,
+                        command,
+                        output: format!("Failed to execute shell command: {}", e),
+                        exit_code: None,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        record,
+                    });
+                    return;
+                }
+            };
+
+            let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<String>();
+
+            if let Some(mut stdout) = child.stdout.take() {
+                let tx = chunk_tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let mut pending = Vec::new();
+                    loop {
+                        match stdout.read(&mut buf).await {
+                            Ok(0) => {
+                                let tail = decode_utf8_chunk(&mut pending, &[], true);
+                                if !tail.is_empty() {
+                                    let _ = tx.send(tail);
+                                }
+                                break;
+                            }
+                            Ok(n) => {
+                                let text = decode_utf8_chunk(&mut pending, &buf[..n], false);
+                                if !text.is_empty() && tx.send(text).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+            }
+
+            if let Some(mut stderr) = child.stderr.take() {
+                let tx = chunk_tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let mut pending = Vec::new();
+                    loop {
+                        match stderr.read(&mut buf).await {
+                            Ok(0) => {
+                                let tail = decode_utf8_chunk(&mut pending, &[], true);
+                                if !tail.is_empty() {
+                                    let _ = tx.send(tail);
+                                }
+                                break;
+                            }
+                            Ok(n) => {
+                                let text = decode_utf8_chunk(&mut pending, &buf[..n], false);
+                                if !text.is_empty() && tx.send(text).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+            }
+            drop(chunk_tx);
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+            let mut output_buf = String::new();
+            let mut truncated = false;
+            let mut timed_out = false;
+
+            loop {
+                tokio::select! {
+                    maybe_chunk = chunk_rx.recv() => {
+                        let Some(chunk) = maybe_chunk else {
+                            break;
+                        };
+                        if !truncated {
+                            let remaining = DEFAULT_SHELL_OUTPUT_LIMIT.saturating_sub(output_buf.len());
+                            if remaining == 0 || chunk.len() > remaining {
+                                let (part, _) = truncate_utf8_bytes(&chunk, remaining);
+                                if !part.is_empty() {
+                                    output_buf.push_str(&part);
+                                    let _ = msg_tx.send(AppMsg::ShellOutput { id, chunk: part });
+                                }
+                                let notice = "\n...(output truncated at 32KB)".to_string();
+                                output_buf.push_str(&notice);
+                                let _ = msg_tx.send(AppMsg::ShellOutput { id, chunk: notice });
+                                truncated = true;
+                            } else {
+                                output_buf.push_str(&chunk);
+                                let _ = msg_tx.send(AppMsg::ShellOutput { id, chunk });
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        let _ = child.kill().await;
+                        let notice = if output_buf.is_empty() {
+                            "Command timed out after 60s.".to_string()
+                        } else {
+                            "\n...(command timed out after 60s)".to_string()
+                        };
+                        output_buf.push_str(&notice);
+                        let _ = msg_tx.send(AppMsg::ShellOutput { id, chunk: notice });
+                        timed_out = true;
+                        break;
+                    }
+                }
+            }
+
+            let exit_code = if timed_out {
+                None
+            } else {
+                match tokio::time::timeout_at(deadline, child.wait()).await {
+                    Ok(Ok(status)) => status.code(),
+                    Ok(Err(e)) => {
+                        let notice = format!("\nFailed to wait for command: {}", e);
+                        output_buf.push_str(&notice);
+                        None
+                    }
+                    Err(_) => {
+                        let _ = child.kill().await;
+                        let notice = "\n...(command timed out after 60s)";
+                        output_buf.push_str(notice);
+                        None
+                    }
+                }
+            };
+
+            let duration_ms = started.elapsed().as_millis() as u64;
+            let _ = msg_tx.send(AppMsg::ShellFinished {
+                id,
+                command,
+                output: output_buf,
+                exit_code,
+                duration_ms,
+                record,
+            });
+        });
     }
 
     pub fn active_work_dir_display(&self) -> String {
@@ -979,6 +1201,55 @@ impl App {
                     *slot = Some(meta);
                 }
             }
+            AppMsg::ShellOutput { id, chunk } => {
+                if let Some(ChatEntry::Shell {
+                    output: slot_out, ..
+                }) = self.entries.iter_mut().find(|e| match e {
+                    ChatEntry::Shell { id: entry_id, .. } => *entry_id == id,
+                    _ => false,
+                }) {
+                    slot_out.push_str(&chunk);
+                }
+            }
+            AppMsg::ShellFinished {
+                id,
+                command,
+                output,
+                exit_code,
+                duration_ms,
+                record,
+            } => {
+                if let Some(ChatEntry::Shell {
+                    output: slot_out,
+                    done,
+                    exit_code: slot_code,
+                    duration_ms: slot_ms,
+                    ..
+                }) = self.entries.iter_mut().find(|e| match e {
+                    ChatEntry::Shell { id: entry_id, .. } => *entry_id == id,
+                    _ => false,
+                }) {
+                    *slot_out = output.clone();
+                    *done = true;
+                    *slot_code = exit_code;
+                    *slot_ms = duration_ms;
+                }
+                if record {
+                    let ws_key = self.active_workspace_key();
+                    self.bang_history.record(
+                        &command,
+                        Some(&ws_key),
+                        exit_code,
+                        current_unix_secs(),
+                    );
+                    let _ = self.bang_history.save(&self.bang_history_path);
+                    let work_dir = self.active_work_dir_path();
+                    let ctx_msg =
+                        format_shell_context(&work_dir, &command, exit_code, duration_ms, &output);
+                    let _ = self.cmd_tx.send(ActorCmd::InjectUserMessage(ctx_msg));
+                    self.persist_history();
+                }
+            }
             AppMsg::AgentFinished => {
                 self.running = false;
                 self.persist_history();
@@ -1137,7 +1408,13 @@ impl App {
                 KeyCode::Down => {
                     if let Some(ref mut ac) = self.autocomplete {
                         if !ac.items.is_empty() {
-                            ac.selected = (ac.selected + 1) % ac.items.len();
+                            if ac.trigger == '!' && !ac.selection_touched {
+                                ac.selected = 0;
+                                ac.selection_touched = true;
+                            } else {
+                                ac.selected = (ac.selected + 1) % ac.items.len();
+                                ac.selection_touched = true;
+                            }
                         }
                     }
                     return UiAction::None;
@@ -1145,16 +1422,73 @@ impl App {
                 KeyCode::Up => {
                     if let Some(ref mut ac) = self.autocomplete {
                         if !ac.items.is_empty() {
-                            ac.selected = if ac.selected == 0 {
-                                ac.items.len() - 1
+                            if ac.trigger == '!' && !ac.selection_touched {
+                                ac.selected = ac.items.len() - 1;
+                                ac.selection_touched = true;
                             } else {
-                                ac.selected - 1
-                            };
+                                ac.selected = if ac.selected == 0 {
+                                    ac.items.len() - 1
+                                } else {
+                                    ac.selected - 1
+                                };
+                                ac.selection_touched = true;
+                            }
                         }
                     }
                     return UiAction::None;
                 }
-                KeyCode::Tab | KeyCode::Enter => {
+                KeyCode::Delete => {
+                    let target = self.autocomplete.as_ref().and_then(|ac| {
+                        if ac.trigger == '!' && ac.selection_touched {
+                            ac.items
+                                .get(ac.selected)
+                                .map(|(insert, _)| (ac.selected, insert.clone()))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((prev_selected, insert)) = target {
+                        let cmd = insert.strip_prefix('!').unwrap_or(&insert);
+                        let removed_bang = self.bang_history.remove(cmd);
+                        if removed_bang {
+                            let _ = self.bang_history.save(&self.bang_history_path);
+                        }
+                        let hist_before = self.history.len();
+                        self.history.retain(|h| h != &insert);
+                        if self.history.len() != hist_before {
+                            self.history_idx = None;
+                            self.persist_history();
+                        }
+                        self.update_autocomplete();
+                        if let Some(ref mut ac) = self.autocomplete {
+                            if !ac.items.is_empty() {
+                                ac.selected = prev_selected.min(ac.items.len() - 1);
+                                ac.selection_touched = true;
+                            }
+                        }
+                        return UiAction::None;
+                    }
+                }
+                KeyCode::Tab => {
+                    self.accept_autocomplete();
+                    return UiAction::None;
+                }
+                KeyCode::Enter => {
+                    let is_bang = self
+                        .autocomplete
+                        .as_ref()
+                        .is_some_and(|ac| ac.trigger == '!');
+                    if is_bang {
+                        if let Some(ac) = self.autocomplete.take() {
+                            if ac.selection_touched {
+                                if let Some((insert, _)) = ac.items.get(ac.selected) {
+                                    self.input = insert.clone();
+                                    self.cursor = self.input.len();
+                                }
+                            }
+                        }
+                        return self.submit_input();
+                    }
                     self.accept_autocomplete();
                     return UiAction::None;
                 }
@@ -1816,6 +2150,28 @@ impl App {
     }
 
     fn submit_input(&mut self) -> UiAction {
+        match parse_bang_input(&self.input) {
+            BangInput::Empty => {
+                self.history_idx = None;
+                self.input.clear();
+                self.cursor = 0;
+                self.autocomplete = None;
+                return UiAction::None;
+            }
+            BangInput::Command { command, record } => {
+                if record {
+                    self.history.push(format!("!{}", command));
+                }
+                self.history_idx = None;
+                self.input.clear();
+                self.cursor = 0;
+                self.autocomplete = None;
+                self.spawn_shell_command(command, record);
+                return UiAction::None;
+            }
+            BangInput::NotBang => {}
+        }
+
         let text = self.input.trim().to_string();
         if text.is_empty() {
             return UiAction::None;
@@ -1911,6 +2267,41 @@ impl App {
 
     fn update_autocomplete(&mut self) {
         let before = &self.input[..self.cursor];
+        if let Some(rest) = before.strip_prefix('!') {
+            // Incognito `! ` disables history autocomplete so secrets aren't distracted by history.
+            if rest.chars().next().is_some_and(|c| c.is_whitespace()) {
+                self.autocomplete = None;
+                return;
+            }
+            let ws_key = self.active_workspace_key();
+            let matches = self.bang_history.filter(rest, Some(&ws_key));
+            if matches.is_empty() {
+                self.autocomplete = None;
+                return;
+            }
+            let items: Vec<(String, String)> = matches
+                .into_iter()
+                .map(|e| {
+                    let insert = format!("!{}", e.cmd);
+                    let label = if e.count > 1 {
+                        format!("!{}  ×{}", e.cmd, e.count)
+                    } else {
+                        insert.clone()
+                    };
+                    (insert, label)
+                })
+                .collect();
+            self.autocomplete = Some(AutocompleteState {
+                trigger: '!',
+                query: rest.to_lowercase(),
+                items,
+                selected: 0,
+                selection_touched: false,
+                total_count: self.bang_history.len(),
+            });
+            return;
+        }
+
         let token_start = before
             .rfind(|c: char| c.is_whitespace())
             .map(|i| i + 1)
@@ -1962,11 +2353,14 @@ impl App {
         if items.is_empty() {
             self.autocomplete = None;
         } else {
+            let total_count = items.len();
             self.autocomplete = Some(AutocompleteState {
                 trigger,
                 query,
                 items,
                 selected: 0,
+                selection_touched: true,
+                total_count,
             });
         }
     }
@@ -1979,16 +2373,55 @@ impl App {
             return;
         };
         let before = &self.input[..self.cursor];
-        let token_start = before
-            .rfind(|c: char| c.is_whitespace())
-            .map(|i| i + 1)
-            .unwrap_or(0);
+        let token_start = if ac.trigger == '!' {
+            0
+        } else {
+            before
+                .rfind(|c: char| c.is_whitespace())
+                .map(|i| i + 1)
+                .unwrap_or(0)
+        };
         let tail = self.input[self.cursor..].to_string();
         self.input.truncate(token_start);
         self.input.push_str(insert);
         self.cursor = self.input.len();
         self.input.push_str(&tail);
     }
+}
+
+fn decode_utf8_chunk(pending: &mut Vec<u8>, bytes: &[u8], flush: bool) -> String {
+    if !bytes.is_empty() {
+        pending.extend_from_slice(bytes);
+    }
+    let mut out = String::new();
+    while !pending.is_empty() {
+        match std::str::from_utf8(pending) {
+            Ok(valid) => {
+                out.push_str(valid);
+                pending.clear();
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    let valid = std::str::from_utf8(&pending[..valid_up_to]).unwrap();
+                    out.push_str(valid);
+                }
+                if let Some(err_len) = err.error_len() {
+                    out.push('\u{FFFD}');
+                    pending.drain(..valid_up_to + err_len);
+                } else {
+                    pending.drain(..valid_up_to);
+                    if flush {
+                        out.push('\u{FFFD}');
+                        pending.clear();
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    out.replace("\r\n", "\n")
 }
 
 fn prev_char_boundary(s: &str, idx: usize) -> usize {
@@ -2084,6 +2517,8 @@ mod tests {
         );
         app.global_workspaces_path = tmp.path().join("workspaces.toml");
         app.credentials_path = tmp.path().join("tui_credentials.json");
+        app.bang_history_path = tmp.path().join("tui_bang_history.json");
+        app.bang_history = BangHistory::default();
         (app, tmp, cmd_rx, msg_rx)
     }
 
@@ -2692,5 +3127,313 @@ mod tests {
 
         app.handle_msg(AppMsg::ProviderUsageUpdated(None));
         assert!(app.provider_usage.is_none());
+    }
+
+    #[test]
+    fn test_bang_autocomplete_whole_line_and_incognito() {
+        let (mut app, _tmp, _cmd_rx, _msg_rx) = make_test_app();
+        let ws = app.active_workspace_key();
+        app.bang_history
+            .record("cargo test --features tui", Some(&ws), Some(0), 200);
+        app.bang_history
+            .record("cargo fmt --all", Some(&ws), Some(0), 150);
+        app.bang_history
+            .record("git status -s", Some(&ws), Some(0), 300);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
+        let ac = app.autocomplete.as_ref().expect("popup should open on !");
+        assert_eq!(ac.trigger, '!');
+        assert_eq!(ac.items.len(), 3);
+        assert_eq!(ac.total_count, 3);
+        assert!(!ac.selection_touched);
+
+        for c in "cargo t".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        let ac = app
+            .autocomplete
+            .as_ref()
+            .expect("popup should stay open across spaces");
+        assert_eq!(ac.items.len(), 2);
+        assert_eq!(ac.items[0].0, "!cargo test --features tui");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        let ac = app
+            .autocomplete
+            .as_ref()
+            .expect("popup should narrow further on additional chars");
+        assert_eq!(ac.items.len(), 1);
+        assert_eq!(ac.items[0].0, "!cargo test --features tui");
+
+        // Incognito `! ` must hide autocomplete.
+        app.input.clear();
+        app.cursor = 0;
+        for c in "! echo".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert!(app.autocomplete.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_bang_smart_enter_vs_tab_and_esc() {
+        let (mut app, _tmp, _cmd_rx, mut msg_rx) = make_test_app();
+        let ws = app.active_workspace_key();
+        app.bang_history
+            .record("echo history-hit", Some(&ws), Some(0), 200);
+
+        // Typing `!echo raw` without Up/Down and pressing Enter executes literal input.
+        for c in "!echo raw".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        // Manually trigger popup match for `!echo ` test with prefix without space:
+        app.input = "!echo".to_string();
+        app.cursor = app.input.len();
+        app.update_autocomplete();
+        assert!(app.autocomplete.is_some());
+        assert!(!app.autocomplete.as_ref().unwrap().selection_touched);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.entries.iter().any(|e| matches!(
+            e,
+            ChatEntry::Shell { command, .. } if command == "echo"
+        )));
+        let _ = msg_rx.recv().await;
+
+        // Pressing Down highlights row 0 (`selection_touched = true`), Enter executes it.
+        app.input = "!echo".to_string();
+        app.cursor = app.input.len();
+        app.update_autocomplete();
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(app.autocomplete.as_ref().unwrap().selection_touched);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.entries.iter().any(|e| matches!(
+            e,
+            ChatEntry::Shell { command, .. } if command == "echo history-hit"
+        )));
+        let _ = msg_rx.recv().await;
+
+        // Tab replaces the entire `!query` line without splicing after space.
+        for c in "!echo hit".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert!(app.autocomplete.is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.input, "!echo history-hit");
+        assert!(app.autocomplete.is_none());
+
+        // Esc closes popup and keeps input.
+        app.input = "!echo".to_string();
+        app.cursor = app.input.len();
+        app.update_autocomplete();
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.autocomplete.is_none());
+        assert_eq!(app.input, "!echo");
+    }
+
+    #[test]
+    fn test_bang_empty_input_is_ignored() {
+        let (mut app, _tmp, mut cmd_rx, _msg_rx) = make_test_app();
+        let before = app.entries.len();
+        app.input = "!   ".to_string();
+        app.cursor = app.input.len();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.entries.len(), before);
+        assert!(app.history.is_empty());
+        assert!(app.bang_history.is_empty());
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    async fn drain_until_shell_finished(
+        app: &mut App,
+        msg_rx: &mut mpsc::UnboundedReceiver<AppMsg>,
+    ) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let msg = tokio::time::timeout_at(deadline, msg_rx.recv())
+                .await
+                .expect("shell should finish")
+                .expect("channel open");
+            let is_done = matches!(msg, AppMsg::ShellFinished { .. });
+            app.handle_msg(msg);
+            if is_done {
+                break;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bang_executes_command_records_history_and_injects_context() {
+        let (mut app, _tmp, mut cmd_rx, mut msg_rx) = make_test_app();
+        app.input = "!echo hello-rune".to_string();
+        app.cursor = app.input.len();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        drain_until_shell_finished(&mut app, &mut msg_rx).await;
+
+        assert!(app.entries.iter().any(|e| matches!(
+            e,
+            ChatEntry::Shell {
+                command,
+                output,
+                done: true,
+                exit_code: Some(0),
+                record: true,
+                ..
+            } if command == "echo hello-rune" && output.contains("hello-rune")
+        )));
+        assert_eq!(app.bang_history.len(), 1);
+        assert_eq!(app.bang_history.entries[0].cmd, "echo hello-rune");
+        assert_eq!(app.history, vec!["!echo hello-rune".to_string()]);
+        assert!(app.bang_history_path.exists());
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(ActorCmd::InjectUserMessage(s)) if s.contains("$ echo hello-rune") && s.contains("hello-rune")
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_bang_incognito_displays_output_without_recording_or_context() {
+        let (mut app, _tmp, mut cmd_rx, mut msg_rx) = make_test_app();
+        app.input = "! echo top-secret".to_string();
+        app.cursor = app.input.len();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        drain_until_shell_finished(&mut app, &mut msg_rx).await;
+
+        assert!(app.entries.iter().any(|e| matches!(
+            e,
+            ChatEntry::Shell {
+                command,
+                output,
+                done: true,
+                exit_code: Some(0),
+                record: false,
+                ..
+            } if command == "echo top-secret" && output.contains("top-secret")
+        )));
+        assert!(app.bang_history.is_empty());
+        assert!(app.history.is_empty());
+        assert!(!app.bang_history_path.exists());
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_bang_does_not_block_when_agent_is_running() {
+        let (mut app, _tmp, _cmd_rx, mut msg_rx) = make_test_app();
+        app.running = true;
+        app.input = "!echo concurrent".to_string();
+        app.cursor = app.input.len();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        drain_until_shell_finished(&mut app, &mut msg_rx).await;
+
+        assert!(app.entries.iter().any(|e| matches!(
+            e,
+            ChatEntry::Shell {
+                command,
+                output,
+                done: true,
+                ..
+            } if command == "echo concurrent" && output.contains("concurrent")
+        )));
+    }
+
+    #[tokio::test]
+    async fn test_bang_streams_output_before_process_exits() {
+        let (mut app, _tmp, _cmd_rx, mut msg_rx) = make_test_app();
+        app.input = "!echo first-chunk; sleep 0.3; echo second-chunk".to_string();
+        app.cursor = app.input.len();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), msg_rx.recv())
+            .await
+            .expect("first chunk should arrive immediately")
+            .expect("channel open");
+        assert!(
+            matches!(
+                &first,
+                AppMsg::ShellOutput { chunk, .. } if chunk.contains("first-chunk")
+            ),
+            "expected streaming ShellOutput before ShellFinished"
+        );
+        app.handle_msg(first);
+        assert!(app.entries.iter().any(|e| matches!(
+            e,
+            ChatEntry::Shell { output, done: false, .. } if output.contains("first-chunk")
+        )));
+
+        drain_until_shell_finished(&mut app, &mut msg_rx).await;
+        assert!(app.entries.iter().any(|e| matches!(
+            e,
+            ChatEntry::Shell { output, done: true, .. }
+                if output.contains("first-chunk") && output.contains("second-chunk")
+        )));
+    }
+
+    #[test]
+    fn test_decode_utf8_chunk_handles_split_multibyte() {
+        let mut pending = Vec::new();
+        let bytes = "你好\r\n".as_bytes();
+        // Split right inside '你' (3 bytes: [0..3])
+        let p1 = decode_utf8_chunk(&mut pending, &bytes[..2], false);
+        assert_eq!(p1, "");
+        let p2 = decode_utf8_chunk(&mut pending, &bytes[2..], false);
+        assert_eq!(p2, "你好\n");
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn test_bang_delete_in_menu_removes_history_immediately() {
+        let (mut app, _tmp, _cmd_rx, _msg_rx) = make_test_app();
+        let ws = app.active_workspace_key();
+        app.bang_history.record("cmd-old", Some(&ws), Some(0), 100);
+        app.bang_history.record("cmd-mid", Some(&ws), Some(0), 200);
+        app.bang_history.record("cmd-new", Some(&ws), Some(0), 300);
+        app.bang_history.save(&app.bang_history_path).unwrap();
+        app.history = vec![
+            "!cmd-old".to_string(),
+            "!cmd-mid".to_string(),
+            "!cmd-new".to_string(),
+            "hello ai".to_string(),
+        ];
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
+        assert_eq!(app.autocomplete.as_ref().unwrap().items.len(), 3);
+
+        // Delete before touching selection must NOT remove any history item.
+        app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(app.bang_history.len(), 3);
+        assert_eq!(app.history.len(), 4);
+
+        // Select middle item (`cmd-mid`) and delete immediately without confirmation.
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)); // cmd-new
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)); // cmd-mid
+        app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+
+        assert_eq!(app.bang_history.len(), 2);
+        assert!(app.bang_history.entries.iter().all(|e| e.cmd != "cmd-mid"));
+        assert!(!app.history.contains(&"!cmd-mid".to_string()));
+        assert!(app.history.contains(&"hello ai".to_string()));
+
+        // Persisted file reflects deletion immediately.
+        let reloaded = BangHistory::load(&app.bang_history_path);
+        assert_eq!(reloaded.len(), 2);
+        assert!(reloaded.entries.iter().all(|e| e.cmd != "cmd-mid"));
+
+        // Popup stays open with selection clamped and still highlighted for rapid pruning.
+        let ac = app
+            .autocomplete
+            .as_ref()
+            .expect("popup should remain open with 2 items");
+        assert_eq!(ac.items.len(), 2);
+        assert!(ac.selection_touched);
+        assert_eq!(ac.selected, 1); // now cmd-old
+
+        // Delete remaining two entries -> popup closes cleanly.
+        app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(app.autocomplete.as_ref().unwrap().selected, 0);
+        app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert!(app.bang_history.is_empty());
+        assert!(app.autocomplete.is_none());
+        assert_eq!(app.history, vec!["hello ai".to_string()]);
     }
 }

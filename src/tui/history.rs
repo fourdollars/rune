@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::tui::app::ChatEntry;
+use crate::tui::bang_history::format_shell_context;
 use crate::workspace::{ResolvedWorkspace, WorkspaceSource};
 
 const HISTORY_VERSION: u32 = 2;
@@ -166,6 +167,16 @@ enum PersistedEntry {
         is_error: bool,
         output_preview: String,
     },
+    Shell {
+        id: u64,
+        command: String,
+        output: String,
+        done: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default)]
+        duration_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -231,6 +242,22 @@ fn inflate_entries(items: Vec<PersistedEntry>) -> Vec<ChatEntry> {
                 done,
                 is_error,
                 output_preview,
+            },
+            PersistedEntry::Shell {
+                id,
+                command,
+                output,
+                done,
+                exit_code,
+                duration_ms,
+            } => ChatEntry::Shell {
+                id,
+                command,
+                output,
+                done,
+                exit_code,
+                duration_ms,
+                record: true,
             },
         })
         .collect()
@@ -301,7 +328,23 @@ pub fn save_history_bundle(
                 is_error: *is_error,
                 output_preview: output_preview.clone(),
             }),
-            ChatEntry::System(_) => None,
+            ChatEntry::Shell {
+                id,
+                command,
+                output,
+                done,
+                exit_code,
+                duration_ms,
+                record,
+            } if *record => Some(PersistedEntry::Shell {
+                id: *id,
+                command: command.clone(),
+                output: output.clone(),
+                done: *done,
+                exit_code: *exit_code,
+                duration_ms: *duration_ms,
+            }),
+            ChatEntry::Shell { .. } | ChatEntry::System(_) => None,
         })
         .collect();
 
@@ -344,6 +387,18 @@ pub fn to_agent_turns(entries: &[ChatEntry]) -> Vec<(String, String)> {
             ChatEntry::Assistant { content, .. } if !content.trim().is_empty() => {
                 Some(("assistant".to_string(), content.clone()))
             }
+            ChatEntry::Shell {
+                command,
+                output,
+                done: true,
+                exit_code,
+                duration_ms,
+                record: true,
+                ..
+            } => Some((
+                "user".to_string(),
+                format_shell_context(Path::new("."), command, *exit_code, *duration_ms, output),
+            )),
             _ => None,
         })
         .collect()
@@ -487,5 +542,98 @@ mod tests {
         assert_eq!(format_duration(59_950), "1m0.0s");
         assert_eq!(format_duration(1_204_800), "20m4.8s");
         assert_eq!(format_duration(3_661_200), "1h1m1.2s");
+    }
+
+    #[test]
+    fn test_shell_entry_persistence_skips_incognito() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("tui_history.json");
+        let entries = vec![
+            ChatEntry::Shell {
+                id: 1,
+                command: "echo public".to_string(),
+                output: "public\n".to_string(),
+                done: true,
+                exit_code: Some(0),
+                duration_ms: 42,
+                record: true,
+            },
+            ChatEntry::Shell {
+                id: 2,
+                command: "echo secret".to_string(),
+                output: "secret\n".to_string(),
+                done: true,
+                exit_code: Some(0),
+                duration_ms: 10,
+                record: false,
+            },
+        ];
+        save_history_bundle(&path, &entries, &SessionUsage::default(), &[]).unwrap();
+        let (loaded, _, _) = load_history_bundle(&path);
+        assert_eq!(loaded.len(), 1);
+        assert!(matches!(
+            &loaded[0],
+            ChatEntry::Shell { command, output, exit_code: Some(0), record: true, .. }
+                if command == "echo public" && output == "public\n"
+        ));
+    }
+
+    #[test]
+    fn test_to_agent_turns_includes_recorded_shell_only() {
+        let entries = vec![
+            ChatEntry::Shell {
+                id: 1,
+                command: "cargo test".to_string(),
+                output: "ok".to_string(),
+                done: true,
+                exit_code: Some(0),
+                duration_ms: 500,
+                record: true,
+            },
+            ChatEntry::Shell {
+                id: 2,
+                command: "env".to_string(),
+                output: "TOKEN=secret".to_string(),
+                done: true,
+                exit_code: Some(0),
+                duration_ms: 5,
+                record: false,
+            },
+            ChatEntry::Shell {
+                id: 3,
+                command: "sleep 1".to_string(),
+                output: String::new(),
+                done: false,
+                exit_code: None,
+                duration_ms: 0,
+                record: true,
+            },
+        ];
+        let turns = to_agent_turns(&entries);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].0, "user");
+        assert!(turns[0].1.contains("$ cargo test"));
+        assert!(turns[0].1.contains("ok"));
+        assert!(!turns[0].1.contains("TOKEN=secret"));
+    }
+
+    #[test]
+    fn test_legacy_v2_history_without_shell_still_loads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("tui_history.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "version": 2,
+                "usage": {},
+                "entries": [
+                    {"kind":"user","content":"hi"},
+                    {"kind":"assistant","content":"hello"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let (loaded, _, _) = load_history_bundle(&path);
+        assert_eq!(loaded.len(), 2);
     }
 }

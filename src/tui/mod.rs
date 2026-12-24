@@ -1,4 +1,5 @@
 pub mod app;
+pub mod bang_history;
 pub mod history;
 pub mod keymap;
 pub mod ui;
@@ -528,6 +529,9 @@ async fn run_tui(args: TuiCliArgs) -> Result<(), String> {
                 }
                 ActorCmd::ClearHistory => {
                     agent.clear_conversation_history();
+                }
+                ActorCmd::InjectUserMessage(text) => {
+                    agent.push_user_message_with_parts(text, Vec::new());
                 }
                 ActorCmd::FetchModels => {
                     let res = agent.list_models().await.map_err(|e| e.to_string());

@@ -45,6 +45,7 @@ pub const HELP_SECTIONS: &[HelpSection] = &[
         key_is_command: true,
         items: &[
             ("/", "Slash commands autocomplete"),
+            ("!", "Run local shell (! cmd = no history, Del in menu)"),
             ("+", "Insert skill reference (+skill)"),
             ("@", "Attach file or note (@file / @note:name)"),
         ],

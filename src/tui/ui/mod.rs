@@ -15,6 +15,7 @@ use crate::tui::keymap::{HelpAccent, HELP_SECTIONS, STATUS_HINTS};
 use crate::workspace::WorkspaceBackendKind;
 
 const INPUT_PROMPT: &str = "> ";
+const SHELL_INPUT_PROMPT: &str = "! ";
 const MAX_INPUT_ROWS: u16 = 4;
 const USER_MSG_BG: Color = Color::Rgb(42, 46, 56);
 
@@ -327,6 +328,97 @@ fn draw_chat(frame: &mut Frame, app: &App, area: Rect) -> u16 {
                     ]));
                 }
             }
+            ChatEntry::Shell {
+                command,
+                output,
+                done,
+                exit_code,
+                duration_ms,
+                record,
+                ..
+            } => {
+                let badge_color = if !*done {
+                    Color::Cyan
+                } else if *exit_code == Some(0) {
+                    Color::Green
+                } else {
+                    Color::Red
+                };
+                let status = if !*done {
+                    "...".to_string()
+                } else if *exit_code == Some(0) {
+                    "OK".to_string()
+                } else if let Some(code) = exit_code {
+                    format!("ERR {}", code)
+                } else {
+                    "ERR".to_string()
+                };
+                let mut header_spans = vec![
+                    Span::styled("┌─ ", Style::default().fg(badge_color)),
+                    Span::styled(
+                        "Shell: ! ",
+                        Style::default()
+                            .fg(badge_color)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("[{}] ", status), Style::default().fg(badge_color)),
+                ];
+                if !*record {
+                    header_spans.push(Span::styled(
+                        "[no-history] ",
+                        Style::default()
+                            .fg(Color::DarkGray)
+                            .add_modifier(Modifier::ITALIC),
+                    ));
+                }
+                header_spans.push(Span::styled(
+                    command.clone(),
+                    Style::default().fg(Color::White),
+                ));
+                if *done && *duration_ms > 0 {
+                    header_spans.push(Span::styled(
+                        format!(" ({})", crate::tui::history::format_duration(*duration_ms)),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                lines.push(Line::from(header_spans));
+                if !output.is_empty() {
+                    const MAX_SHELL_LINES: usize = 200;
+                    let all_lines: Vec<&str> = output.trim_end_matches('\n').split('\n').collect();
+                    let shown = all_lines.len().min(MAX_SHELL_LINES);
+                    let body_color = if !*done || *exit_code == Some(0) {
+                        Color::Gray
+                    } else {
+                        Color::Red
+                    };
+                    for out_line in &all_lines[..shown] {
+                        lines.push(Line::from(vec![
+                            Span::styled("│ ", Style::default().fg(badge_color)),
+                            Span::styled((*out_line).to_string(), Style::default().fg(body_color)),
+                        ]));
+                    }
+                    if all_lines.len() > MAX_SHELL_LINES {
+                        lines.push(Line::from(vec![
+                            Span::styled("│ ", Style::default().fg(badge_color)),
+                            Span::styled(
+                                format!(
+                                    "... ({} more lines truncated)",
+                                    all_lines.len() - MAX_SHELL_LINES
+                                ),
+                                Style::default()
+                                    .fg(Color::DarkGray)
+                                    .add_modifier(Modifier::ITALIC),
+                            ),
+                        ]));
+                    }
+                    if *done {
+                        lines.push(Line::from(Span::styled(
+                            "└─",
+                            Style::default().fg(badge_color),
+                        )));
+                    }
+                }
+            }
             ChatEntry::System(text) => {
                 for (idx, part) in text.split('\n').enumerate() {
                     let prefix = if idx == 0 { "• " } else { "  " };
@@ -422,7 +514,7 @@ fn wrap_styled_lines(lines: Vec<Line<'static>>, max_width: usize) -> Vec<Line<'s
     out
 }
 
-/// Wrap the input buffer into exact visual rows (prefixed with `> ` on the first line)
+/// Wrap the input buffer into exact visual rows (prefixed with `> `, or `! ` in shell mode)
 /// and return `(lines, cursor_row, cursor_col)` so height and cursor placement never drift.
 fn layout_input(
     input: &str,
@@ -430,21 +522,36 @@ fn layout_input(
     width: usize,
 ) -> (Vec<Line<'static>>, usize, usize) {
     let max_width = width.max(1);
-    let cursor = cursor_byte.min(input.len());
+    let (prompt, display_input, cursor, prompt_color) = if let Some(rest) = input.strip_prefix('!')
+    {
+        (
+            SHELL_INPUT_PROMPT,
+            rest,
+            cursor_byte.saturating_sub(1).min(rest.len()),
+            Color::Yellow,
+        )
+    } else {
+        (
+            INPUT_PROMPT,
+            input,
+            cursor_byte.min(input.len()),
+            Color::Cyan,
+        )
+    };
     let prompt_style = Style::default()
-        .fg(Color::Cyan)
+        .fg(prompt_color)
         .add_modifier(Modifier::BOLD);
-    let prompt_w = Span::raw(INPUT_PROMPT).width();
+    let prompt_w = Span::raw(prompt).width();
 
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let mut cur_spans: Vec<Span<'static>> = vec![Span::styled(INPUT_PROMPT, prompt_style)];
+    let mut cur_spans: Vec<Span<'static>> = vec![Span::styled(prompt, prompt_style)];
     let mut buf = String::new();
     let mut col = prompt_w.min(max_width);
     let mut cursor_row = 0usize;
     let mut cursor_col = col;
     let mut cursor_set = false;
 
-    for (byte_idx, ch) in input.char_indices() {
+    for (byte_idx, ch) in display_input.char_indices() {
         if !cursor_set && byte_idx >= cursor {
             cursor_row = lines.len();
             cursor_col = col;
@@ -614,18 +721,28 @@ fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_autocomplete(frame: &mut Frame, ac: &crate::tui::app::AutocompleteState, input_area: Rect) {
-    let height = (ac.items.len() as u16).min(8) + 2;
+    let visible_rows = ac.items.len().min(8);
+    let height = (visible_rows as u16) + 2;
     let y = input_area.y.saturating_sub(height);
-    let width = input_area.width.min(64);
+    let width = input_area.width.min(80);
     let popup = Rect::new(input_area.x, y, width, height);
     frame.render_widget(Clear, popup);
 
-    let items: Vec<ListItem> = ac
-        .items
+    let offset = if visible_rows == 0 {
+        0
+    } else {
+        ac.selected
+            .saturating_sub(visible_rows.saturating_sub(1))
+            .min(ac.items.len().saturating_sub(visible_rows))
+    };
+
+    let items: Vec<ListItem> = ac.items[offset..offset + visible_rows]
         .iter()
         .enumerate()
         .map(|(i, (_, label))| {
-            let style = if i == ac.selected {
+            let abs_idx = offset + i;
+            let is_highlighted = abs_idx == ac.selected && ac.selection_touched;
+            let style = if is_highlighted {
                 Style::default()
                     .bg(Color::Blue)
                     .fg(Color::White)
@@ -636,11 +753,26 @@ fn draw_autocomplete(frame: &mut Frame, ac: &crate::tui::app::AutocompleteState,
             ListItem::new(label.as_str()).style(style)
         })
         .collect();
-    let list = List::new(items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(format!(" Complete ({}) ", ac.trigger)),
-    );
+    let title = if ac.trigger == '!' {
+        let pos = if ac.selection_touched {
+            ac.selected + 1
+        } else {
+            0
+        };
+        if ac.items.len() < ac.total_count {
+            format!(
+                " Complete (! {}/{} · {} total) ",
+                pos,
+                ac.items.len(),
+                ac.total_count
+            )
+        } else {
+            format!(" Complete (! {}/{}) ", pos, ac.items.len())
+        }
+    } else {
+        format!(" Complete ({}) ", ac.trigger)
+    };
+    let list = List::new(items).block(Block::default().borders(Borders::ALL).title(title));
     frame.render_widget(list, popup);
 }
 
@@ -1916,5 +2048,256 @@ mod tests {
             ..Default::default()
         };
         assert!(format_copilot_quota_badge(&other).is_none());
+    }
+
+    #[test]
+    fn test_autocomplete_scroll_window_keeps_selected_visible() {
+        let backend = ratatui::backend::TestBackend::new(80, 14);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let items: Vec<(String, String)> = (0..12)
+            .map(|i| (format!("!cmd-{}", i), format!("!cmd-{}", i)))
+            .collect();
+        let ac = crate::tui::app::AutocompleteState {
+            trigger: '!',
+            query: String::new(),
+            items,
+            selected: 10,
+            selection_touched: true,
+            total_count: 12,
+        };
+        terminal
+            .draw(|f| {
+                let input_area = Rect::new(0, 11, 80, 3);
+                draw_autocomplete(f, &ac, input_area);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let mut all_text = String::new();
+        for y in 0..14 {
+            for x in 0..80 {
+                all_text.push_str(buf[(x, y)].symbol());
+            }
+            all_text.push('\n');
+        }
+        assert!(
+            all_text.contains("11/12"),
+            "expected popup title with 11/12, got:\n{}",
+            all_text
+        );
+        assert!(
+            all_text.contains("!cmd-10"),
+            "expected selected item !cmd-10 visible in window, got:\n{}",
+            all_text
+        );
+        assert!(
+            !all_text.contains("!cmd-0\n") && !all_text.contains("!cmd-0 "),
+            "expected scrolled-out item !cmd-0 not visible, got:\n{}",
+            all_text
+        );
+    }
+
+    #[test]
+    fn test_shell_entry_renders_multiline_and_no_history_badge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (msg_tx, _msg_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = crate::tui::app::App::new(
+            tmp.path().to_path_buf(),
+            "test".to_string(),
+            "low".to_string(),
+            "allowlist".to_string(),
+            vec![],
+            cmd_tx,
+            msg_tx,
+        );
+        app.entries.push(crate::tui::app::ChatEntry::Shell {
+            id: 1,
+            command: "printf 'l1\\nl2\\nl3\\n'".to_string(),
+            output: "line-one\nline-two\nline-three\n".to_string(),
+            done: true,
+            exit_code: Some(0),
+            duration_ms: 1200,
+            record: false,
+        });
+        let backend = ratatui::backend::TestBackend::new(80, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                let _ = draw_chat(f, &app, Rect::new(0, 0, 80, 20));
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..20)
+            .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let joined = rows.join("\n");
+        assert!(joined.contains("[no-history]"), "got:\n{}", joined);
+        assert!(joined.contains("1.2s"), "got:\n{}", joined);
+        let r1 = rows.iter().position(|r| r.contains("line-one")).unwrap();
+        let r2 = rows.iter().position(|r| r.contains("line-two")).unwrap();
+        let r3 = rows.iter().position(|r| r.contains("line-three")).unwrap();
+        assert_eq!(r2, r1 + 1);
+        assert_eq!(r3, r2 + 1);
+    }
+
+    #[test]
+    fn test_shell_entry_truncates_beyond_200_lines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (msg_tx, _msg_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = crate::tui::app::App::new(
+            tmp.path().to_path_buf(),
+            "test".to_string(),
+            "low".to_string(),
+            "allowlist".to_string(),
+            vec![],
+            cmd_tx,
+            msg_tx,
+        );
+        let output: String = (0..250).map(|i| format!("row-{}\n", i)).collect();
+        app.entries.push(crate::tui::app::ChatEntry::Shell {
+            id: 1,
+            command: "seq 250".to_string(),
+            output,
+            done: true,
+            exit_code: Some(0),
+            duration_ms: 10,
+            record: true,
+        });
+        let backend = ratatui::backend::TestBackend::new(80, 220);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                let _ = draw_chat(f, &app, Rect::new(0, 0, 80, 220));
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let mut joined = String::new();
+        for y in 0..220 {
+            for x in 0..80 {
+                joined.push_str(buf[(x, y)].symbol());
+            }
+            joined.push('\n');
+        }
+        assert!(
+            joined.contains("... (50 more lines truncated)"),
+            "expected truncation marker"
+        );
+        assert!(!joined.contains("row-249"), "expected row-249 truncated");
+    }
+
+    #[test]
+    fn test_shell_entry_renders_streaming_output_while_running() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (msg_tx, _msg_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = crate::tui::app::App::new(
+            tmp.path().to_path_buf(),
+            "test".to_string(),
+            "low".to_string(),
+            "allowlist".to_string(),
+            vec![],
+            cmd_tx,
+            msg_tx,
+        );
+        app.entries.push(crate::tui::app::ChatEntry::Shell {
+            id: 1,
+            command: "ping -c 3 localhost".to_string(),
+            output: "live line 1\n".to_string(),
+            done: false,
+            exit_code: None,
+            duration_ms: 0,
+            record: true,
+        });
+        let backend = ratatui::backend::TestBackend::new(80, 12);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                let _ = draw_chat(f, &app, Rect::new(0, 0, 80, 12));
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..12)
+            .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let joined = rows.join("\n");
+        assert!(joined.contains("[...]"), "got:\n{}", joined);
+        assert!(joined.contains("live line 1"), "got:\n{}", joined);
+        assert!(!joined.contains("└─"), "footer should wait until done");
+        let line_y = rows.iter().position(|r| r.contains("live line 1")).unwrap();
+        let text_x = rows[line_y].find("live line 1").unwrap() as u16;
+        assert_eq!(buf[(text_x, line_y as u16)].fg, Color::Gray);
+    }
+
+    #[test]
+    fn test_input_prompt_switches_to_bang_and_back_to_gt() {
+        let row_text = |lines: &[Line<'static>]| -> String {
+            lines[0].spans.iter().map(|s| s.content.as_ref()).collect()
+        };
+
+        // Empty input shows `> ` with cursor at col 2.
+        let (lines, row, col) = layout_input("", 0, 80);
+        assert_eq!(row_text(&lines), "> ");
+        assert_eq!(lines[0].spans[0].style.fg, Some(Color::Cyan));
+        assert_eq!((row, col), (0, 2));
+
+        // Typing `!` replaces `> ` with `! ` (not `> !`) and keeps cursor at col 2.
+        let (lines, row, col) = layout_input("!", 1, 80);
+        assert_eq!(row_text(&lines), "! ");
+        assert_eq!(lines[0].spans[0].style.fg, Some(Color::Yellow));
+        assert_eq!((row, col), (0, 2));
+
+        // Typing `!ls` shows `! ls` with cursor at col 4.
+        let (lines, row, col) = layout_input("!ls", 3, 80);
+        assert_eq!(row_text(&lines), "! ls");
+        assert_eq!((row, col), (0, 4));
+
+        // Deleting back through App::handle_key restores `> `.
+        let tmp = tempfile::tempdir().unwrap();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (msg_tx, _msg_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = crate::tui::app::App::new(
+            tmp.path().to_path_buf(),
+            "test".to_string(),
+            "low".to_string(),
+            "allowlist".to_string(),
+            vec![],
+            cmd_tx,
+            msg_tx,
+        );
+        app.bang_history_path = tmp.path().join("bang.json");
+        app.bang_history = crate::tui::bang_history::BangHistory::default();
+
+        for ch in "!ls".chars() {
+            app.handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char(ch),
+                crossterm::event::KeyModifiers::NONE,
+            ));
+        }
+        assert_eq!(
+            row_text(&layout_input(&app.input, app.cursor, 80).0),
+            "! ls"
+        );
+
+        // Backspace s, l -> still `! `
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Backspace,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Backspace,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(row_text(&layout_input(&app.input, app.cursor, 80).0), "! ");
+
+        // Backspace `!` -> back to `> `
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Backspace,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let (lines, row, col) = layout_input(&app.input, app.cursor, 80);
+        assert_eq!(row_text(&lines), "> ");
+        assert_eq!(lines[0].spans[0].style.fg, Some(Color::Cyan));
+        assert_eq!((row, col), (0, 2));
     }
 }
