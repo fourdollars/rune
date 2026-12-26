@@ -18,9 +18,10 @@ use crate::tui::history::{
 use crate::tui::keymap::SLASH_COMMANDS;
 use crate::workspace::{
     default_global_notes_dir, default_global_work_dir, default_global_workspaces_path,
-    expand_tilde, load_global_workspaces, remove_global_workspace, save_project_workspace,
-    upsert_global_workspace, LocalBinding, NotesBinding, ResolvedWorkspace, WorkspaceBackendKind,
-    WorkspaceConfig, WorkspaceSource,
+    expand_tilde, load_global_workspaces, remove_global_workspace, sanitize_worker_name,
+    save_project_workspace, upsert_global_workspace, validate_worker_description,
+    validate_worker_name, LocalBinding, NotesBinding, ResolvedWorkspace, WorkerConfig,
+    WorkspaceBackendKind, WorkspaceConfig, WorkspaceSource,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +72,64 @@ pub struct WorkspaceListEntry {
     pub source: WorkspaceSource,
 }
 
+/// Live status of the optional remote worker SSE connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerConnStatus {
+    Offline,
+    Connecting,
+    Online,
+    Running,
+    Error(String),
+}
+
+/// Active remote task currently running on the local worker.
+#[derive(Debug, Clone)]
+pub struct RemoteTaskInfo {
+    pub task_id: String,
+    pub session_id: String,
+    pub caller: String,
+    pub origin: String,
+    pub prompt: String,
+    pub started_at: std::time::Instant,
+}
+
+/// Queued remote task synced from the Rune Notes server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedTaskInfo {
+    pub task_id: String,
+    pub session_id: String,
+    pub caller: String,
+    pub origin: String,
+    pub prompt_preview: String,
+    pub position: usize,
+}
+
+/// Runtime state of the TUI's optional remote worker.
+#[derive(Debug, Clone)]
+pub struct WorkerUiState {
+    pub status: WorkerConnStatus,
+    pub active_name: Option<String>,
+    pub active_task: Option<RemoteTaskInfo>,
+    pub queued_tasks: Vec<QueuedTaskInfo>,
+}
+
+impl Default for WorkerUiState {
+    fn default() -> Self {
+        Self {
+            status: WorkerConnStatus::Offline,
+            active_name: None,
+            active_task: None,
+            queued_tasks: Vec::new(),
+        }
+    }
+}
+
+impl WorkerUiState {
+    pub fn has_active_or_queued(&self) -> bool {
+        self.active_task.is_some() || !self.queued_tasks.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WsModalMode {
     List,
@@ -79,6 +138,7 @@ pub enum WsModalMode {
         name: String,
         source: WorkspaceSource,
     },
+    ConfirmWorkerReload,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,33 +155,50 @@ pub enum CreateField {
     NotesUrl,
     Notebook,
     LocalPath,
+    WorkerEnabled,
+    WorkerName,
+    WorkerDescription,
+    WorkerAllowOthers,
+    WorkerAllowAi,
     SaveTarget,
 }
 
 impl CreateField {
-    pub fn next(self, backend: WorkspaceBackendKind) -> Self {
-        match (self, backend) {
-            (Self::Name, _) => Self::WorkDir,
-            (Self::WorkDir, _) => Self::Backend,
-            (Self::Backend, WorkspaceBackendKind::Notes) => Self::NotesUrl,
-            (Self::Backend, WorkspaceBackendKind::Local) => Self::LocalPath,
-            (Self::NotesUrl, _) => Self::Notebook,
-            (Self::Notebook, _) => Self::SaveTarget,
-            (Self::LocalPath, _) => Self::SaveTarget,
-            (Self::SaveTarget, _) => Self::Name,
+    pub fn next(self, backend: WorkspaceBackendKind, worker_enabled: bool) -> Self {
+        match (self, backend, worker_enabled) {
+            (Self::Name, _, _) => Self::WorkDir,
+            (Self::WorkDir, _, _) => Self::Backend,
+            (Self::Backend, WorkspaceBackendKind::Notes, _) => Self::NotesUrl,
+            (Self::Backend, WorkspaceBackendKind::Local, _) => Self::LocalPath,
+            (Self::NotesUrl, _, _) => Self::Notebook,
+            (Self::Notebook, _, _) => Self::WorkerEnabled,
+            (Self::LocalPath, _, _) => Self::SaveTarget,
+            (Self::WorkerEnabled, _, true) => Self::WorkerName,
+            (Self::WorkerEnabled, _, false) => Self::SaveTarget,
+            (Self::WorkerName, _, _) => Self::WorkerDescription,
+            (Self::WorkerDescription, _, _) => Self::WorkerAllowOthers,
+            (Self::WorkerAllowOthers, _, _) => Self::WorkerAllowAi,
+            (Self::WorkerAllowAi, _, _) => Self::SaveTarget,
+            (Self::SaveTarget, _, _) => Self::Name,
         }
     }
 
-    pub fn prev(self, backend: WorkspaceBackendKind) -> Self {
-        match (self, backend) {
-            (Self::Name, _) => Self::SaveTarget,
-            (Self::WorkDir, _) => Self::Name,
-            (Self::Backend, _) => Self::WorkDir,
-            (Self::NotesUrl, _) => Self::Backend,
-            (Self::LocalPath, _) => Self::Backend,
-            (Self::Notebook, _) => Self::NotesUrl,
-            (Self::SaveTarget, WorkspaceBackendKind::Notes) => Self::Notebook,
-            (Self::SaveTarget, WorkspaceBackendKind::Local) => Self::LocalPath,
+    pub fn prev(self, backend: WorkspaceBackendKind, worker_enabled: bool) -> Self {
+        match (self, backend, worker_enabled) {
+            (Self::Name, _, _) => Self::SaveTarget,
+            (Self::WorkDir, _, _) => Self::Name,
+            (Self::Backend, _, _) => Self::WorkDir,
+            (Self::NotesUrl, _, _) => Self::Backend,
+            (Self::LocalPath, _, _) => Self::Backend,
+            (Self::Notebook, _, _) => Self::NotesUrl,
+            (Self::WorkerEnabled, _, _) => Self::Notebook,
+            (Self::WorkerName, _, _) => Self::WorkerEnabled,
+            (Self::WorkerDescription, _, _) => Self::WorkerName,
+            (Self::WorkerAllowOthers, _, _) => Self::WorkerDescription,
+            (Self::WorkerAllowAi, _, _) => Self::WorkerAllowOthers,
+            (Self::SaveTarget, WorkspaceBackendKind::Notes, true) => Self::WorkerAllowAi,
+            (Self::SaveTarget, WorkspaceBackendKind::Notes, false) => Self::WorkerEnabled,
+            (Self::SaveTarget, WorkspaceBackendKind::Local, _) => Self::LocalPath,
         }
     }
 }
@@ -140,6 +217,11 @@ pub struct WorkspaceModalState {
     pub notes_url: String,
     pub notebook: String,
     pub local_path: String,
+    pub worker_enabled: bool,
+    pub worker_name: String,
+    pub worker_description: String,
+    pub worker_allow_others: bool,
+    pub worker_allow_ai: bool,
     pub save_target: SaveTarget,
     /// Set when editing an existing workspace entry (`(original_name, original_source)`).
     pub editing_original: Option<(String, WorkspaceSource)>,
@@ -196,6 +278,11 @@ impl WorkspaceModalState {
             notes_url: "http://localhost:9527".to_string(),
             notebook: "Rune".to_string(),
             local_path: ".rune/notes".to_string(),
+            worker_enabled: false,
+            worker_name: String::new(),
+            worker_description: String::new(),
+            worker_allow_others: false,
+            worker_allow_ai: false,
             save_target: SaveTarget::Project,
             editing_original: None,
             error: None,
@@ -216,6 +303,11 @@ impl WorkspaceModalState {
         self.notes_url = "http://localhost:9527".to_string();
         self.notebook = "Rune".to_string();
         self.local_path = ".rune/notes".to_string();
+        self.worker_enabled = false;
+        self.worker_name.clear();
+        self.worker_description.clear();
+        self.worker_allow_others = false;
+        self.worker_allow_ai = false;
         self.save_target = SaveTarget::Project;
         self.error = None;
         self.reset_cursor_to_end();
@@ -250,6 +342,19 @@ impl WorkspaceModalState {
         } else {
             self.local_path = ".rune/notes".to_string();
         }
+        if let Some(ref w) = entry.config.worker {
+            self.worker_enabled = w.enabled;
+            self.worker_name = w.name.clone();
+            self.worker_description = w.description.clone().unwrap_or_default();
+            self.worker_allow_others = w.allow_others;
+            self.worker_allow_ai = w.allow_ai;
+        } else {
+            self.worker_enabled = false;
+            self.worker_name.clear();
+            self.worker_description.clear();
+            self.worker_allow_others = false;
+            self.worker_allow_ai = false;
+        }
         self.save_target = match entry.source {
             WorkspaceSource::ProjectFile(_) => SaveTarget::Project,
             WorkspaceSource::GlobalRegistry { .. } | WorkspaceSource::Cli => SaveTarget::Global,
@@ -265,7 +370,13 @@ impl WorkspaceModalState {
             CreateField::NotesUrl => Some(&self.notes_url),
             CreateField::Notebook => Some(&self.notebook),
             CreateField::LocalPath => Some(&self.local_path),
-            CreateField::Backend | CreateField::SaveTarget => None,
+            CreateField::WorkerName => Some(&self.worker_name),
+            CreateField::WorkerDescription => Some(&self.worker_description),
+            CreateField::Backend
+            | CreateField::WorkerEnabled
+            | CreateField::WorkerAllowOthers
+            | CreateField::WorkerAllowAi
+            | CreateField::SaveTarget => None,
         }
     }
 
@@ -276,7 +387,13 @@ impl WorkspaceModalState {
             CreateField::NotesUrl => Some(&mut self.notes_url),
             CreateField::Notebook => Some(&mut self.notebook),
             CreateField::LocalPath => Some(&mut self.local_path),
-            CreateField::Backend | CreateField::SaveTarget => None,
+            CreateField::WorkerName => Some(&mut self.worker_name),
+            CreateField::WorkerDescription => Some(&mut self.worker_description),
+            CreateField::Backend
+            | CreateField::WorkerEnabled
+            | CreateField::WorkerAllowOthers
+            | CreateField::WorkerAllowAi
+            | CreateField::SaveTarget => None,
         }
     }
 
@@ -297,15 +414,21 @@ impl WorkspaceModalState {
 
     /// Row offset (0-based inside modal inner area) matching `draw_workspace_modal`.
     pub fn active_row_index(&self) -> usize {
-        match (self.active_field, self.backend) {
-            (CreateField::Name, _) => 0,
-            (CreateField::WorkDir, _) => 1,
-            (CreateField::Backend, _) => 2,
-            (CreateField::NotesUrl, _) => 3,
-            (CreateField::Notebook, _) => 4,
-            (CreateField::LocalPath, _) => 3,
-            (CreateField::SaveTarget, WorkspaceBackendKind::Notes) => 5,
-            (CreateField::SaveTarget, WorkspaceBackendKind::Local) => 4,
+        match (self.active_field, self.backend, self.worker_enabled) {
+            (CreateField::Name, _, _) => 0,
+            (CreateField::WorkDir, _, _) => 1,
+            (CreateField::Backend, _, _) => 2,
+            (CreateField::NotesUrl, _, _) => 3,
+            (CreateField::Notebook, _, _) => 4,
+            (CreateField::LocalPath, _, _) => 3,
+            (CreateField::WorkerEnabled, _, _) => 5,
+            (CreateField::WorkerName, _, _) => 6,
+            (CreateField::WorkerDescription, _, _) => 7,
+            (CreateField::WorkerAllowOthers, _, _) => 8,
+            (CreateField::WorkerAllowAi, _, _) => 9,
+            (CreateField::SaveTarget, WorkspaceBackendKind::Notes, true) => 10,
+            (CreateField::SaveTarget, WorkspaceBackendKind::Notes, false) => 6,
+            (CreateField::SaveTarget, WorkspaceBackendKind::Local, _) => 4,
         }
     }
 
@@ -530,6 +653,8 @@ pub struct App {
     pub cmd_tx: mpsc::UnboundedSender<ActorCmd>,
     pub msg_tx: mpsc::UnboundedSender<AppMsg>,
     pub cancel_tx: Option<tokio::sync::watch::Sender<u64>>,
+    pub worker_state: WorkerUiState,
+    pub pending_worker_reconcile: bool,
 }
 
 impl App {
@@ -584,6 +709,8 @@ impl App {
             cmd_tx,
             msg_tx,
             cancel_tx: None,
+            worker_state: WorkerUiState::default(),
+            pending_worker_reconcile: false,
         }
     }
 
@@ -1905,12 +2032,12 @@ impl App {
                         }
                     }
                     KeyCode::Tab | KeyCode::Down => {
-                        wm.active_field = wm.active_field.next(wm.backend);
+                        wm.active_field = wm.active_field.next(wm.backend, wm.worker_enabled);
                         wm.reset_cursor_to_end();
                         self.modal = Modal::WorkspaceManager(wm);
                     }
                     KeyCode::BackTab | KeyCode::Up => {
-                        wm.active_field = wm.active_field.prev(wm.backend);
+                        wm.active_field = wm.active_field.prev(wm.backend, wm.worker_enabled);
                         wm.reset_cursor_to_end();
                         self.modal = Modal::WorkspaceManager(wm);
                     }
@@ -1945,7 +2072,11 @@ impl App {
                     KeyCode::Char(' ')
                         if matches!(
                             wm.active_field,
-                            CreateField::Backend | CreateField::SaveTarget
+                            CreateField::Backend
+                                | CreateField::WorkerEnabled
+                                | CreateField::WorkerAllowOthers
+                                | CreateField::WorkerAllowAi
+                                | CreateField::SaveTarget
                         ) =>
                     {
                         match wm.active_field {
@@ -1954,6 +2085,18 @@ impl App {
                                     WorkspaceBackendKind::Notes => WorkspaceBackendKind::Local,
                                     WorkspaceBackendKind::Local => WorkspaceBackendKind::Notes,
                                 };
+                            }
+                            CreateField::WorkerEnabled => {
+                                wm.worker_enabled = !wm.worker_enabled;
+                                if wm.worker_enabled && wm.worker_name.trim().is_empty() {
+                                    wm.worker_name = sanitize_worker_name(&wm.name);
+                                }
+                            }
+                            CreateField::WorkerAllowOthers => {
+                                wm.worker_allow_others = !wm.worker_allow_others;
+                            }
+                            CreateField::WorkerAllowAi => {
+                                wm.worker_allow_ai = !wm.worker_allow_ai;
                             }
                             CreateField::SaveTarget => {
                                 wm.save_target = match wm.save_target {
@@ -1966,9 +2109,33 @@ impl App {
                         self.modal = Modal::WorkspaceManager(wm);
                     }
                     KeyCode::Enter => {
-                        if let Err(err) = self.commit_new_workspace(&wm) {
-                            wm.error = Some(err);
-                            self.modal = Modal::WorkspaceManager(wm);
+                        match self.build_worker_config_from_modal(&wm) {
+                            Err(err) => {
+                                wm.error = Some(err);
+                                self.modal = Modal::WorkspaceManager(wm);
+                            }
+                            Ok(new_worker) => {
+                                let editing_active = wm
+                                    .editing_original
+                                    .as_ref()
+                                    .zip(self.workspace.as_ref())
+                                    .is_some_and(|((_, orig_src), active)| {
+                                        orig_src == &active.source
+                                    });
+                                let old_worker =
+                                    self.workspace.as_ref().and_then(|w| w.config.worker.as_ref());
+                                if editing_active
+                                    && Self::worker_config_changed(old_worker, new_worker.as_ref())
+                                    && self.worker_state.has_active_or_queued()
+                                {
+                                    wm.mode = WsModalMode::ConfirmWorkerReload;
+                                    wm.error = None;
+                                    self.modal = Modal::WorkspaceManager(wm);
+                                } else if let Err(err) = self.commit_new_workspace(&wm) {
+                                    wm.error = Some(err);
+                                    self.modal = Modal::WorkspaceManager(wm);
+                                }
+                            }
                         }
                     }
                     KeyCode::Backspace => {
@@ -1993,6 +2160,30 @@ impl App {
                     }
                     _ => {
                         wm.mode = WsModalMode::ConfirmDelete { name, source };
+                        self.modal = Modal::WorkspaceManager(wm);
+                    }
+                },
+                WsModalMode::ConfirmWorkerReload => match key.code {
+                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                        wm.mode = WsModalMode::Create;
+                        wm.error = None;
+                        self.modal = Modal::WorkspaceManager(wm);
+                    }
+                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                        wm.mode = WsModalMode::Create;
+                        if let Err(err) = self.commit_new_workspace(&wm) {
+                            wm.error = Some(err);
+                            self.modal = Modal::WorkspaceManager(wm);
+                        } else {
+                            self.pending_worker_reconcile = true;
+                            self.entries.push(ChatEntry::System(
+                                "Worker settings updated; active/queued remote tasks will be aborted."
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                    _ => {
+                        wm.mode = WsModalMode::ConfirmWorkerReload;
                         self.modal = Modal::WorkspaceManager(wm);
                     }
                 },
@@ -2056,11 +2247,56 @@ impl App {
         self.modal = Modal::WorkspaceManager(wm);
     }
 
+    pub fn worker_config_changed(
+        old: Option<&WorkerConfig>,
+        new: Option<&WorkerConfig>,
+    ) -> bool {
+        old != new
+    }
+
+    pub fn build_worker_config_from_modal(
+        &self,
+        wm: &WorkspaceModalState,
+    ) -> Result<Option<WorkerConfig>, String> {
+        if wm.backend != WorkspaceBackendKind::Notes {
+            return Ok(None);
+        }
+        if !wm.worker_enabled {
+            if wm.worker_name.trim().is_empty()
+                && wm.worker_description.trim().is_empty()
+                && !wm.worker_allow_others
+                && !wm.worker_allow_ai
+            {
+                return Ok(None);
+            }
+            let description =
+                validate_worker_description(Some(&wm.worker_description))?;
+            return Ok(Some(WorkerConfig {
+                enabled: false,
+                name: wm.worker_name.trim().to_string(),
+                allow_others: wm.worker_allow_others,
+                allow_ai: wm.worker_allow_ai,
+                description,
+            }));
+        }
+        let name = validate_worker_name(&wm.worker_name)?;
+        let description = validate_worker_description(Some(&wm.worker_description))?;
+        Ok(Some(WorkerConfig {
+            enabled: true,
+            name,
+            allow_others: wm.worker_allow_others,
+            allow_ai: wm.worker_allow_ai,
+            description,
+        }))
+    }
+
     fn commit_new_workspace(&mut self, wm: &WorkspaceModalState) -> Result<(), String> {
         let name = wm.name.trim().to_string();
         if name.is_empty() {
             return Err("Workspace name is required".to_string());
         }
+        let worker = self.build_worker_config_from_modal(wm)?;
+        let old_worker = self.workspace.as_ref().and_then(|w| w.config.worker.clone());
         let work_dir_path = if wm.work_dir.trim().is_empty() {
             self.cwd.clone()
         } else {
@@ -2100,7 +2336,7 @@ impl App {
                     backend: wm.backend,
                     notes,
                     local,
-                    worker: None,
+                    worker: worker.clone(),
                 };
                 let p = save_project_workspace(&work_dir_path, &project_cfg)?;
                 (project_cfg, WorkspaceSource::ProjectFile(p))
@@ -2112,7 +2348,7 @@ impl App {
                     backend: wm.backend,
                     notes,
                     local,
-                    worker: None,
+                    worker: worker.clone(),
                 };
                 upsert_global_workspace(&self.global_workspaces_path, global_cfg.clone(), true)?;
                 (
@@ -2147,6 +2383,9 @@ impl App {
             work_dir: work_dir_path,
             local_notes_dir,
         };
+        if Self::worker_config_changed(old_worker.as_ref(), resolved.config.worker.as_ref()) {
+            self.pending_worker_reconcile = true;
+        }
         self.activate_workspace(resolved);
         Ok(())
     }
@@ -3441,5 +3680,209 @@ mod tests {
         assert!(app.bang_history.is_empty());
         assert!(app.autocomplete.is_none());
         assert_eq!(app.history, vec!["hello ai".to_string()]);
+    }
+
+    #[test]
+    fn test_create_field_cycle_skips_worker_for_local_and_disabled() {
+        // Local skips all worker fields
+        assert_eq!(
+            CreateField::LocalPath.next(WorkspaceBackendKind::Local, true),
+            CreateField::SaveTarget
+        );
+        assert_eq!(
+            CreateField::SaveTarget.next(WorkspaceBackendKind::Local, true),
+            CreateField::Name
+        );
+        assert_eq!(
+            CreateField::SaveTarget.prev(WorkspaceBackendKind::Local, true),
+            CreateField::LocalPath
+        );
+
+        // Notes with worker disabled visits only WorkerEnabled then SaveTarget
+        assert_eq!(
+            CreateField::Notebook.next(WorkspaceBackendKind::Notes, false),
+            CreateField::WorkerEnabled
+        );
+        assert_eq!(
+            CreateField::WorkerEnabled.next(WorkspaceBackendKind::Notes, false),
+            CreateField::SaveTarget
+        );
+        assert_eq!(
+            CreateField::SaveTarget.prev(WorkspaceBackendKind::Notes, false),
+            CreateField::WorkerEnabled
+        );
+
+        // Notes with worker enabled visits all 5 fields in order
+        assert_eq!(
+            CreateField::WorkerEnabled.next(WorkspaceBackendKind::Notes, true),
+            CreateField::WorkerName
+        );
+        assert_eq!(
+            CreateField::WorkerName.next(WorkspaceBackendKind::Notes, true),
+            CreateField::WorkerDescription
+        );
+        assert_eq!(
+            CreateField::WorkerDescription.next(WorkspaceBackendKind::Notes, true),
+            CreateField::WorkerAllowOthers
+        );
+        assert_eq!(
+            CreateField::WorkerAllowOthers.next(WorkspaceBackendKind::Notes, true),
+            CreateField::WorkerAllowAi
+        );
+        assert_eq!(
+            CreateField::WorkerAllowAi.next(WorkspaceBackendKind::Notes, true),
+            CreateField::SaveTarget
+        );
+        assert_eq!(
+            CreateField::SaveTarget.prev(WorkspaceBackendKind::Notes, true),
+            CreateField::WorkerAllowAi
+        );
+    }
+
+    #[tokio::test]
+    async fn test_worker_edit_roundtrip_and_validation_errors() {
+        let (mut app, tmp, _cmd_rx, _msg_rx) = make_test_app();
+        let cfg = WorkspaceConfig {
+            name: "ops prod".to_string(),
+            work_dir: None,
+            backend: WorkspaceBackendKind::Notes,
+            notes: Some(NotesBinding {
+                url: "https://notes.example.com".to_string(),
+                notebook: "Ops".to_string(),
+            }),
+            local: None,
+            worker: Some(WorkerConfig {
+                enabled: true,
+                name: "workbox".to_string(),
+                allow_others: true,
+                allow_ai: false,
+                description: Some("Prod log reader".to_string()),
+            }),
+        };
+        save_project_workspace(tmp.path(), &cfg).unwrap();
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        if let Modal::WorkspaceManager(ref wm) = app.modal {
+            assert!(wm.worker_enabled);
+            assert_eq!(wm.worker_name, "workbox");
+            assert_eq!(wm.worker_description, "Prod log reader");
+            assert!(wm.worker_allow_others);
+            assert!(!wm.worker_allow_ai);
+        } else {
+            panic!("expected workspace edit modal");
+        }
+
+        // Invalid worker name blocks save
+        if let Modal::WorkspaceManager(ref mut wm) = app.modal {
+            wm.worker_name = "bad name!".to_string();
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            app.modal,
+            Modal::WorkspaceManager(WorkspaceModalState { error: Some(_), .. })
+        ));
+
+        // 81-char CJK description blocks save
+        if let Modal::WorkspaceManager(ref mut wm) = app.modal {
+            wm.worker_name = "workbox".to_string();
+            wm.worker_description = "字".repeat(81);
+            wm.error = None;
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            app.modal,
+            Modal::WorkspaceManager(WorkspaceModalState { error: Some(_), .. })
+        ));
+
+        // Toggling WorkerEnabled on with empty worker_name pre-fills sanitized workspace name
+        if let Modal::WorkspaceManager(ref mut wm) = app.modal {
+            wm.worker_enabled = false;
+            wm.worker_name.clear();
+            wm.worker_description.clear();
+            wm.active_field = CreateField::WorkerEnabled;
+            wm.error = None;
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        if let Modal::WorkspaceManager(ref wm) = app.modal {
+            assert!(wm.worker_enabled);
+            assert_eq!(wm.worker_name, "ops-prod");
+        } else {
+            panic!("expected workspace edit modal");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_save_active_workspace_worker_change_requires_confirm_when_busy() {
+        let (mut app, tmp, _cmd_rx, _msg_rx) = make_test_app();
+        let cfg = WorkspaceConfig {
+            name: "ops".to_string(),
+            work_dir: None,
+            backend: WorkspaceBackendKind::Notes,
+            notes: Some(NotesBinding {
+                url: "https://notes.example.com".to_string(),
+                notebook: "Ops".to_string(),
+            }),
+            local: None,
+            worker: Some(WorkerConfig {
+                enabled: true,
+                name: "workbox".to_string(),
+                allow_others: false,
+                allow_ai: false,
+                description: None,
+            }),
+        };
+        let pf = save_project_workspace(tmp.path(), &cfg).unwrap();
+        app.workspace = Some(ResolvedWorkspace {
+            config: cfg,
+            source: WorkspaceSource::ProjectFile(pf.clone()),
+            work_dir: tmp.path().to_path_buf(),
+            local_notes_dir: None,
+        });
+        app.worker_state.active_task = Some(RemoteTaskInfo {
+            task_id: "t-1".to_string(),
+            session_id: "main".to_string(),
+            caller: "alice".to_string(),
+            origin: "human".to_string(),
+            prompt: "running".to_string(),
+            started_at: std::time::Instant::now(),
+        });
+
+        // Open edit, change description -> press Enter -> must show ConfirmWorkerReload
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        if let Modal::WorkspaceManager(ref mut wm) = app.modal {
+            wm.worker_description = "updated desc".to_string();
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            app.modal,
+            Modal::WorkspaceManager(WorkspaceModalState {
+                mode: WsModalMode::ConfirmWorkerReload,
+                ..
+            })
+        ));
+
+        // Pressing 'n' returns to Create WITHOUT saving
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert!(matches!(
+            app.modal,
+            Modal::WorkspaceManager(WorkspaceModalState {
+                mode: WsModalMode::Create,
+                ..
+            })
+        ));
+        let disk_before = crate::workspace::load_workspace_file(&pf).unwrap();
+        assert_eq!(disk_before.worker.unwrap().description, None);
+
+        // Pressing Enter then 'y' commits and sets pending_worker_reconcile
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        let disk_after = crate::workspace::load_workspace_file(&pf).unwrap();
+        assert_eq!(
+            disk_after.worker.unwrap().description.as_deref(),
+            Some("updated desc")
+        );
+        assert!(app.pending_worker_reconcile);
     }
 }

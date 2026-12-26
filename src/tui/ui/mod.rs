@@ -849,7 +849,7 @@ fn visible_text_window(value: &str, cursor_byte: usize, max_width: usize) -> (St
 }
 
 fn draw_workspace_modal(frame: &mut Frame, wm: &WorkspaceModalState, area: Rect) {
-    let popup = centered_rect(70, 18, area);
+    let popup = centered_rect(72, 22, area);
     frame.render_widget(Clear, popup);
 
     match &wm.mode {
@@ -936,6 +936,33 @@ fn draw_workspace_modal(frame: &mut Frame, wm: &WorkspaceModalState, area: Rect)
                 .wrap(Wrap { trim: false });
             frame.render_widget(widget, popup);
         }
+        WsModalMode::ConfirmWorkerReload => {
+            let lines = vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Active or queued remote worker tasks exist.",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from("Applying the new [worker] settings will abort the running"),
+                Line::from("task and clear any queued prompts on this workspace."),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "[y / Enter] Apply & Abort   [n / Esc] Cancel",
+                    Style::default().add_modifier(Modifier::BOLD),
+                )),
+            ];
+            let widget = Paragraph::new(Text::from(lines))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(" Apply Worker Settings? "),
+                )
+                .wrap(Wrap { trim: false });
+            frame.render_widget(widget, popup);
+        }
         WsModalMode::Create => {
             const PREFIX_COLS: usize = 18; // "> " (2) + "{:<16}" (16)
             let inner_w = popup.width.saturating_sub(2) as usize;
@@ -1009,6 +1036,48 @@ fn draw_workspace_modal(frame: &mut Frame, wm: &WorkspaceModalState, area: Rect)
                         &wm.notebook,
                         CreateField::Notebook,
                     ));
+                    let enabled_label = if wm.worker_enabled {
+                        "(•) On   ( ) Off (Space to toggle)"
+                    } else {
+                        "( ) On   (•) Off (Space to toggle)"
+                    };
+                    lines.push(make_toggle_field(
+                        "Worker:",
+                        enabled_label,
+                        CreateField::WorkerEnabled,
+                    ));
+                    if wm.worker_enabled {
+                        lines.push(make_text_field(
+                            "Worker Name:",
+                            &wm.worker_name,
+                            CreateField::WorkerName,
+                        ));
+                        lines.push(make_text_field(
+                            "Description:",
+                            &wm.worker_description,
+                            CreateField::WorkerDescription,
+                        ));
+                        let others_label = if wm.worker_allow_others {
+                            "(•) Allow others  ( ) Owner only (Space)"
+                        } else {
+                            "( ) Allow others  (•) Owner only (Space)"
+                        };
+                        lines.push(make_toggle_field(
+                            "Callers:",
+                            others_label,
+                            CreateField::WorkerAllowOthers,
+                        ));
+                        let ai_label = if wm.worker_allow_ai {
+                            "(•) Allow AI  ( ) No AI (Phase 2; prompt-inj risk)"
+                        } else {
+                            "( ) Allow AI  (•) No AI (Phase 2; Space)"
+                        };
+                        lines.push(make_toggle_field(
+                            "Cloud AI:",
+                            ai_label,
+                            CreateField::WorkerAllowAi,
+                        ));
+                    }
                 }
                 WorkspaceBackendKind::Local => {
                     lines.push(make_text_field(
