@@ -70,7 +70,7 @@ globalThis.connect = function connect(noteId) {
         'auth_result', 'model_list', 'note_list', 'note_switched',
         'history', 'file_list', 'file_content', 'file_deleted',
         'chat_token', 'chat_done', 'chat_meta', 'chat_message',
-        'status', 'tool_status', 'system', 'users_update', 'error',
+        'status', 'tool_status', 'system', 'users_update', 'workers_update', 'error',
         'model_changed', 'thinking_changed', 'approval_request', 'archive_done',
         'search_results', 'dir_browse_result', 'auth_error', 'session_list',
         'cron_job_status'
