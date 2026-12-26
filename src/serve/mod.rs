@@ -891,6 +891,7 @@ pub async fn run(config: RuneConfig, opts: NotesOptions) {
                     && !path.contains("/system-prompt")
                     && !path.contains("/persona")
                     && !path.contains("/jobs")
+                    && !is_worker_queue_cancel_path(&path)
                     && method == axum::http::Method::DELETE)
                 || (path.starts_with("/api/notes/")
                     && !path.contains("/files")
@@ -1483,6 +1484,16 @@ fn is_localhost(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => v4 == Ipv4Addr::LOCALHOST || v4 == Ipv4Addr::new(127, 0, 0, 1),
         IpAddr::V6(v6) => v6.is_loopback(),
     }
+}
+
+/// Match `DELETE /api/notes/{note}/workers/{name}/queue/{task_id}` exactly by path segments.
+pub fn is_worker_queue_cancel_path(path: &str) -> bool {
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    segs.len() == 7
+        && segs[0] == "api"
+        && segs[1] == "notes"
+        && segs[3] == "workers"
+        && segs[5] == "queue"
 }
 
 #[cfg(all(test, feature = "notes"))]
@@ -2611,5 +2622,22 @@ mod tests {
         assert_eq!(format_duration_ms(104578), "1m45s");
         assert_eq!(format_duration_ms(3600000), "1h");
         assert_eq!(format_duration_ms(3665000), "1h1m5s");
+    }
+
+    #[test]
+    fn test_is_worker_queue_cancel_path_segment_aware() {
+        assert!(is_worker_queue_cancel_path(
+            "/api/notes/Rune/workers/devbox/queue/task-123"
+        ));
+        assert!(!is_worker_queue_cancel_path("/api/notes/Rune"));
+        assert!(!is_worker_queue_cancel_path(
+            "/api/notes/Rune/workers/devbox/queue"
+        ));
+        assert!(!is_worker_queue_cancel_path(
+            "/api/notes/workers/foo/bar/queue/extra"
+        ));
+        assert!(!is_worker_queue_cancel_path(
+            "/api/notes/Rune/notworkers/devbox/queue/t1"
+        ));
     }
 }

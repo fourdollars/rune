@@ -2343,6 +2343,7 @@ impl App {
             self.store_label = "none".to_string();
             self.connection = ConnectionState::Unconfigured;
             self.markdown_files.clear();
+            self.pending_worker_reconcile = true;
         }
         wm.workspaces =
             WorkspaceModalState::collect_entries(&self.global_workspaces_path, &self.cwd);
@@ -4065,5 +4066,42 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(app.modal, Modal::WorkerQueue { selected: 0 }));
+    }
+
+    #[tokio::test]
+    async fn test_delete_active_workspace_requests_worker_reconcile() {
+        let (mut app, tmp, _cmd_rx, _msg_rx) = make_test_app();
+        let cfg = WorkspaceConfig {
+            name: "del-ws".to_string(),
+            work_dir: None,
+            backend: WorkspaceBackendKind::Notes,
+            notes: Some(NotesBinding {
+                url: "https://notes.example.com".to_string(),
+                notebook: "Ops".to_string(),
+            }),
+            local: None,
+            worker: Some(WorkerConfig {
+                enabled: true,
+                name: "devbox".to_string(),
+                allow_others: false,
+                allow_ai: false,
+                description: None,
+            }),
+        };
+        let pf = save_project_workspace(tmp.path(), &cfg).unwrap();
+        app.workspace = Some(ResolvedWorkspace {
+            config: cfg,
+            source: WorkspaceSource::ProjectFile(pf),
+            work_dir: tmp.path().to_path_buf(),
+            local_notes_dir: None,
+        });
+        app.pending_worker_reconcile = false;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+
+        assert!(app.workspace.is_none());
+        assert!(app.pending_worker_reconcile);
     }
 }

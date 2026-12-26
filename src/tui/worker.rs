@@ -81,24 +81,29 @@ pub struct SseFrame {
     pub data: String,
 }
 
-/// Incremental SSE frame parser handling `\r\n`, multi-line `data:`, and comment lines (`:`).
+/// Incremental SSE frame parser buffering raw bytes so split multi-byte UTF-8 chars never corrupt.
 #[derive(Debug, Default)]
 pub struct SseFrameParser {
-    buf: String,
+    buf: Vec<u8>,
     cur_event: Option<String>,
     cur_data: Vec<String>,
 }
 
 impl SseFrameParser {
     pub fn push_chunk(&mut self, chunk: &str) -> Vec<SseFrame> {
-        self.buf.push_str(chunk);
+        self.push_bytes(chunk.as_bytes())
+    }
+
+    pub fn push_bytes(&mut self, chunk: &[u8]) -> Vec<SseFrame> {
+        self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        while let Some(pos) = self.buf.find('\n') {
-            let mut line = self.buf[..pos].to_string();
-            self.buf.drain(..=pos);
-            if line.ends_with('\r') {
-                line.pop();
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let mut raw_line: Vec<u8> = self.buf.drain(..=pos).collect();
+            raw_line.pop(); // trailing '\n'
+            if raw_line.last() == Some(&b'\r') {
+                raw_line.pop();
             }
+            let line = String::from_utf8_lossy(&raw_line);
             if line.is_empty() {
                 if !self.cur_data.is_empty() {
                     let event = self
@@ -195,13 +200,18 @@ struct ActiveKey {
     worker: WorkerConfig,
 }
 
-/// Owns the background SSE worker connection and active task cancellation handle.
-pub struct WorkerManager {
-    active_key: Option<ActiveKey>,
-    conn_cancel: Option<CancellationToken>,
+/// Per-connection handles so an exiting old connection loop can never clobber a newer one.
+struct ConnectionHandle {
+    conn_cancel: CancellationToken,
     events_url: Arc<Mutex<Option<String>>>,
     auth: Arc<Mutex<NotesAuth>>,
     active_task_cancel: Arc<Mutex<Option<(String, CancellationToken)>>>,
+}
+
+/// Owns the background SSE worker connection and active task cancellation handle.
+pub struct WorkerManager {
+    active_key: Option<ActiveKey>,
+    conn: Option<ConnectionHandle>,
     msg_tx: mpsc::UnboundedSender<AppMsg>,
     credentials_path: std::path::PathBuf,
     base_config: RuneConfig,
@@ -216,10 +226,7 @@ impl WorkerManager {
     ) -> Self {
         Self {
             active_key: None,
-            conn_cancel: None,
-            events_url: Arc::new(Mutex::new(None)),
-            auth: Arc::new(Mutex::new(NotesAuth::None)),
-            active_task_cancel: Arc::new(Mutex::new(None)),
+            conn: None,
             msg_tx,
             credentials_path,
             base_config,
@@ -265,11 +272,16 @@ impl WorkerManager {
             .unwrap_or(NotesAuth::None);
 
         let conn_cancel = CancellationToken::new();
+        let events_url_slot = Arc::new(Mutex::new(None));
+        let auth_slot = Arc::new(Mutex::new(auth.clone()));
+        let active_task_cancel = Arc::new(Mutex::new(None));
         self.active_key = Some(key.clone());
-        self.conn_cancel = Some(conn_cancel.clone());
-        let events_url_slot = Arc::clone(&self.events_url);
-        let auth_slot = Arc::clone(&self.auth);
-        let active_task_cancel = Arc::clone(&self.active_task_cancel);
+        self.conn = Some(ConnectionHandle {
+            conn_cancel: conn_cancel.clone(),
+            events_url: Arc::clone(&events_url_slot),
+            auth: Arc::clone(&auth_slot),
+            active_task_cancel: Arc::clone(&active_task_cancel),
+        });
         let msg_tx = self.msg_tx.clone();
         let http = self.http.clone();
         let base_config = self.base_config.clone();
@@ -384,8 +396,7 @@ impl WorkerManager {
                     let Ok(bytes) = item else {
                         break;
                     };
-                    let text = String::from_utf8_lossy(&bytes);
-                    for frame in parser.push_chunk(&text) {
+                    for frame in parser.push_bytes(&bytes) {
                         match frame.event.as_str() {
                             "worker_registered" => {
                                 if let Ok(reg) = serde_json::from_str::<WireRegistered>(&frame.data)
@@ -537,9 +548,12 @@ impl WorkerManager {
 
     /// Cancel an active remote task from the TUI Queue panel (own, others', or AI — Q11).
     pub fn cancel_active(&self, task_id: String) {
-        let active_slot = Arc::clone(&self.active_task_cancel);
-        let events_url = Arc::clone(&self.events_url);
-        let auth = Arc::clone(&self.auth);
+        let Some(ref conn) = self.conn else {
+            return;
+        };
+        let active_slot = Arc::clone(&conn.active_task_cancel);
+        let events_url = Arc::clone(&conn.events_url);
+        let auth = Arc::clone(&conn.auth);
         let http = self.http.clone();
         tokio::spawn(async move {
             {
@@ -568,8 +582,11 @@ impl WorkerManager {
 
     /// Cancel a queued remote task from the TUI Queue panel (`Delete` key — Q3, Q11).
     pub fn cancel_queued(&self, task_id: String) {
-        let events_url = Arc::clone(&self.events_url);
-        let auth = Arc::clone(&self.auth);
+        let Some(ref conn) = self.conn else {
+            return;
+        };
+        let events_url = Arc::clone(&conn.events_url);
+        let auth = Arc::clone(&conn.auth);
         let http = self.http.clone();
         tokio::spawn(async move {
             if let Some(url) = events_url.lock().await.clone() {
@@ -590,8 +607,8 @@ impl WorkerManager {
 
     /// Stop the current SSE connection and cancel any active task.
     pub fn stop(&mut self) {
-        if let Some(tok) = self.conn_cancel.take() {
-            tok.cancel();
+        if let Some(conn) = self.conn.take() {
+            conn.conn_cancel.cancel();
         }
         self.active_key = None;
         let _ = self.msg_tx.send(AppMsg::WorkerQueueSync(Vec::new()));
@@ -961,5 +978,22 @@ mod tests {
     #[test]
     fn test_pct_encode_unicode() {
         assert_eq!(pct_encode("Ops/Log 測試"), "Ops%2FLog%20%E6%B8%AC%E8%A9%A6");
+    }
+
+    #[test]
+    fn test_sse_frame_parser_handles_split_utf8_bytes() {
+        let raw = "event: worker_task\r\ndata: {\"prompt\":\"你好世界🚀\"}\r\n\r\n";
+        let bytes = raw.as_bytes();
+        // Split right inside multi-byte UTF-8 sequence of '你' (3 bytes) and '🚀' (4 bytes)
+        let mid_cjk = raw.find('你').unwrap() + 1;
+        let mid_emoji = raw.find('🚀').unwrap() + 2;
+
+        let mut parser = SseFrameParser::default();
+        assert!(parser.push_bytes(&bytes[..mid_cjk]).is_empty());
+        assert!(parser.push_bytes(&bytes[mid_cjk..mid_emoji]).is_empty());
+        let frames = parser.push_bytes(&bytes[mid_emoji..]);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].event, "worker_task");
+        assert_eq!(frames[0].data, "{\"prompt\":\"你好世界🚀\"}");
     }
 }

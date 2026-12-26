@@ -207,6 +207,19 @@ pub struct QueuedWorkerTask {
     pub enqueued_at: std::time::Instant,
 }
 
+/// Metadata reported by a remote worker before task completion, persisted into `messages`.
+#[derive(Debug, Clone)]
+pub struct WorkerTaskMeta {
+    pub model: String,
+    pub thinking: Option<String>,
+    pub tokens_in: u32,
+    pub tokens_out: u32,
+    pub context_tokens: u32,
+    pub steps: u32,
+    pub tool_calls: u32,
+    pub duration_ms: Option<u64>,
+}
+
 /// Currently executing task on a registered worker.
 pub struct ActiveWorkerTask {
     pub task_id: String,
@@ -215,6 +228,7 @@ pub struct ActiveWorkerTask {
     pub origin: TaskOrigin,
     pub started_at: std::time::Instant,
     pub result_tx: Option<tokio::sync::oneshot::Sender<Result<String, String>>>,
+    pub last_meta: Option<WorkerTaskMeta>,
 }
 
 /// Connected remote TUI worker registered in a `NoteRoom`.
@@ -373,6 +387,66 @@ pub struct WorkerGuard {
     pub worker_id: String,
 }
 
+/// Clean up a replaced or disconnected worker's active/queued tasks and wake waiting workers.
+async fn cleanup_removed_worker(room: &Arc<NoteRoom>, worker: RegisteredWorker, reason: &str) {
+    let queued_count = worker.queued_tasks.len();
+    if let Some(active) = worker.active_task {
+        match active.origin {
+            TaskOrigin::Human => {
+                let sess = active.session_id.clone();
+                room.set_session_status(&sess, "idle").await;
+                room.clear_streaming_tokens(&sess).await;
+                let suffix = if queued_count > 0 {
+                    format!(" (cleared {} queued task(s))", queued_count)
+                } else {
+                    String::new()
+                };
+                broadcast_to_room(
+                    room,
+                    &SseMsg::System {
+                        content: format!(
+                            "Worker '{}' {} during task{}",
+                            worker.name, reason, suffix
+                        ),
+                        session_id: Some(sess.clone()),
+                    },
+                );
+                broadcast_to_room(
+                    room,
+                    &SseMsg::ChatDone {
+                        session_id: Some(sess.clone()),
+                    },
+                );
+                broadcast_to_room(
+                    room,
+                    &SseMsg::Status {
+                        state: "idle".to_string(),
+                        session_id: Some(sess),
+                    },
+                );
+            }
+            TaskOrigin::AiDelegate => {
+                if let Some(tx) = active.result_tx {
+                    let _ = tx.send(Err(format!("Worker {}", reason)));
+                }
+            }
+        }
+    } else if queued_count > 0 {
+        broadcast_to_room(
+            room,
+            &SseMsg::System {
+                content: format!(
+                    "Worker '{}' {} (cleared {} queued task(s))",
+                    worker.name, reason, queued_count
+                ),
+                session_id: None,
+            },
+        );
+    }
+    broadcast_workers_update(room).await;
+    dispatch_eligible_worker_tasks(room).await;
+}
+
 impl Drop for WorkerGuard {
     fn drop(&mut self) {
         let room = Arc::clone(&self.room);
@@ -392,61 +466,7 @@ impl Drop for WorkerGuard {
                 }
             };
             if let Some(worker) = removed {
-                let queued_count = worker.queued_tasks.len();
-                if let Some(active) = worker.active_task {
-                    match active.origin {
-                        TaskOrigin::Human => {
-                            let sess = active.session_id.clone();
-                            room.set_session_status(&sess, "idle").await;
-                            room.clear_streaming_tokens(&sess).await;
-                            let suffix = if queued_count > 0 {
-                                format!(" (cleared {} queued task(s))", queued_count)
-                            } else {
-                                String::new()
-                            };
-                            broadcast_to_room(
-                                &room,
-                                &SseMsg::System {
-                                    content: format!(
-                                        "Worker '{}' disconnected during task{}",
-                                        worker.name, suffix
-                                    ),
-                                    session_id: Some(sess.clone()),
-                                },
-                            );
-                            broadcast_to_room(
-                                &room,
-                                &SseMsg::ChatDone {
-                                    session_id: Some(sess.clone()),
-                                },
-                            );
-                            broadcast_to_room(
-                                &room,
-                                &SseMsg::Status {
-                                    state: "idle".to_string(),
-                                    session_id: Some(sess),
-                                },
-                            );
-                        }
-                        TaskOrigin::AiDelegate => {
-                            if let Some(tx) = active.result_tx {
-                                let _ = tx.send(Err("Worker disconnected".to_string()));
-                            }
-                        }
-                    }
-                } else if queued_count > 0 {
-                    broadcast_to_room(
-                        &room,
-                        &SseMsg::System {
-                            content: format!(
-                                "Worker '{}' disconnected (cleared {} queued task(s))",
-                                worker.name, queued_count
-                            ),
-                            session_id: None,
-                        },
-                    );
-                }
-                broadcast_workers_update(&room).await;
+                cleanup_removed_worker(&room, worker, "disconnected").await;
             }
         });
     }
@@ -460,6 +480,9 @@ pub struct NoteRoom {
     pub broadcast_tx: broadcast::Sender<String>,
     /// Per-session cancellation tokens for active AI tasks (Cancel & Replace per session)
     pub cancel_tokens: Arc<TokioRwLock<HashMap<String, CancellationToken>>>,
+    /// Monotonic generation IDs per session so finishing turns only remove their own token.
+    cancel_token_gens: Arc<TokioRwLock<HashMap<String, u64>>>,
+    next_cancel_gen: std::sync::atomic::AtomicU64,
     /// Per-note model override; None = fall back to global default
     pub model_override: TokioRwLock<Option<String>>,
     /// Per-note system prompt override; None = fall back to global default
@@ -487,6 +510,8 @@ impl NoteRoom {
             note_id,
             broadcast_tx,
             cancel_tokens: Arc::new(TokioRwLock::new(HashMap::new())),
+            cancel_token_gens: Arc::new(TokioRwLock::new(HashMap::new())),
+            next_cancel_gen: std::sync::atomic::AtomicU64::new(1),
             model_override: TokioRwLock::new(None),
             system_prompt: TokioRwLock::new(None),
             streaming_tokens: Arc::new(TokioRwLock::new(HashMap::new())),
@@ -502,17 +527,42 @@ impl NoteRoom {
 
     /// Cancel and replace the cancellation token for a specific session.
     pub async fn cancel_and_replace_session_token(&self, session_id: &str) -> CancellationToken {
+        self.cancel_and_replace_session_token_tracked(session_id)
+            .await
+            .1
+    }
+
+    /// Cancel and replace the cancellation token, returning `(generation_id, token)`.
+    pub async fn cancel_and_replace_session_token_tracked(
+        &self,
+        session_id: &str,
+    ) -> (u64, CancellationToken) {
+        let gen = self.next_cancel_gen.fetch_add(1, Ordering::Relaxed);
         let new_token = CancellationToken::new();
         let mut tokens = self.cancel_tokens.write().await;
+        let mut gens = self.cancel_token_gens.write().await;
         if let Some(old) = tokens.insert(session_id.to_string(), new_token.clone()) {
             old.cancel();
         }
-        new_token
+        gens.insert(session_id.to_string(), gen);
+        (gen, new_token)
+    }
+
+    /// Remove a finished turn's cancellation token only if no newer turn replaced it.
+    pub async fn finish_session_token(&self, session_id: &str, gen: u64) {
+        let mut tokens = self.cancel_tokens.write().await;
+        let mut gens = self.cancel_token_gens.write().await;
+        if gens.get(session_id).copied() == Some(gen) {
+            gens.remove(session_id);
+            tokens.remove(session_id);
+        }
     }
 
     /// Cancel all active AI tasks in this room.
     pub async fn cancel_all_tasks(&self) {
         let mut tokens = self.cancel_tokens.write().await;
+        let mut gens = self.cancel_token_gens.write().await;
+        gens.clear();
         for (_, token) in tokens.drain() {
             token.cancel();
         }
@@ -521,6 +571,8 @@ impl NoteRoom {
     /// Cancel task for a specific session.
     pub async fn cancel_session_task(&self, session_id: &str) {
         let mut tokens = self.cancel_tokens.write().await;
+        let mut gens = self.cancel_token_gens.write().await;
+        gens.remove(session_id);
         if let Some(token) = tokens.remove(session_id) {
             token.cancel();
         }
@@ -1516,7 +1568,7 @@ async fn resolve_authenticated_user(
 
 #[allow(clippy::too_many_arguments)]
 async fn register_worker_in_room(
-    room: &NoteRoom,
+    room: &Arc<NoteRoom>,
     name: &str,
     owner: &str,
     allow_others: bool,
@@ -1525,38 +1577,43 @@ async fn register_worker_in_room(
     description: Option<String>,
     tx: mpsc::Sender<WorkerCmd>,
 ) -> Result<(String, Vec<WorkerQueueItemWire>), StatusCode> {
-    let mut workers = room.workers.write().await;
-    if let Some(existing) = workers.get(name) {
-        if existing.owner != owner {
-            return Err(StatusCode::CONFLICT);
-        }
-        let _ = existing.tx.try_send(WorkerCmd::Replaced);
-    }
     let worker_id = crate::serve::oauth::generate_session_id();
     let queued_tasks = VecDeque::new();
     let queue_wire = build_queue_wire(&queued_tasks);
-    workers.insert(
-        name.to_string(),
-        RegisteredWorker {
-            worker_id: worker_id.clone(),
-            name: name.to_string(),
-            owner: owner.to_string(),
-            allow_others,
-            allow_ai,
-            workspace: workspace.to_string(),
-            description,
-            tx,
-            active_task: None,
-            queued_tasks,
-        },
-    );
+    let replaced = {
+        let mut workers = room.workers.write().await;
+        if let Some(existing) = workers.get(name) {
+            if existing.owner != owner {
+                return Err(StatusCode::CONFLICT);
+            }
+            let _ = existing.tx.try_send(WorkerCmd::Replaced);
+        }
+        workers.insert(
+            name.to_string(),
+            RegisteredWorker {
+                worker_id: worker_id.clone(),
+                name: name.to_string(),
+                owner: owner.to_string(),
+                allow_others,
+                allow_ai,
+                workspace: workspace.to_string(),
+                description,
+                tx,
+                active_task: None,
+                queued_tasks,
+            },
+        )
+    };
+    if let Some(old) = replaced {
+        cleanup_removed_worker(room, old, "replaced").await;
+    }
     Ok((worker_id, queue_wire))
 }
 
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn register_worker_for_test(
-    room: &NoteRoom,
+    room: &Arc<NoteRoom>,
     name: &str,
     owner: &str,
     allow_others: bool,
@@ -1633,6 +1690,7 @@ pub async fn dispatch_eligible_worker_tasks(room: &Arc<NoteRoom>) {
                 origin: task.origin,
                 started_at: std::time::Instant::now(),
                 result_tx: None,
+                last_meta: None,
             });
             to_notify.push((w.tx.clone(), vec![cmd_task, cmd_sync], sess));
         }
@@ -1968,13 +2026,25 @@ pub async fn worker_events_handler(
             duration_ms,
         } => {
             let target = {
-                let workers = room.workers.read().await;
-                match workers.get(&worker_name) {
+                let mut workers = room.workers.write().await;
+                match workers.get_mut(&worker_name) {
                     Some(w) if w.worker_id == worker_id => w
                         .active_task
-                        .as_ref()
+                        .as_mut()
                         .filter(|t| t.task_id == task_id)
-                        .map(|t| (t.session_id.clone(), t.origin)),
+                        .map(|t| {
+                            t.last_meta = Some(WorkerTaskMeta {
+                                model: model.clone(),
+                                thinking: thinking.clone(),
+                                tokens_in,
+                                tokens_out,
+                                context_tokens,
+                                steps,
+                                tool_calls,
+                                duration_ms,
+                            });
+                            (t.session_id.clone(), t.origin)
+                        }),
                     _ => None,
                 }
             };
@@ -2049,6 +2119,7 @@ pub async fn worker_events_handler(
                                     is_worker: true,
                                 },
                             );
+                            let meta = active.last_meta.as_ref();
                             state
                                 .chat_db
                                 .insert_worker_session_with_meta_async(
@@ -2057,14 +2128,14 @@ pub async fn worker_events_handler(
                                     "assistant".to_string(),
                                     display_nick,
                                     format!("{}{}", partial.content, suffix),
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                    None,
+                                    meta.map(|m| m.model.clone()),
+                                    meta.map(|m| m.tokens_in as i32),
+                                    meta.map(|m| m.tokens_out as i32),
+                                    meta.map(|m| m.steps as i32),
+                                    meta.map(|m| m.tool_calls as i32),
+                                    meta.and_then(|m| m.thinking.clone()),
+                                    meta.map(|m| m.context_tokens as i32),
+                                    meta.and_then(|m| m.duration_ms),
                                 )
                                 .await;
                         }
@@ -2196,12 +2267,26 @@ pub async fn worker_events_handler(
                 TaskOrigin::Human => {
                     let sess = active.session_id;
                     let buffered = room.clear_streaming_tokens(&sess).await;
+                    let had_streamed = buffered.as_ref().is_some_and(|b| !b.content.is_empty());
                     let text_to_save = if !final_text.trim().is_empty() {
                         final_text
                     } else {
                         buffered.map(|b| b.content).unwrap_or_default()
                     };
+                    if !had_streamed && !text_to_save.trim().is_empty() {
+                        broadcast_to_room(
+                            &room,
+                            &SseMsg::ChatToken {
+                                content: text_to_save.clone(),
+                                session_id: Some(sess.clone()),
+                                nickname: Some(display_nick.clone()),
+                                is_worker: true,
+                            },
+                        );
+                    }
                     if !text_to_save.trim().is_empty() {
+                        let meta = active.last_meta.as_ref();
+                        let fallback_dur = active.started_at.elapsed().as_millis() as u64;
                         state
                             .chat_db
                             .insert_worker_session_with_meta_async(
@@ -2210,14 +2295,14 @@ pub async fn worker_events_handler(
                                 "assistant".to_string(),
                                 display_nick,
                                 text_to_save,
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
-                                Some(active.started_at.elapsed().as_millis() as u64),
+                                meta.map(|m| m.model.clone()),
+                                meta.map(|m| m.tokens_in as i32),
+                                meta.map(|m| m.tokens_out as i32),
+                                meta.map(|m| m.steps as i32),
+                                meta.map(|m| m.tool_calls as i32),
+                                meta.and_then(|m| m.thinking.clone()),
+                                meta.map(|m| m.context_tokens as i32),
+                                meta.and_then(|m| m.duration_ms).or(Some(fallback_dur)),
                             )
                             .await;
                     }
@@ -2608,12 +2693,15 @@ pub async fn chat_handler(
     room.set_session_status(&session_id, "thinking").await;
 
     // Cancel & Replace: cancel any existing AI task for this specific session
-    let new_token = room.cancel_and_replace_session_token(&session_id).await;
+    let (turn_gen, new_token) = room
+        .cancel_and_replace_session_token_tracked(&session_id)
+        .await;
     // Clear accumulated tokens for this session
     room.clear_streaming_tokens(&session_id).await;
 
     // Spawn agent task with cancellation
     let state_clone = state.clone();
+    let room_clone = Arc::clone(&room);
     let note_id = req.note_id.clone();
     let content = req.content.clone();
     let nick = nickname.clone();
@@ -2624,7 +2712,10 @@ pub async fn chat_handler(
             _ = cancel.cancelled() => {
                 // Silently exit — new message replaced this one
             }
-            _ = handle_chat_message(content, state_clone, note_id, sess_id, nick) => {}
+            _ = handle_chat_message(content, state_clone, note_id, sess_id.clone(), nick) => {
+                room_clone.finish_session_token(&sess_id, turn_gen).await;
+                dispatch_eligible_worker_tasks(&room_clone).await;
+            }
         }
     });
 
@@ -2710,6 +2801,7 @@ async fn route_worker_prompt(
                     origin: TaskOrigin::Human,
                     started_at: std::time::Instant::now(),
                     result_tx: None,
+                    last_meta: None,
                 });
                 let cmd = WorkerCmd::Task {
                     task_id,
@@ -4206,35 +4298,54 @@ pub async fn chat_cancel_handler(
     });
 
     if let Some(ref sess) = session_id {
-        // Check if an active worker task owns this session first.
-        let worker_hit = {
-            let workers = room.workers.read().await;
-            workers.values().find_map(|w| {
-                w.active_task
-                    .as_ref()
-                    .filter(|t| t.session_id == *sess)
-                    .map(|t| (w.name.clone(), w.owner.clone(), t.caller.clone()))
-            })
-        };
-        if let Some((wname, wowner, tcaller)) = worker_hit {
-            if let Some((ref login, is_admin)) = caller_info {
-                if !is_admin && *login != wowner && *login != tcaller {
-                    return Json(ApiResponse::err(
-                        "Only the caller, worker owner, or admin can cancel this worker task",
-                    ));
-                }
-            }
-            let cancelled = {
-                let mut workers = room.workers.write().await;
-                if let Some(w) = workers.get_mut(&wname) {
-                    let tx = w.tx.clone();
-                    let active = w.active_task.take();
-                    active.map(|t| (tx, t))
+        // Atomically locate, authorize, and take any active worker task for this session (no TOCTOU).
+        enum CancelWorkerResult {
+            NotWorker,
+            Forbidden,
+            Cancelled {
+                wname: String,
+                tx: mpsc::Sender<WorkerCmd>,
+                active: ActiveWorkerTask,
+            },
+        }
+        let outcome = {
+            let mut workers = room.workers.write().await;
+            let hit_name = workers
+                .values()
+                .find(|w| {
+                    w.active_task
+                        .as_ref()
+                        .is_some_and(|t| t.session_id == *sess)
+                })
+                .map(|w| w.name.clone());
+            if let Some(wname) = hit_name {
+                let w = workers.get_mut(&wname).expect("hit_name present");
+                let allowed = match &caller_info {
+                    Some((login, is_admin)) => {
+                        *is_admin
+                            || *login == w.owner
+                            || w.active_task.as_ref().is_some_and(|t| t.caller == *login)
+                    }
+                    None => true,
+                };
+                if !allowed {
+                    CancelWorkerResult::Forbidden
                 } else {
-                    None
+                    let tx = w.tx.clone();
+                    let active = w.active_task.take().expect("active_task matched");
+                    CancelWorkerResult::Cancelled { wname, tx, active }
                 }
-            };
-            if let Some((tx, active)) = cancelled {
+            } else {
+                CancelWorkerResult::NotWorker
+            }
+        };
+        match outcome {
+            CancelWorkerResult::Forbidden => {
+                return Json(ApiResponse::err(
+                    "Only the caller, worker owner, or admin can cancel this worker task",
+                ));
+            }
+            CancelWorkerResult::Cancelled { wname, tx, active } => {
                 let _ = tx.try_send(WorkerCmd::Cancel {
                     task_id: active.task_id,
                 });
@@ -4254,6 +4365,7 @@ pub async fn chat_cancel_handler(
                                         is_worker: true,
                                     },
                                 );
+                                let meta = active.last_meta.as_ref();
                                 state
                                     .chat_db
                                     .insert_worker_session_with_meta_async(
@@ -4262,14 +4374,14 @@ pub async fn chat_cancel_handler(
                                         "assistant".to_string(),
                                         display_nick,
                                         format!("{}{}", partial.content, stopped_suffix),
-                                        None,
-                                        None,
-                                        None,
-                                        None,
-                                        None,
-                                        None,
-                                        None,
-                                        None,
+                                        meta.map(|m| m.model.clone()),
+                                        meta.map(|m| m.tokens_in as i32),
+                                        meta.map(|m| m.tokens_out as i32),
+                                        meta.map(|m| m.steps as i32),
+                                        meta.map(|m| m.tool_calls as i32),
+                                        meta.and_then(|m| m.thinking.clone()),
+                                        meta.map(|m| m.context_tokens as i32),
+                                        meta.and_then(|m| m.duration_ms),
                                     )
                                     .await;
                             }
@@ -4294,57 +4406,68 @@ pub async fn chat_cancel_handler(
                         }
                     }
                 }
+                broadcast_workers_update(&room).await;
+                dispatch_eligible_worker_tasks(&room).await;
             }
-            broadcast_workers_update(&room).await;
-            dispatch_eligible_worker_tasks(&room).await;
-        } else {
-            room.cancel_session_task(sess).await;
-            room.set_session_status(sess, "idle").await;
-            if let Some(partial) = room.clear_streaming_tokens(sess).await {
-                if !partial.content.trim().is_empty() {
-                    let stopped_suffix = "\n\n*(Stopped)*";
-                    broadcast_to_room(
-                        &room,
-                        &SseMsg::ChatToken {
-                            content: stopped_suffix.to_string(),
-                            session_id: Some(sess.clone()),
-                            nickname: None,
-                            is_worker: false,
-                        },
-                    );
-                    let final_partial = format!("{}{}", partial.content, stopped_suffix);
-                    state
-                        .chat_db
-                        .insert_session_async(
-                            note_id.clone(),
-                            sess.clone(),
-                            "assistant".to_string(),
-                            "ᚱᚢᚾᛖ".to_string(),
-                            final_partial,
-                        )
-                        .await;
+            CancelWorkerResult::NotWorker => {
+                room.cancel_session_task(sess).await;
+                room.set_session_status(sess, "idle").await;
+                if let Some(partial) = room.clear_streaming_tokens(sess).await {
+                    if !partial.content.trim().is_empty() {
+                        let stopped_suffix = "\n\n*(Stopped)*";
+                        broadcast_to_room(
+                            &room,
+                            &SseMsg::ChatToken {
+                                content: stopped_suffix.to_string(),
+                                session_id: Some(sess.clone()),
+                                nickname: None,
+                                is_worker: false,
+                            },
+                        );
+                        let final_partial = format!("{}{}", partial.content, stopped_suffix);
+                        state
+                            .chat_db
+                            .insert_session_async(
+                                note_id.clone(),
+                                sess.clone(),
+                                "assistant".to_string(),
+                                "ᚱᚢᚾᛖ".to_string(),
+                                final_partial,
+                            )
+                            .await;
+                    }
                 }
+                broadcast_to_room(
+                    &room,
+                    &SseMsg::ChatDone {
+                        session_id: Some(sess.clone()),
+                    },
+                );
+                broadcast_to_room(
+                    &room,
+                    &SseMsg::Status {
+                        state: "idle".to_string(),
+                        session_id: Some(sess.clone()),
+                    },
+                );
+                dispatch_eligible_worker_tasks(&room).await;
             }
-            broadcast_to_room(
-                &room,
-                &SseMsg::ChatDone {
-                    session_id: Some(sess.clone()),
-                },
-            );
-            broadcast_to_room(
-                &room,
-                &SseMsg::Status {
-                    state: "idle".to_string(),
-                    session_id: Some(sess.clone()),
-                },
-            );
-            dispatch_eligible_worker_tasks(&room).await;
         }
     } else {
-        room.cancel_all_tasks().await;
+        let can_cancel_all_cloud = match &caller_info {
+            Some((_, is_admin)) => *is_admin,
+            None => true,
+        };
+        if can_cancel_all_cloud {
+            room.cancel_all_tasks().await;
+        }
         // Cancel only active worker tasks the caller is allowed to cancel.
         let mut cancelled_sessions = Vec::new();
-        let mut remaining_sessions = std::collections::HashSet::new();
+        let mut remaining_sessions: std::collections::HashSet<String> = if can_cancel_all_cloud {
+            std::collections::HashSet::new()
+        } else {
+            room.cancel_tokens.read().await.keys().cloned().collect()
+        };
         let cancelled_workers: Vec<(String, mpsc::Sender<WorkerCmd>, ActiveWorkerTask)> = {
             let mut workers = room.workers.write().await;
             let mut out = Vec::new();
@@ -4414,8 +4537,10 @@ pub async fn chat_cancel_handler(
         dispatch_eligible_worker_tasks(&room).await;
     }
 
-    // Broadcast loop_done only if cancelling __goal__ or cancelling all tasks
-    let affects_goal = session_id.is_none() || session_id.as_deref() == Some("__goal__");
+    // Broadcast loop_done only if cancelling __goal__ or admin cancelling all tasks
+    let affects_goal = (session_id.is_none()
+        && caller_info.as_ref().is_none_or(|(_, is_admin)| *is_admin))
+        || session_id.as_deref() == Some("__goal__");
     if affects_goal {
         let was_running = {
             let status = room.goal_status.read().await;
@@ -11707,6 +11832,7 @@ mod isolation_tests {
                 origin: crate::serve::api::TaskOrigin::Human,
                 started_at: std::time::Instant::now(),
                 result_tx: None,
+                last_meta: None,
             });
             w.queued_tasks
                 .push_back(crate::serve::api::QueuedWorkerTask {
@@ -12119,6 +12245,7 @@ mod isolation_tests {
                     origin: crate::serve::api::TaskOrigin::Human,
                     started_at: std::time::Instant::now(),
                     result_tx: None,
+                    last_meta: None,
                 });
         }
         room.set_session_status("main", "typing").await;
@@ -12176,5 +12303,266 @@ mod isolation_tests {
         assert_eq!(rows[0].nickname, "workbox (TUI)");
         assert!(rows[0].is_worker);
         assert!(rows[0].content.contains("*(Stopped)*"));
+    }
+
+    #[tokio::test]
+    async fn test_finish_session_token_releases_session_for_queued_worker() {
+        let (state, _tmp) = make_state();
+        let room = state.get_or_create_room("note-token-release").await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        crate::serve::api::register_worker_for_test(
+            &room, "workbox", "alice", false, false, "ops", None, tx,
+        )
+        .await
+        .unwrap();
+
+        let (gen1, _tok1) = room.cancel_and_replace_session_token_tracked("main").await;
+        {
+            let mut workers = room.workers.write().await;
+            workers.get_mut("workbox").unwrap().queued_tasks.push_back(
+                crate::serve::api::QueuedWorkerTask {
+                    task_id: "t-after-cloud".to_string(),
+                    session_id: "main".to_string(),
+                    caller: "alice".to_string(),
+                    origin: crate::serve::api::TaskOrigin::Human,
+                    prompt: "after cloud turn".to_string(),
+                    enqueued_at: std::time::Instant::now(),
+                },
+            );
+        }
+
+        // Replacing token with gen2 means finishing gen1 must NOT clear gen2.
+        let (gen2, _tok2) = room.cancel_and_replace_session_token_tracked("main").await;
+        room.finish_session_token("main", gen1).await;
+        assert!(room.cancel_tokens.read().await.contains_key("main"));
+        assert!(room.workers.read().await["workbox"].active_task.is_none());
+
+        // Finishing current gen2 clears cancel_tokens AND dispatches queued worker task.
+        room.finish_session_token("main", gen2).await;
+        assert!(!room.cancel_tokens.read().await.contains_key("main"));
+        crate::serve::api::dispatch_eligible_worker_tasks(&room).await;
+        assert!(room.workers.read().await["workbox"].active_task.is_some());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::serve::api::WorkerCmd::Task { task_id, .. }) if task_id == "t-after-cloud"
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_same_owner_replace_cleans_up_active_task_and_disconnect_wakes_other_worker() {
+        let (state, _tmp) = make_state();
+        let room = state.get_or_create_room("note-replace-cleanup").await;
+
+        let (tx_a1, mut rx_a1) = tokio::sync::mpsc::channel(8);
+        crate::serve::api::register_worker_for_test(
+            &room, "alpha", "alice", true, false, "ops", None, tx_a1,
+        )
+        .await
+        .unwrap();
+        let (tx_b, mut rx_b) = tokio::sync::mpsc::channel(8);
+        crate::serve::api::register_worker_for_test(
+            &room, "beta", "alice", true, false, "ops2", None, tx_b,
+        )
+        .await
+        .unwrap();
+
+        let (rtx, rrx) = tokio::sync::oneshot::channel();
+        {
+            let mut workers = room.workers.write().await;
+            workers.get_mut("alpha").unwrap().active_task =
+                Some(crate::serve::api::ActiveWorkerTask {
+                    task_id: "t-old-ai".to_string(),
+                    session_id: "s-shared".to_string(),
+                    caller: "alice".to_string(),
+                    origin: crate::serve::api::TaskOrigin::AiDelegate,
+                    started_at: std::time::Instant::now(),
+                    result_tx: Some(rtx),
+                    last_meta: None,
+                });
+            workers.get_mut("beta").unwrap().queued_tasks.push_back(
+                crate::serve::api::QueuedWorkerTask {
+                    task_id: "t-beta-wait".to_string(),
+                    session_id: "s-shared".to_string(),
+                    caller: "alice".to_string(),
+                    origin: crate::serve::api::TaskOrigin::Human,
+                    prompt: "beta runs next".to_string(),
+                    enqueued_at: std::time::Instant::now(),
+                },
+            );
+        }
+
+        // Same-owner replace must notify old result_tx with Err AND wake beta waiting on s-shared.
+        let (tx_a2, _rx_a2) = tokio::sync::mpsc::channel(8);
+        let id_a2 = crate::serve::api::register_worker_for_test(
+            &room, "alpha", "alice", true, false, "ops", None, tx_a2,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            rx_a1.try_recv(),
+            Ok(crate::serve::api::WorkerCmd::Replaced)
+        ));
+        assert!(matches!(rrx.await, Ok(Err(_))));
+        assert!(room.workers.read().await["beta"].active_task.is_some());
+        assert!(matches!(
+            rx_b.try_recv(),
+            Ok(crate::serve::api::WorkerCmd::Task { task_id, .. }) if task_id == "t-beta-wait"
+        ));
+
+        // Verify disconnect (WorkerGuard::drop) also wakes waiting worker on freed session.
+        let (tx_c, mut rx_c) = tokio::sync::mpsc::channel(8);
+        crate::serve::api::register_worker_for_test(
+            &room, "gamma", "alice", true, false, "ops3", None, tx_c,
+        )
+        .await
+        .unwrap();
+        {
+            let mut workers = room.workers.write().await;
+            workers.get_mut("alpha").unwrap().active_task =
+                Some(crate::serve::api::ActiveWorkerTask {
+                    task_id: "t-a2".to_string(),
+                    session_id: "s-disc".to_string(),
+                    caller: "alice".to_string(),
+                    origin: crate::serve::api::TaskOrigin::Human,
+                    started_at: std::time::Instant::now(),
+                    result_tx: None,
+                    last_meta: None,
+                });
+            workers.get_mut("gamma").unwrap().queued_tasks.push_back(
+                crate::serve::api::QueuedWorkerTask {
+                    task_id: "t-gamma".to_string(),
+                    session_id: "s-disc".to_string(),
+                    caller: "alice".to_string(),
+                    origin: crate::serve::api::TaskOrigin::Human,
+                    prompt: "after disc".to_string(),
+                    enqueued_at: std::time::Instant::now(),
+                },
+            );
+        }
+        drop(crate::serve::api::WorkerGuard {
+            room: Arc::clone(&room),
+            name: "alpha".to_string(),
+            worker_id: id_a2,
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(room.workers.read().await["gamma"].active_task.is_some());
+        assert!(matches!(
+            rx_c.try_recv(),
+            Ok(crate::serve::api::WorkerCmd::Task { task_id, .. }) if task_id == "t-gamma"
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_non_admin_cancel_all_keeps_cloud_tasks_and_done_persists_meta_and_emits_token() {
+        use axum::extract::{Path, Query, State};
+        use axum::response::IntoResponse;
+        let (state, _tmp) = make_state();
+        let note_id = "note-meta-cancel";
+        let room = state.get_or_create_room(note_id).await;
+        let mut rx_room = room.broadcast_tx.subscribe();
+
+        // Non-admin cancel-all must NOT cancel cloud AI tasks or pause __goal__.
+        let cloud_tok = room.cancel_and_replace_session_token("cloud-sess").await;
+        {
+            *room.goal_status.write().await = Some("Running".to_string());
+        }
+        let bob = Some(axum::extract::Extension(crate::serve::AuthenticatedUser {
+            login: "bob".to_string(),
+            role: crate::serve::oauth::Role::User,
+        }));
+        let mut all_params = std::collections::HashMap::new();
+        all_params.insert("note_id".to_string(), note_id.to_string());
+        let _ =
+            crate::serve::api::chat_cancel_handler(State(state.clone()), bob, Query(all_params))
+                .await;
+        assert!(!cloud_tok.is_cancelled());
+        assert_eq!(room.goal_status.read().await.as_deref(), Some("Running"));
+
+        // Meta received before Done must be persisted to SQLite; non-streaming Done must emit ChatToken.
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let wid = crate::serve::api::register_worker_for_test(
+            &room, "workbox", "alice", false, false, "ops", None, tx,
+        )
+        .await
+        .unwrap();
+        {
+            let mut workers = room.workers.write().await;
+            workers.get_mut("workbox").unwrap().active_task =
+                Some(crate::serve::api::ActiveWorkerTask {
+                    task_id: "t-meta".to_string(),
+                    session_id: "s-meta".to_string(),
+                    caller: "alice".to_string(),
+                    origin: crate::serve::api::TaskOrigin::Human,
+                    started_at: std::time::Instant::now(),
+                    result_tx: None,
+                    last_meta: None,
+                });
+        }
+        let alice = Some(axum::extract::Extension(crate::serve::AuthenticatedUser {
+            login: "alice".to_string(),
+            role: crate::serve::oauth::Role::User,
+        }));
+        let headers = axum::http::HeaderMap::new();
+        let r_meta = crate::serve::api::worker_events_handler(
+            State(state.clone()),
+            Path((note_id.to_string(), wid.clone())),
+            headers.clone(),
+            alice.clone(),
+            axum::Json(crate::serve::api::WorkerEvent::Meta {
+                task_id: "t-meta".to_string(),
+                model: "local-qwen".to_string(),
+                thinking: Some("low".to_string()),
+                tokens_in: 120,
+                tokens_out: 45,
+                context_tokens: 900,
+                context_window: 32768,
+                steps: 2,
+                tool_calls: 1,
+                duration_ms: Some(1500),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(r_meta.status(), axum::http::StatusCode::OK);
+
+        let r_done = crate::serve::api::worker_events_handler(
+            State(state.clone()),
+            Path((note_id.to_string(), wid)),
+            headers,
+            alice,
+            axum::Json(crate::serve::api::WorkerEvent::Done {
+                task_id: "t-meta".to_string(),
+                final_text: "non-streaming answer".to_string(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(r_done.status(), axum::http::StatusCode::OK);
+
+        let mut saw_emitted_token = false;
+        while let Ok(ev) = rx_room.try_recv() {
+            if ev.contains(r#""type":"chat_token""#) && ev.contains("non-streaming answer") {
+                saw_emitted_token = true;
+            }
+        }
+        assert!(
+            saw_emitted_token,
+            "non-streaming Done must emit ChatToken for live clients"
+        );
+
+        let rows = state
+            .chat_db
+            .load_recent_session(note_id, "s-meta", 10)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_worker);
+        assert_eq!(rows[0].model.as_deref(), Some("local-qwen"));
+        assert_eq!(rows[0].thinking.as_deref(), Some("low"));
+        assert_eq!(rows[0].tokens_in, Some(120));
+        assert_eq!(rows[0].tokens_out, Some(45));
+        assert_eq!(rows[0].context_tokens, Some(900));
+        assert_eq!(rows[0].steps, Some(2));
+        assert_eq!(rows[0].tool_calls, Some(1));
+        assert_eq!(rows[0].duration_ms, Some(1500));
     }
 }
