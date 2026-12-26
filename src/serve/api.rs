@@ -2327,6 +2327,63 @@ pub async fn worker_queue_cancel_handler(
     (StatusCode::OK, Json(ApiResponse::success())).into_response()
 }
 
+/// Parsed `!` remote worker command from human chat input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BangCommand {
+    Status,
+    Named { name: String, prompt: String },
+    Auto { prompt: String },
+    Invalid { usage: String },
+}
+
+/// Parse a chat message starting with `!`. Returns `None` for normal cloud AI messages.
+pub fn parse_bang_command(input: &str) -> Option<BangCommand> {
+    let trimmed = input.trim();
+    let rest = trimmed.strip_prefix('!')?;
+    if rest.is_empty() {
+        return Some(BangCommand::Invalid {
+            usage: "用法：`!<worker> <prompt>`、`! <prompt>`（僅 1 台在線時）或 `!status`"
+                .to_string(),
+        });
+    }
+    if rest.starts_with(char::is_whitespace) {
+        let prompt = rest.trim();
+        if prompt.is_empty() {
+            return Some(BangCommand::Invalid {
+                usage: "用法：`! <prompt>` 或 `!<worker> <prompt>`".to_string(),
+            });
+        }
+        return Some(BangCommand::Auto {
+            prompt: prompt.to_string(),
+        });
+    }
+    if rest == "status"
+        || rest
+            .strip_prefix("status")
+            .is_some_and(|after| after.starts_with(char::is_whitespace))
+    {
+        return Some(BangCommand::Status);
+    }
+    match rest.split_once(char::is_whitespace) {
+        Some((name, prompt_raw)) => {
+            let prompt = prompt_raw.trim();
+            if prompt.is_empty() {
+                Some(BangCommand::Invalid {
+                    usage: format!("用法：`!{} <prompt>`", name),
+                })
+            } else {
+                Some(BangCommand::Named {
+                    name: name.to_string(),
+                    prompt: prompt.to_string(),
+                })
+            }
+        }
+        None => Some(BangCommand::Invalid {
+            usage: format!("用法：`!{} <prompt>` 或 `!status`", rest),
+        }),
+    }
+}
+
 pub async fn chat_handler(
     State(state): State<ServerState>,
     headers: axum::http::HeaderMap,
@@ -2386,6 +2443,136 @@ pub async fn chat_handler(
     // Get (or create) the room for this note
     let room = state.get_or_create_room(&req.note_id).await;
 
+    // Intercept `!` remote worker commands & enforce same-session exclusivity with active workers.
+    match parse_bang_command(&req.content) {
+        Some(BangCommand::Status) => {
+            let workers = room.workers.read().await;
+            let mut visible: Vec<_> = workers
+                .values()
+                .filter(|w| w.owner == nickname || w.allow_others)
+                .map(|w| {
+                    let st = if w.active_task.is_some() {
+                        "busy"
+                    } else {
+                        "idle"
+                    };
+                    let q = if w.queued_tasks.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", {} queued", w.queued_tasks.len())
+                    };
+                    format!("• `{}` ({}, {}{})", w.name, w.workspace, st, q)
+                })
+                .collect();
+            visible.sort();
+            let text = if visible.is_empty() {
+                "目前沒有可用的在線 TUI Worker".to_string()
+            } else {
+                format!("在線 TUI Workers：\n{}", visible.join("\n"))
+            };
+            broadcast_to_room(
+                &room,
+                &SseMsg::System {
+                    content: text,
+                    session_id: Some(session_id),
+                },
+            );
+            return Json(ApiResponse::success());
+        }
+        Some(BangCommand::Invalid { usage }) => {
+            broadcast_to_room(
+                &room,
+                &SseMsg::System {
+                    content: usage,
+                    session_id: Some(session_id),
+                },
+            );
+            return Json(ApiResponse::success());
+        }
+        Some(BangCommand::Auto { prompt }) => {
+            let visible_names: Vec<String> = {
+                let workers = room.workers.read().await;
+                let mut names: Vec<String> = workers
+                    .values()
+                    .filter(|w| w.owner == nickname || w.allow_others)
+                    .map(|w| w.name.clone())
+                    .collect();
+                names.sort();
+                names
+            };
+            let target_name = match visible_names.as_slice() {
+                [] => {
+                    broadcast_to_room(
+                        &room,
+                        &SseMsg::System {
+                            content: "目前沒有可用的在線 TUI Worker".to_string(),
+                            session_id: Some(session_id),
+                        },
+                    );
+                    return Json(ApiResponse::success());
+                }
+                [only] => only.clone(),
+                many => {
+                    broadcast_to_room(
+                        &room,
+                        &SseMsg::System {
+                            content: format!(
+                                "有多台 TUI Worker 在線，請指定名稱：`!name <prompt>`（可用：{}）",
+                                many.join(", ")
+                            ),
+                            session_id: Some(session_id),
+                        },
+                    );
+                    return Json(ApiResponse::success());
+                }
+            };
+            return route_worker_prompt(
+                &state,
+                &room,
+                &req.note_id,
+                &session_id,
+                &nickname,
+                &req.content,
+                &target_name,
+                prompt,
+            )
+            .await;
+        }
+        Some(BangCommand::Named { name, prompt }) => {
+            return route_worker_prompt(
+                &state,
+                &room,
+                &req.note_id,
+                &session_id,
+                &nickname,
+                &req.content,
+                &name,
+                prompt,
+            )
+            .await;
+        }
+        None => {
+            // Block cloud AI prompts while a Human Worker task is running in this session.
+            let active_worker_name = {
+                let workers = room.workers.read().await;
+                workers
+                    .values()
+                    .find(|w| {
+                        w.active_task
+                            .as_ref()
+                            .is_some_and(|t| t.session_id == session_id && t.origin == TaskOrigin::Human)
+                    })
+                    .map(|w| w.name.clone())
+            };
+            if let Some(wname) = active_worker_name {
+                return Json(ApiResponse::err(format!(
+                    "Worker '{}' 正在此 session 執行中，請等待完成或先按 Stop 取消",
+                    wname
+                )));
+            }
+        }
+    }
+
     // Broadcast user message to the room
     let user_msg = SseMsg::ChatMessage {
         nickname: nickname.clone(),
@@ -2442,6 +2629,208 @@ pub async fn chat_handler(
     });
 
     Json(ApiResponse::success())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn route_worker_prompt(
+    state: &ServerState,
+    room: &Arc<NoteRoom>,
+    note_id: &str,
+    session_id: &str,
+    caller: &str,
+    raw_content: &str,
+    worker_name: &str,
+    prompt: String,
+) -> Json<ApiResponse> {
+    enum DispatchPlan {
+        NotAllowed,
+        QueueFull,
+        Started {
+            tx: mpsc::Sender<WorkerCmd>,
+            cmd: WorkerCmd,
+        },
+        Queued {
+            tx: mpsc::Sender<WorkerCmd>,
+            sync: WorkerCmd,
+            position: usize,
+        },
+    }
+
+    let plan = {
+        let mut workers = room.workers.write().await;
+        let session_occupied = workers.values().any(|w| {
+            w.active_task
+                .as_ref()
+                .is_some_and(|t| t.session_id == session_id)
+        });
+        let Some(w) = workers.get_mut(worker_name) else {
+            return {
+                drop(workers);
+                broadcast_to_room(
+                    room,
+                    &SseMsg::System {
+                        content: format!(
+                            "找不到可用的 Worker '{}'（離線或無權限）",
+                            worker_name
+                        ),
+                        session_id: Some(session_id.to_string()),
+                    },
+                );
+                Json(ApiResponse::success())
+            };
+        };
+        if !(w.owner == caller || w.allow_others) {
+            DispatchPlan::NotAllowed
+        } else {
+            let task_id = crate::serve::oauth::generate_session_id();
+            if w.active_task.is_some() || session_occupied {
+                if w.queued_tasks.len() >= MAX_WORKER_QUEUE_LEN {
+                    DispatchPlan::QueueFull
+                } else {
+                    w.queued_tasks.push_back(QueuedWorkerTask {
+                        task_id,
+                        session_id: session_id.to_string(),
+                        caller: caller.to_string(),
+                        origin: TaskOrigin::Human,
+                        prompt,
+                        enqueued_at: std::time::Instant::now(),
+                    });
+                    let position = w.queued_tasks.len();
+                    let sync = WorkerCmd::QueueSync {
+                        queued_tasks: build_queue_wire(&w.queued_tasks),
+                    };
+                    DispatchPlan::Queued {
+                        tx: w.tx.clone(),
+                        sync,
+                        position,
+                    }
+                }
+            } else {
+                w.active_task = Some(ActiveWorkerTask {
+                    task_id: task_id.clone(),
+                    session_id: session_id.to_string(),
+                    caller: caller.to_string(),
+                    origin: TaskOrigin::Human,
+                    started_at: std::time::Instant::now(),
+                    result_tx: None,
+                });
+                let cmd = WorkerCmd::Task {
+                    task_id,
+                    session_id: session_id.to_string(),
+                    caller: caller.to_string(),
+                    origin: TaskOrigin::Human,
+                    prompt,
+                };
+                DispatchPlan::Started {
+                    tx: w.tx.clone(),
+                    cmd,
+                }
+            }
+        }
+    };
+
+    match plan {
+        DispatchPlan::NotAllowed => {
+            broadcast_to_room(
+                room,
+                &SseMsg::System {
+                    content: format!(
+                        "找不到可用的 Worker '{}'（離線或無權限）",
+                        worker_name
+                    ),
+                    session_id: Some(session_id.to_string()),
+                },
+            );
+            Json(ApiResponse::success())
+        }
+        DispatchPlan::QueueFull => {
+            broadcast_to_room(
+                room,
+                &SseMsg::System {
+                    content: format!(
+                        "Worker '{}' 排隊已滿（上限 {} 筆），請稍後再試或先取消舊項目",
+                        worker_name, MAX_WORKER_QUEUE_LEN
+                    ),
+                    session_id: Some(session_id.to_string()),
+                },
+            );
+            Json(ApiResponse::success())
+        }
+        DispatchPlan::Started { tx, cmd } => {
+            // Cancel any active cloud AI task on this session before dispatching worker.
+            room.cancel_session_task(session_id).await;
+            room.clear_streaming_tokens(session_id).await;
+
+            broadcast_to_room(
+                room,
+                &SseMsg::ChatMessage {
+                    nickname: caller.to_string(),
+                    content: raw_content.to_string(),
+                    session_id: Some(session_id.to_string()),
+                    session_title: None,
+                },
+            );
+            state
+                .chat_db
+                .insert_session_async(
+                    note_id.to_string(),
+                    session_id.to_string(),
+                    "user".to_string(),
+                    caller.to_string(),
+                    raw_content.to_string(),
+                )
+                .await;
+            broadcast_session_list(state, note_id).await;
+
+            room.set_session_status(session_id, "thinking").await;
+            broadcast_to_room(
+                room,
+                &SseMsg::Status {
+                    state: "thinking".to_string(),
+                    session_id: Some(session_id.to_string()),
+                },
+            );
+            let _ = tx.try_send(cmd);
+            broadcast_workers_update(room).await;
+            Json(ApiResponse::success())
+        }
+        DispatchPlan::Queued { tx, sync, position } => {
+            broadcast_to_room(
+                room,
+                &SseMsg::ChatMessage {
+                    nickname: caller.to_string(),
+                    content: raw_content.to_string(),
+                    session_id: Some(session_id.to_string()),
+                    session_title: None,
+                },
+            );
+            state
+                .chat_db
+                .insert_session_async(
+                    note_id.to_string(),
+                    session_id.to_string(),
+                    "user".to_string(),
+                    caller.to_string(),
+                    raw_content.to_string(),
+                )
+                .await;
+            broadcast_session_list(state, note_id).await;
+
+            let _ = tx.try_send(sync);
+            broadcast_to_room(
+                room,
+                &SseMsg::System {
+                    content: format!(
+                        "已加入 '{}' 排隊（第 {} 位）",
+                        worker_name, position
+                    ),
+                    session_id: Some(session_id.to_string()),
+                },
+            );
+            broadcast_workers_update(room).await;
+            Json(ApiResponse::success())
+        }
+    }
 }
 
 pub async fn file_create_handler(
@@ -3821,65 +4210,219 @@ pub async fn chat_cancel_handler(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let caller_info = req_ext
+        .as_ref()
+        .map(|axum::extract::Extension(u)| (u.login.clone(), u.role == crate::serve::oauth::Role::Admin));
+
     if let Some(ref sess) = session_id {
-        room.cancel_session_task(sess).await;
-        room.set_session_status(sess, "idle").await;
-        if let Some(partial) = room.clear_streaming_tokens(sess).await {
-            if !partial.content.trim().is_empty() {
-                let stopped_suffix = "\n\n*(Stopped)*";
-                broadcast_to_room(
-                    &room,
-                    &SseMsg::ChatToken {
-                        content: stopped_suffix.to_string(),
-                        session_id: Some(sess.clone()),
-                        nickname: None,
-                        is_worker: false,
-                    },
-                );
-                let final_partial = format!("{}{}", partial.content, stopped_suffix);
-                state
-                    .chat_db
-                    .insert_session_async(
-                        note_id.clone(),
-                        sess.clone(),
-                        "assistant".to_string(),
-                        "ᚱᚢᚾᛖ".to_string(),
-                        final_partial,
-                    )
-                    .await;
+        // Check if an active worker task owns this session first.
+        let worker_hit = {
+            let workers = room.workers.read().await;
+            workers.values().find_map(|w| {
+                w.active_task
+                    .as_ref()
+                    .filter(|t| t.session_id == *sess)
+                    .map(|t| (w.name.clone(), w.owner.clone(), t.caller.clone()))
+            })
+        };
+        if let Some((wname, wowner, tcaller)) = worker_hit {
+            if let Some((ref login, is_admin)) = caller_info {
+                if !is_admin && *login != wowner && *login != tcaller {
+                    return Json(ApiResponse::err(
+                        "Only the caller, worker owner, or admin can cancel this worker task",
+                    ));
+                }
             }
+            let cancelled = {
+                let mut workers = room.workers.write().await;
+                if let Some(w) = workers.get_mut(&wname) {
+                    let tx = w.tx.clone();
+                    let active = w.active_task.take();
+                    active.map(|t| (tx, t))
+                } else {
+                    None
+                }
+            };
+            if let Some((tx, active)) = cancelled {
+                let _ = tx.try_send(WorkerCmd::Cancel {
+                    task_id: active.task_id,
+                });
+                match active.origin {
+                    TaskOrigin::Human => {
+                        let display_nick = worker_display_nickname(&wname);
+                        room.set_session_status(sess, "idle").await;
+                        if let Some(partial) = room.clear_streaming_tokens(sess).await {
+                            if !partial.content.trim().is_empty() {
+                                let stopped_suffix = "\n\n*(Stopped)*";
+                                broadcast_to_room(
+                                    &room,
+                                    &SseMsg::ChatToken {
+                                        content: stopped_suffix.to_string(),
+                                        session_id: Some(sess.clone()),
+                                        nickname: Some(display_nick.clone()),
+                                        is_worker: true,
+                                    },
+                                );
+                                state
+                                    .chat_db
+                                    .insert_worker_session_with_meta_async(
+                                        note_id.clone(),
+                                        sess.clone(),
+                                        "assistant".to_string(),
+                                        display_nick,
+                                        format!("{}{}", partial.content, stopped_suffix),
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                    )
+                                    .await;
+                            }
+                        }
+                        broadcast_to_room(
+                            &room,
+                            &SseMsg::ChatDone {
+                                session_id: Some(sess.clone()),
+                            },
+                        );
+                        broadcast_to_room(
+                            &room,
+                            &SseMsg::Status {
+                                state: "idle".to_string(),
+                                session_id: Some(sess.clone()),
+                            },
+                        );
+                    }
+                    TaskOrigin::AiDelegate => {
+                        if let Some(rtx) = active.result_tx {
+                            let _ = rtx.send(Err("Cancelled by user".to_string()));
+                        }
+                    }
+                }
+            }
+            broadcast_workers_update(&room).await;
+            dispatch_eligible_worker_tasks(&room).await;
+        } else {
+            room.cancel_session_task(sess).await;
+            room.set_session_status(sess, "idle").await;
+            if let Some(partial) = room.clear_streaming_tokens(sess).await {
+                if !partial.content.trim().is_empty() {
+                    let stopped_suffix = "\n\n*(Stopped)*";
+                    broadcast_to_room(
+                        &room,
+                        &SseMsg::ChatToken {
+                            content: stopped_suffix.to_string(),
+                            session_id: Some(sess.clone()),
+                            nickname: None,
+                            is_worker: false,
+                        },
+                    );
+                    let final_partial = format!("{}{}", partial.content, stopped_suffix);
+                    state
+                        .chat_db
+                        .insert_session_async(
+                            note_id.clone(),
+                            sess.clone(),
+                            "assistant".to_string(),
+                            "ᚱᚢᚾᛖ".to_string(),
+                            final_partial,
+                        )
+                        .await;
+                }
+            }
+            broadcast_to_room(
+                &room,
+                &SseMsg::ChatDone {
+                    session_id: Some(sess.clone()),
+                },
+            );
+            broadcast_to_room(
+                &room,
+                &SseMsg::Status {
+                    state: "idle".to_string(),
+                    session_id: Some(sess.clone()),
+                },
+            );
+            dispatch_eligible_worker_tasks(&room).await;
         }
-        broadcast_to_room(
-            &room,
-            &SseMsg::ChatDone {
-                session_id: Some(sess.clone()),
-            },
-        );
-        broadcast_to_room(
-            &room,
-            &SseMsg::Status {
-                state: "idle".to_string(),
-                session_id: Some(sess.clone()),
-            },
-        );
     } else {
         room.cancel_all_tasks().await;
+        // Cancel only active worker tasks the caller is allowed to cancel.
+        let mut cancelled_sessions = Vec::new();
+        let mut remaining_sessions = std::collections::HashSet::new();
+        let cancelled_workers: Vec<(String, mpsc::Sender<WorkerCmd>, ActiveWorkerTask)> = {
+            let mut workers = room.workers.write().await;
+            let mut out = Vec::new();
+            for w in workers.values_mut() {
+                let allowed = match &caller_info {
+                    Some((login, is_admin)) => {
+                        *is_admin
+                            || *login == w.owner
+                            || w.active_task
+                                .as_ref()
+                                .is_some_and(|t| t.caller == *login)
+                    }
+                    None => true,
+                };
+                if allowed {
+                    if let Some(active) = w.active_task.take() {
+                        cancelled_sessions.push(active.session_id.clone());
+                        out.push((w.name.clone(), w.tx.clone(), active));
+                    }
+                } else if let Some(ref active) = w.active_task {
+                    remaining_sessions.insert(active.session_id.clone());
+                }
+            }
+            out
+        };
+        for (_wname, tx, active) in cancelled_workers {
+            let _ = tx.try_send(WorkerCmd::Cancel {
+                task_id: active.task_id,
+            });
+            if let Some(rtx) = active.result_tx {
+                let _ = rtx.send(Err("Cancelled by user".to_string()));
+            }
+        }
         {
             let mut statuses = room.active_statuses.write().await;
-            statuses.clear();
+            statuses.retain(|k, _| remaining_sessions.contains(k));
         }
         {
             let mut tokens = room.streaming_tokens.write().await;
-            tokens.clear();
+            tokens.retain(|k, _| remaining_sessions.contains(k));
         }
-        broadcast_to_room(&room, &SseMsg::ChatDone { session_id: None });
-        broadcast_to_room(
-            &room,
-            &SseMsg::Status {
-                state: "idle".to_string(),
-                session_id: None,
-            },
-        );
+        if remaining_sessions.is_empty() {
+            broadcast_to_room(&room, &SseMsg::ChatDone { session_id: None });
+            broadcast_to_room(
+                &room,
+                &SseMsg::Status {
+                    state: "idle".to_string(),
+                    session_id: None,
+                },
+            );
+        } else {
+            for sess in cancelled_sessions {
+                broadcast_to_room(
+                    &room,
+                    &SseMsg::ChatDone {
+                        session_id: Some(sess.clone()),
+                    },
+                );
+                broadcast_to_room(
+                    &room,
+                    &SseMsg::Status {
+                        state: "idle".to_string(),
+                        session_id: Some(sess),
+                    },
+                );
+            }
+        }
+        broadcast_workers_update(&room).await;
+        dispatch_eligible_worker_tasks(&room).await;
     }
 
     // Broadcast loop_done only if cancelling __goal__ or cancelling all tasks
@@ -11322,5 +11865,356 @@ mod isolation_tests {
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains(r#""nickname":"workbox (TUI)""#));
         assert!(json.contains(r#""is_worker":true"#));
+    }
+
+    #[test]
+    fn test_parse_bang_command_variants() {
+        use crate::serve::api::{parse_bang_command, BangCommand};
+        assert_eq!(parse_bang_command("hello world"), None);
+        assert_eq!(parse_bang_command("  !status  "), Some(BangCommand::Status));
+        assert_eq!(
+            parse_bang_command("!workbox check logs"),
+            Some(BangCommand::Named {
+                name: "workbox".to_string(),
+                prompt: "check logs".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_bang_command("! auto prompt"),
+            Some(BangCommand::Auto {
+                prompt: "auto prompt".to_string(),
+            })
+        );
+        assert!(matches!(
+            parse_bang_command("!workbox"),
+            Some(BangCommand::Invalid { .. })
+        ));
+        assert!(matches!(
+            parse_bang_command("!   "),
+            Some(BangCommand::Invalid { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_chat_handler_bang_routing_exclusivity_and_queue_cap() {
+        use axum::extract::State;
+        let (state, _tmp) = make_state();
+        let note_id = "note-bang";
+        let room = state.get_or_create_room(note_id).await;
+        let mut rx = room.broadcast_tx.subscribe();
+
+        let (tx_priv, _rx_priv) = tokio::sync::mpsc::channel(32);
+        crate::serve::api::register_worker_for_test(
+            &room, "privbox", "alice", false, false, "sec", None, tx_priv,
+        )
+        .await
+        .unwrap();
+        let (tx_shared, mut rx_shared) = tokio::sync::mpsc::channel(64);
+        crate::serve::api::register_worker_for_test(
+            &room, "workbox", "alice", true, false, "ops", None, tx_shared,
+        )
+        .await
+        .unwrap();
+
+        let bob_ext = Some(axum::extract::Extension(crate::serve::AuthenticatedUser {
+            login: "bob".to_string(),
+            role: crate::serve::oauth::Role::User,
+        }));
+        let headers = axum::http::HeaderMap::new();
+
+        // Unknown and unauthorized private worker return IDENTICAL copy
+        let _ = crate::serve::api::chat_handler(
+            State(state.clone()),
+            headers.clone(),
+            bob_ext.clone(),
+            axum::Json(crate::serve::api::ChatReq {
+                note_id: note_id.to_string(),
+                session_id: "main".to_string(),
+                nickname: Some("bob".to_string()),
+                content: "!missing hi".to_string(),
+            }),
+        )
+        .await;
+        let _ = crate::serve::api::chat_handler(
+            State(state.clone()),
+            headers.clone(),
+            bob_ext.clone(),
+            axum::Json(crate::serve::api::ChatReq {
+                note_id: note_id.to_string(),
+                session_id: "main".to_string(),
+                nickname: Some("bob".to_string()),
+                content: "!privbox hi".to_string(),
+            }),
+        )
+        .await;
+        let mut sys_msgs = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if m.contains(r#""type":"system""#) {
+                sys_msgs.push(m);
+            }
+        }
+        assert!(sys_msgs.iter().any(|m| m.contains("missing")));
+        assert!(sys_msgs.iter().any(|m| m.contains("privbox")));
+        assert!(sys_msgs.iter().all(|m| m.contains("離線或無權限")));
+
+        // Valid !workbox cancels running cloud AI task on "main" and starts task immediately
+        let cloud_tok = room.cancel_and_replace_session_token("main").await;
+        let res_start = crate::serve::api::chat_handler(
+            State(state.clone()),
+            headers.clone(),
+            bob_ext.clone(),
+            axum::Json(crate::serve::api::ChatReq {
+                note_id: note_id.to_string(),
+                session_id: "main".to_string(),
+                nickname: Some("bob".to_string()),
+                content: "!workbox first".to_string(),
+            }),
+        )
+        .await;
+        assert!(res_start.0.ok);
+        assert!(cloud_tok.is_cancelled());
+        assert!(matches!(
+            rx_shared.try_recv(),
+            Ok(crate::serve::api::WorkerCmd::Task { prompt, .. }) if prompt == "first"
+        ));
+
+        // Non-! message blocked while Worker runs on "main"
+        let res_blocked = crate::serve::api::chat_handler(
+            State(state.clone()),
+            headers.clone(),
+            bob_ext.clone(),
+            axum::Json(crate::serve::api::ChatReq {
+                note_id: note_id.to_string(),
+                session_id: "main".to_string(),
+                nickname: Some("bob".to_string()),
+                content: "normal cloud question".to_string(),
+            }),
+        )
+        .await;
+        assert!(!res_blocked.0.ok);
+
+        // !status still allowed while Worker runs
+        let res_status = crate::serve::api::chat_handler(
+            State(state.clone()),
+            headers.clone(),
+            bob_ext.clone(),
+            axum::Json(crate::serve::api::ChatReq {
+                note_id: note_id.to_string(),
+                session_id: "main".to_string(),
+                nickname: Some("bob".to_string()),
+                content: "!status".to_string(),
+            }),
+        )
+        .await;
+        assert!(res_status.0.ok);
+
+        // Queue accepts 20 prompts, rejects 21st
+        for i in 1..=20 {
+            let r = crate::serve::api::chat_handler(
+                State(state.clone()),
+                headers.clone(),
+                bob_ext.clone(),
+                axum::Json(crate::serve::api::ChatReq {
+                    note_id: note_id.to_string(),
+                    session_id: "main".to_string(),
+                    nickname: Some("bob".to_string()),
+                    content: format!("!workbox queued {}", i),
+                }),
+            )
+            .await;
+            assert!(r.0.ok);
+        }
+        assert_eq!(room.workers.read().await["workbox"].queued_tasks.len(), 20);
+
+        let _ = crate::serve::api::chat_handler(
+            State(state),
+            headers,
+            bob_ext,
+            axum::Json(crate::serve::api::ChatReq {
+                note_id: note_id.to_string(),
+                session_id: "main".to_string(),
+                nickname: Some("bob".to_string()),
+                content: "!workbox overflow".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(room.workers.read().await["workbox"].queued_tasks.len(), 20);
+    }
+
+    #[tokio::test]
+    async fn test_cross_worker_same_session_scheduler_wakes_other_worker() {
+        use axum::extract::{Path, State};
+        use axum::response::IntoResponse;
+        let (state, _tmp) = make_state();
+        let note_id = "note-sched";
+        let room = state.get_or_create_room(note_id).await;
+
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::channel(8);
+        let id_a = crate::serve::api::register_worker_for_test(
+            &room, "alpha", "alice", true, false, "ws-a", None, tx_a,
+        )
+        .await
+        .unwrap();
+        let (tx_b, mut rx_b) = tokio::sync::mpsc::channel(8);
+        crate::serve::api::register_worker_for_test(
+            &room, "beta", "alice", true, false, "ws-b", None, tx_b,
+        )
+        .await
+        .unwrap();
+
+        let alice = Some(axum::extract::Extension(crate::serve::AuthenticatedUser {
+            login: "alice".to_string(),
+            role: crate::serve::oauth::Role::User,
+        }));
+        let headers = axum::http::HeaderMap::new();
+
+        // Start alpha on session-1
+        let _ = crate::serve::api::chat_handler(
+            State(state.clone()),
+            headers.clone(),
+            alice.clone(),
+            axum::Json(crate::serve::api::ChatReq {
+                note_id: note_id.to_string(),
+                session_id: "session-1".to_string(),
+                nickname: Some("alice".to_string()),
+                content: "!alpha task A".to_string(),
+            }),
+        )
+        .await;
+        let task_a_id = match rx_a.try_recv() {
+            Ok(crate::serve::api::WorkerCmd::Task { task_id, .. }) => task_id,
+            other => panic!("expected alpha task, got {:?}", other),
+        };
+
+        // Send !beta on the SAME session-1 -> must queue on beta (not start yet)
+        let _ = crate::serve::api::chat_handler(
+            State(state.clone()),
+            headers.clone(),
+            alice.clone(),
+            axum::Json(crate::serve::api::ChatReq {
+                note_id: note_id.to_string(),
+                session_id: "session-1".to_string(),
+                nickname: Some("alice".to_string()),
+                content: "!beta task B".to_string(),
+            }),
+        )
+        .await;
+        assert!(room.workers.read().await["beta"].active_task.is_none());
+        assert_eq!(room.workers.read().await["beta"].queued_tasks.len(), 1);
+
+        // Alpha finishes -> scheduler MUST wake idle beta for session-1
+        let resp = crate::serve::api::worker_events_handler(
+            State(state),
+            Path((note_id.to_string(), id_a)),
+            headers,
+            alice,
+            axum::Json(crate::serve::api::WorkerEvent::Done {
+                task_id: task_a_id,
+                final_text: "A done".to_string(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+
+        assert!(room.workers.read().await["beta"].active_task.is_some());
+        assert!(room.workers.read().await["beta"].queued_tasks.is_empty());
+        let mut beta_started = false;
+        while let Ok(cmd) = rx_b.try_recv() {
+            if matches!(cmd, crate::serve::api::WorkerCmd::Task { prompt, .. } if prompt == "task B")
+            {
+                beta_started = true;
+            }
+        }
+        assert!(beta_started, "expected beta task B to start after alpha finished");
+    }
+
+    #[tokio::test]
+    async fn test_chat_cancel_handler_worker_rbac_and_attribution() {
+        use axum::extract::{Query, State};
+        let (state, _tmp) = make_state();
+        let note_id = "note-cancel-worker";
+        let room = state.get_or_create_room(note_id).await;
+
+        let (tx_priv, mut rx_priv) = tokio::sync::mpsc::channel(8);
+        crate::serve::api::register_worker_for_test(
+            &room, "workbox", "alice", true, false, "ops", None, tx_priv,
+        )
+        .await
+        .unwrap();
+        {
+            let mut workers = room.workers.write().await;
+            workers.get_mut("workbox").unwrap().active_task =
+                Some(crate::serve::api::ActiveWorkerTask {
+                    task_id: "t-bob".to_string(),
+                    session_id: "main".to_string(),
+                    caller: "bob".to_string(),
+                    origin: crate::serve::api::TaskOrigin::Human,
+                    started_at: std::time::Instant::now(),
+                    result_tx: None,
+                });
+        }
+        room.set_session_status("main", "typing").await;
+        room.append_streaming_token_with_meta(
+            "main",
+            "halfway",
+            Some("workbox (TUI)".to_string()),
+            true,
+        )
+        .await;
+
+        let mut params = std::collections::HashMap::new();
+        params.insert("note_id".to_string(), note_id.to_string());
+        params.insert("session_id".to_string(), "main".to_string());
+
+        // Carol (not caller bob, not owner alice, not admin) rejected
+        let carol = Some(axum::extract::Extension(crate::serve::AuthenticatedUser {
+            login: "carol".to_string(),
+            role: crate::serve::oauth::Role::User,
+        }));
+        let res_carol = crate::serve::api::chat_cancel_handler(
+            State(state.clone()),
+            carol.clone(),
+            Query(params.clone()),
+        )
+        .await;
+        assert!(!res_carol.0.ok);
+        assert!(room.workers.read().await["workbox"].active_task.is_some());
+
+        // Cancel-all by carol must NOT touch bob/alice's worker task
+        let mut all_params = std::collections::HashMap::new();
+        all_params.insert("note_id".to_string(), note_id.to_string());
+        let _ = crate::serve::api::chat_cancel_handler(
+            State(state.clone()),
+            carol,
+            Query(all_params),
+        )
+        .await;
+        assert!(room.workers.read().await["workbox"].active_task.is_some());
+
+        // Caller bob cancels "main" -> succeeds, sends Cancel, persists with worker nickname & is_worker=true
+        let bob = Some(axum::extract::Extension(crate::serve::AuthenticatedUser {
+            login: "bob".to_string(),
+            role: crate::serve::oauth::Role::User,
+        }));
+        let res_bob = crate::serve::api::chat_cancel_handler(
+            State(state.clone()),
+            bob,
+            Query(params),
+        )
+        .await;
+        assert!(res_bob.0.ok);
+        assert!(matches!(
+            rx_priv.try_recv(),
+            Ok(crate::serve::api::WorkerCmd::Cancel { task_id }) if task_id == "t-bob"
+        ));
+        let rows = state
+            .chat_db
+            .load_recent_session(note_id, "main", 10)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].nickname, "workbox (TUI)");
+        assert!(rows[0].is_worker);
+        assert!(rows[0].content.contains("*(Stopped)*"));
     }
 }
