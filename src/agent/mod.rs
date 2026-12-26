@@ -90,6 +90,13 @@ pub fn estimate_tokens(text: &str) -> usize {
 }
 
 /// The AI Agent — orchestrates LLM calls and tool execution.
+/// Callback used by serve mode (Phase 2) to delegate a task to an authorized remote TUI worker.
+pub type DelegateWorkerCallback = Arc<
+    dyn Fn(String, String) -> futures::future::BoxFuture<'static, Result<String, String>>
+        + Send
+        + Sync,
+>;
+
 pub struct Agent {
     pub config: RuneConfig,
     messages: Vec<LlmMessage>,
@@ -172,6 +179,8 @@ pub struct Agent {
     /// Callback fired after a markdown file is deleted (for serve mode).
     /// Broadcasts file_deleted SSE event so open clients drop the deleted file in real-time.
     pub file_deleted_callback: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    /// Optional callback for dynamic `delegate_to_worker` tool execution (serve mode Phase 2).
+    pub delegate_worker_callback: Option<DelegateWorkerCallback>,
     /// Callback fired when a tool execution starts/ends (for serve mode status indicator).
     /// Called with (tool_name, "start"|"end").
     pub tool_status_callback: Option<Arc<dyn Fn(&str, &str) + Send + Sync>>,
@@ -307,6 +316,7 @@ impl Agent {
             file_list_callback: None,
             file_content_callback: None,
             file_deleted_callback: None,
+            delegate_worker_callback: None,
             tool_status_callback: None,
             worktree_path: None,
         }
@@ -402,6 +412,11 @@ impl Agent {
     /// Enable serve-mode tools (search_chat, list/read/write_markdown).
     pub fn set_serve_mode(&mut self, enabled: bool) {
         self.tools.set_serve_mode(enabled);
+    }
+
+    /// Enable the dynamic `delegate_to_worker` tool for an authorized serve turn (Phase 2).
+    pub fn set_delegate_to_worker_enabled(&mut self, enabled: bool) {
+        self.tools.set_delegate_to_worker_enabled(enabled);
     }
 
     /// Attach a workspace `MarkdownStore` and enable all 5 workspace markdown tools.
@@ -1908,6 +1923,52 @@ impl Agent {
                 is_error,
                 active_layers: None,
                 degraded: None,
+            };
+        }
+
+        // Intercept delegate_to_worker tool (serve mode Phase 2 — never enabled in Cron/TUI worker)
+        if name == "delegate_to_worker" {
+            let Some(ref cb) = self.delegate_worker_callback else {
+                return ToolOutput {
+                    content: "Error: delegate_to_worker is not enabled in this context".to_string(),
+                    is_error: true,
+                    active_layers: None,
+                    degraded: None,
+                };
+            };
+            let worker_name = args
+                .get("worker_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let prompt = args
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            if worker_name.is_empty() || prompt.is_empty() {
+                return ToolOutput {
+                    content: "Error: delegate_to_worker requires non-empty 'worker_name' and 'prompt'".to_string(),
+                    is_error: true,
+                    active_layers: None,
+                    degraded: None,
+                };
+            }
+            return match cb(worker_name, prompt).await {
+                Ok(text) => ToolOutput {
+                    content: text,
+                    is_error: false,
+                    active_layers: None,
+                    degraded: None,
+                },
+                Err(err) => ToolOutput {
+                    content: format!("Error: {}", err),
+                    is_error: true,
+                    active_layers: None,
+                    degraded: None,
+                },
             };
         }
 
@@ -6755,5 +6816,54 @@ read(3, "root:x:0:0:...", 4096) = 1234"#;
             .policy
             .allowed_domains
             .contains(&"blocked.com".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_agent_delegate_to_worker_invokes_callback_and_handles_missing() {
+        let mut agent = make_test_agent();
+        agent.set_delegate_to_worker_enabled(true);
+
+        let mk_tc = |name: &str, prompt: &str| crate::provider::LlmToolCall {
+            id: "call_dw".to_string(),
+            call_type: "function".to_string(),
+            function: crate::provider::LlmFunction {
+                name: "delegate_to_worker".to_string(),
+                arguments: serde_json::json!({
+                    "worker_name": name,
+                    "prompt": prompt
+                })
+                .to_string(),
+            },
+        };
+
+        // Missing callback returns error cleanly.
+        let err_missing = agent
+            .execute_tool_call(&mk_tc("devbox", "hi"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err_missing, StopReason::Error(ref m) if m.contains("not enabled")));
+
+        // Installed callback receives (worker_name, prompt) and returns Ok/Err properly.
+        agent.delegate_worker_callback = Some(Arc::new(|name, prompt| {
+            Box::pin(async move {
+                if name == "okbox" {
+                    Ok(format!("done:{}", prompt))
+                } else {
+                    Err("worker busy".to_string())
+                }
+            })
+        }));
+
+        let out_ok = agent
+            .execute_tool_call(&mk_tc("okbox", "check logs"))
+            .await
+            .unwrap();
+        assert_eq!(out_ok, "done:check logs");
+
+        let err_busy = agent
+            .execute_tool_call(&mk_tc("busybox", "hi"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err_busy, StopReason::Error(ref m) if m.contains("worker busy")));
     }
 }
