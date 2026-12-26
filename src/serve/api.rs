@@ -12565,4 +12565,400 @@ mod isolation_tests {
         assert_eq!(rows[0].tool_calls, Some(1));
         assert_eq!(rows[0].duration_ms, Some(1500));
     }
+
+    #[cfg(feature = "tui")]
+    #[tokio::test]
+    async fn test_mock_worker_delayed_queue_full_e2e() {
+        use axum::{
+            extract::State,
+            http::StatusCode,
+            middleware,
+            response::IntoResponse,
+            routing::{delete, get, post},
+            Router,
+        };
+        use futures::StreamExt;
+        use std::time::Duration;
+
+        let (state, _tmp) = make_state();
+        let note_id = "Rune";
+        let _ = state.chat_db.create_note(note_id, "Rune", None);
+
+        // Issue real sessions for alice (admin/owner), bob (user), carol (user), guest (guest).
+        let mk_sess = |login: &str, role: crate::serve::oauth::Role| crate::serve::oauth::Session {
+            id: crate::serve::oauth::generate_session_id(),
+            login: login.to_string(),
+            role,
+            avatar_url: String::new(),
+            expires_at: i64::MAX,
+        };
+        let s_alice = mk_sess("alice", crate::serve::oauth::Role::Admin);
+        let s_bob = mk_sess("bob", crate::serve::oauth::Role::User);
+        let s_carol = mk_sess("carol", crate::serve::oauth::Role::User);
+        let s_guest = mk_sess("guest", crate::serve::oauth::Role::Guest);
+        state.sessions.insert(s_alice.clone()).await;
+        state.sessions.insert(s_bob.clone()).await;
+        state.sessions.insert(s_carol.clone()).await;
+        state.sessions.insert(s_guest.clone()).await;
+
+        async fn test_auth_mw(
+            State(state): State<ServerState>,
+            mut req: axum::http::Request<axum::body::Body>,
+            next: middleware::Next,
+        ) -> axum::response::Response {
+            let sid = crate::serve::oauth::get_cookie(req.headers(), "rune_sid");
+            let session = match sid {
+                Some(ref id) => state.sessions.get(id).await,
+                None => None,
+            };
+            let Some(s) = session else {
+                return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+            };
+            let is_admin = s.is_admin();
+            let is_guest = s.is_guest();
+            if is_guest && req.method() != axum::http::Method::GET {
+                return (StatusCode::FORBIDDEN, "guest read-only").into_response();
+            }
+            if !is_admin && crate::serve::is_admin_only_mutation(req.uri().path(), req.method()) {
+                return (StatusCode::FORBIDDEN, "Admin privileges required").into_response();
+            }
+            req.extensions_mut()
+                .insert(crate::serve::AuthenticatedUser {
+                    login: s.login,
+                    role: s.role,
+                });
+            next.run(req).await
+        }
+
+        let app = Router::new()
+            .route("/api/events", get(crate::serve::api::events_handler))
+            .route(
+                "/api/chat",
+                post(crate::serve::api::chat_handler)
+                    .delete(crate::serve::api::chat_cancel_handler),
+            )
+            .route(
+                "/api/notes/{note}/workers/stream",
+                get(crate::serve::api::worker_stream_handler),
+            )
+            .route(
+                "/api/notes/{note}/workers/{worker_id}/events",
+                post(crate::serve::api::worker_events_handler),
+            )
+            .route(
+                "/api/notes/{note}/workers/{name}/queue/{task_id}",
+                delete(crate::serve::api::worker_queue_cancel_handler),
+            )
+            .layer(middleware::from_fn_with_state(state.clone(), test_auth_mw))
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{}", addr);
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+
+        // Spawn mock worker: fixed prompt -> delayed fixed output.
+        let (worker_ready_tx, worker_ready_rx) = tokio::sync::oneshot::channel::<String>();
+        let (slow_started_tx, slow_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_slow_tx, release_slow_rx) = tokio::sync::oneshot::channel::<()>();
+        let (queue_seen_tx, mut queue_seen_rx) =
+            tokio::sync::mpsc::unbounded_channel::<Vec<serde_json::Value>>();
+        let alice_cookie = format!("rune_sid={}", s_alice.id);
+        let base_w = base.clone();
+        let client_w = client.clone();
+        let worker_task = tokio::spawn(async move {
+            let resp = client_w
+                .get(format!(
+                    "{}/api/notes/Rune/workers/stream?name=devbox&allow_others=true&workspace=mock-ws&description=mock%20worker",
+                    base_w
+                ))
+                .header("Cookie", &alice_cookie)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let mut stream = resp.bytes_stream();
+            let mut parser = crate::tui::worker::SseFrameParser::default();
+            let mut wid = String::new();
+            let mut ready_tx = Some(worker_ready_tx);
+            let mut slow_tx = Some(slow_started_tx);
+            let mut rel_rx = Some(release_slow_rx);
+
+            while let Some(Ok(chunk)) = stream.next().await {
+                for frame in parser.push_bytes(&chunk) {
+                    let val: serde_json::Value =
+                        serde_json::from_str(&frame.data).unwrap_or_default();
+                    match frame.event.as_str() {
+                        "worker_registered" => {
+                            wid = val["worker_id"].as_str().unwrap().to_string();
+                            if let Some(tx) = ready_tx.take() {
+                                let _ = tx.send(wid.clone());
+                            }
+                        }
+                        "worker_queue_sync" => {
+                            if let Some(arr) = val["queued_tasks"].as_array() {
+                                let _ = queue_seen_tx.send(arr.clone());
+                            }
+                        }
+                        "worker_task" => {
+                            let tid = val["task_id"].as_str().unwrap().to_string();
+                            let prompt = val["prompt"].as_str().unwrap().to_string();
+                            let ev_url =
+                                format!("{}/api/notes/Rune/workers/{}/events", base_w, wid);
+                            let c = client_w.clone();
+                            let cookie = alice_cookie.clone();
+                            let (sig, wait) = if prompt == "slow-1" {
+                                (slow_tx.take(), rel_rx.take())
+                            } else {
+                                (None, None)
+                            };
+                            tokio::spawn(async move {
+                                let post = |body: serde_json::Value| {
+                                    let cc = c.clone();
+                                    let u = ev_url.clone();
+                                    let ck = cookie.clone();
+                                    async move {
+                                        cc.post(u)
+                                            .header("Cookie", ck)
+                                            .json(&body)
+                                            .send()
+                                            .await
+                                            .unwrap()
+                                    }
+                                };
+                                if prompt == "slow-1" {
+                                    post(serde_json::json!({
+                                        "type": "token",
+                                        "task_id": tid,
+                                        "content": "chunk-1 "
+                                    }))
+                                    .await;
+                                    if let Some(tx) = sig {
+                                        let _ = tx.send(());
+                                    }
+                                    if let Some(rx) = wait {
+                                        let _ = rx.await;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(30)).await;
+                                    post(serde_json::json!({
+                                        "type": "token",
+                                        "task_id": tid,
+                                        "content": "chunk-2"
+                                    }))
+                                    .await;
+                                    post(serde_json::json!({
+                                        "type": "meta",
+                                        "task_id": tid,
+                                        "model": "mock-llm",
+                                        "thinking": null,
+                                        "tokens_in": 42,
+                                        "tokens_out": 18,
+                                        "context_tokens": 200,
+                                        "context_window": 8192,
+                                        "steps": 1,
+                                        "tool_calls": 0,
+                                        "duration_ms": 120
+                                    }))
+                                    .await;
+                                    post(serde_json::json!({
+                                        "type": "done",
+                                        "task_id": tid,
+                                        "final_text": "chunk-1 chunk-2"
+                                    }))
+                                    .await;
+                                } else {
+                                    let out = match prompt.as_str() {
+                                        "alice-job" => "ALICE_FIXED_OUT",
+                                        "bob-job" => "BOB_FIXED_OUT",
+                                        "carol-job" => "CAROL_FIXED_OUT",
+                                        other => other,
+                                    };
+                                    post(serde_json::json!({
+                                        "type": "done",
+                                        "task_id": tid,
+                                        "final_text": out
+                                    }))
+                                    .await;
+                                }
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let wid = tokio::time::timeout(Duration::from_secs(3), worker_ready_rx)
+            .await
+            .expect("worker registered")
+            .unwrap();
+
+        // Guest SSE must NOT receive workers_update.
+        let guest_sse = client
+            .get(format!("{}/api/events?note_id=Rune", base))
+            .header("Cookie", format!("rune_sid={}", s_guest.id))
+            .send()
+            .await
+            .unwrap();
+        let mut g_stream = guest_sse.bytes_stream();
+        let mut g_buf = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(50), g_stream.next()).await {
+                Ok(Some(Ok(b))) => g_buf.extend_from_slice(&b),
+                _ => break,
+            }
+        }
+        assert!(
+            !String::from_utf8_lossy(&g_buf).contains("workers_update"),
+            "Guest must never receive workers_update"
+        );
+
+        let send_chat = |sid: &str, content: &str| {
+            let c = client.clone();
+            let u = format!("{}/api/chat", base);
+            let ck = format!("rune_sid={}", sid);
+            let body = serde_json::json!({
+                "note_id": "Rune",
+                "session_id": "main",
+                "content": content,
+                "nickname": ""
+            });
+            async move {
+                c.post(u)
+                    .header("Cookie", ck)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<serde_json::Value>()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // 1. Alice triggers slow-1 and waits until chunk-1 has streamed.
+        assert!(send_chat(&s_alice.id, "!devbox slow-1").await["ok"]
+            .as_bool()
+            .unwrap());
+        tokio::time::timeout(Duration::from_secs(3), slow_started_rx)
+            .await
+            .expect("slow-1 started")
+            .unwrap();
+
+        // 2. While slow-1 is paused mid-stream, Bob, Carol, Alice queue 3 prompts!
+        assert!(send_chat(&s_bob.id, "!devbox bob-job").await["ok"]
+            .as_bool()
+            .unwrap());
+        assert!(send_chat(&s_carol.id, "!devbox carol-job").await["ok"]
+            .as_bool()
+            .unwrap());
+        assert!(send_chat(&s_alice.id, "!devbox alice-job").await["ok"]
+            .as_bool()
+            .unwrap());
+
+        let mut latest_queue = Vec::new();
+        while latest_queue.len() < 3 {
+            latest_queue = tokio::time::timeout(Duration::from_secs(3), queue_seen_rx.recv())
+                .await
+                .expect("queue sync 3")
+                .unwrap();
+        }
+        let bob_tid = latest_queue[0]["task_id"].as_str().unwrap().to_string();
+        let carol_tid = latest_queue[1]["task_id"].as_str().unwrap().to_string();
+        assert_eq!(latest_queue[0]["caller"], "bob");
+        assert_eq!(latest_queue[1]["caller"], "carol");
+        assert_eq!(latest_queue[2]["caller"], "alice");
+
+        // 3. Carol cannot stop Alice's running task.
+        let carol_stop = client
+            .delete(format!("{}/api/chat?note_id=Rune&session_id=main", base))
+            .header("Cookie", format!("rune_sid={}", s_carol.id))
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert!(!carol_stop["ok"].as_bool().unwrap());
+
+        // 4. Bob (non-admin Role::User) CAN cancel his own queued task through real middleware (Critical #1!).
+        let bob_cancel_own = client
+            .delete(format!(
+                "{}/api/notes/Rune/workers/devbox/queue/{}",
+                base, bob_tid
+            ))
+            .header("Cookie", format!("rune_sid={}", s_bob.id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bob_cancel_own.status(), StatusCode::OK);
+
+        // 5. Bob CANNOT cancel Carol's queued task -> 403!
+        let bob_cancel_carol = client
+            .delete(format!(
+                "{}/api/notes/Rune/workers/devbox/queue/{}",
+                base, carol_tid
+            ))
+            .header("Cookie", format!("rune_sid={}", s_bob.id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bob_cancel_carol.status(), StatusCode::FORBIDDEN);
+
+        // 6. TUI cancels Carol's queued task via queue_cancelled event.
+        let tui_cancel_carol = client
+            .post(format!("{}/api/notes/Rune/workers/{}/events", base, wid))
+            .header("Cookie", format!("rune_sid={}", s_alice.id))
+            .json(&serde_json::json!({
+                "type": "queue_cancelled",
+                "task_id": carol_tid
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tui_cancel_carol.status(), StatusCode::OK);
+
+        // 7. Release slow-1 -> completes -> scheduler auto-runs alice-job -> drains queue to 0!
+        let _ = release_slow_tx.send(());
+        let deadline_done = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let rows = state
+                .chat_db
+                .load_recent_session("Rune", "main", 20)
+                .unwrap();
+            let has_alice_out = rows
+                .iter()
+                .any(|r| r.is_worker && r.content == "ALICE_FIXED_OUT");
+            if has_alice_out {
+                let slow_row = rows
+                    .iter()
+                    .find(|r| r.is_worker && r.content == "chunk-1 chunk-2")
+                    .expect("slow-1 persisted");
+                assert_eq!(slow_row.nickname, "devbox (TUI)");
+                assert_eq!(slow_row.model.as_deref(), Some("mock-llm"));
+                assert_eq!(slow_row.tokens_in, Some(42));
+                assert_eq!(slow_row.tokens_out, Some(18));
+                assert_eq!(slow_row.duration_ms, Some(120));
+                assert!(!rows.iter().any(|r| r.content == "BOB_FIXED_OUT"));
+                assert!(!rows.iter().any(|r| r.content == "CAROL_FIXED_OUT"));
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline_done,
+                "timed out waiting for ALICE_FIXED_OUT; rows={:?}",
+                rows.iter()
+                    .map(|r| (&r.nickname, &r.content))
+                    .collect::<Vec<_>>()
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        worker_task.abort();
+        server_task.abort();
+    }
 }

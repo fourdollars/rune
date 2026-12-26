@@ -882,35 +882,10 @@ pub async fn run(config: RuneConfig, opts: NotesOptions) {
         }
 
         // Admin-only endpoints: note create/delete, note patch (rename/model/visibility), file patch (visibility/rename), system prompt PUT, persona init, cron jobs
-        if !is_admin {
-            let path = req.uri().path().to_string();
-            let method = req.method();
-            let is_admin_only = (path == "/api/notes" && method == axum::http::Method::POST)
-                || (path.starts_with("/api/notes/")
-                    && !path.contains("/files")
-                    && !path.contains("/system-prompt")
-                    && !path.contains("/persona")
-                    && !path.contains("/jobs")
-                    && !is_worker_queue_cancel_path(&path)
-                    && method == axum::http::Method::DELETE)
-                || (path.starts_with("/api/notes/")
-                    && !path.contains("/files")
-                    && !path.contains("/system-prompt")
-                    && !path.contains("/persona")
-                    && !path.contains("/jobs")
-                    && method == axum::http::Method::PATCH)
-                || (path.starts_with("/api/notes/")
-                    && path.contains("/files/")
-                    && method == axum::http::Method::PATCH)
-                || (path.ends_with("/system-prompt") && method == axum::http::Method::PUT)
-                || (path.contains("/persona/init") && method == axum::http::Method::POST)
-                || (path.contains("/jobs") && method != axum::http::Method::GET);
-            if is_admin_only {
-                let body = axum::Json(
-                    serde_json::json!({"ok": false, "error": "Admin privileges required"}),
-                );
-                return (StatusCode::FORBIDDEN, body).into_response();
-            }
+        if !is_admin && is_admin_only_mutation(req.uri().path(), req.method()) {
+            let body =
+                axum::Json(serde_json::json!({"ok": false, "error": "Admin privileges required"}));
+            return (StatusCode::FORBIDDEN, body).into_response();
         }
         next.run(req).await
     }
@@ -1484,6 +1459,30 @@ fn is_localhost(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => v4 == Ipv4Addr::LOCALHOST || v4 == Ipv4Addr::new(127, 0, 0, 1),
         IpAddr::V6(v6) => v6.is_loopback(),
     }
+}
+
+/// Whether a route mutation requires `Role::Admin` in `auth_middleware`.
+pub fn is_admin_only_mutation(path: &str, method: &axum::http::Method) -> bool {
+    (path == "/api/notes" && method == axum::http::Method::POST)
+        || (path.starts_with("/api/notes/")
+            && !path.contains("/files")
+            && !path.contains("/system-prompt")
+            && !path.contains("/persona")
+            && !path.contains("/jobs")
+            && !is_worker_queue_cancel_path(path)
+            && method == axum::http::Method::DELETE)
+        || (path.starts_with("/api/notes/")
+            && !path.contains("/files")
+            && !path.contains("/system-prompt")
+            && !path.contains("/persona")
+            && !path.contains("/jobs")
+            && method == axum::http::Method::PATCH)
+        || (path.starts_with("/api/notes/")
+            && path.contains("/files/")
+            && method == axum::http::Method::PATCH)
+        || (path.ends_with("/system-prompt") && method == axum::http::Method::PUT)
+        || (path.contains("/persona/init") && method == axum::http::Method::POST)
+        || (path.contains("/jobs") && method != axum::http::Method::GET)
 }
 
 /// Match `DELETE /api/notes/{note}/workers/{name}/queue/{task_id}` exactly by path segments.
