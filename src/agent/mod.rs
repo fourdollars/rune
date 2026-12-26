@@ -1950,7 +1950,9 @@ impl Agent {
                 .to_string();
             if worker_name.is_empty() || prompt.is_empty() {
                 return ToolOutput {
-                    content: "Error: delegate_to_worker requires non-empty 'worker_name' and 'prompt'".to_string(),
+                    content:
+                        "Error: delegate_to_worker requires non-empty 'worker_name' and 'prompt'"
+                            .to_string(),
                     is_error: true,
                     active_layers: None,
                     degraded: None,
