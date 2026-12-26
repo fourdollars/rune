@@ -2100,6 +2100,7 @@ impl App {
                     backend: wm.backend,
                     notes,
                     local,
+                    worker: None,
                 };
                 let p = save_project_workspace(&work_dir_path, &project_cfg)?;
                 (project_cfg, WorkspaceSource::ProjectFile(p))
@@ -2111,6 +2112,7 @@ impl App {
                     backend: wm.backend,
                     notes,
                     local,
+                    worker: None,
                 };
                 upsert_global_workspace(&self.global_workspaces_path, global_cfg.clone(), true)?;
                 (
@@ -2685,6 +2687,7 @@ mod tests {
             local: Some(LocalBinding {
                 path: ".rune/notes".to_string(),
             }),
+            worker: None,
         };
         let proj_file = save_project_workspace(tmp.path(), &proj_cfg).unwrap();
         let global_cfg = WorkspaceConfig {
@@ -2695,6 +2698,7 @@ mod tests {
             local: Some(LocalBinding {
                 path: ".rune/notes".to_string(),
             }),
+            worker: None,
         };
         upsert_global_workspace(&app.global_workspaces_path, global_cfg, true).unwrap();
         app.workspace = Some(ResolvedWorkspace {
@@ -2764,6 +2768,7 @@ mod tests {
             local: Some(LocalBinding {
                 path: ".rune/notes".to_string(),
             }),
+            worker: None,
         };
         let proj_file = save_project_workspace(tmp.path(), &proj_cfg).unwrap();
 
@@ -2822,6 +2827,7 @@ mod tests {
             local: Some(LocalBinding {
                 path: ".rune/notes".to_string(),
             }),
+            worker: None,
         };
         let proj_file = save_project_workspace(tmp.path(), &cfg).unwrap();
         let ws = ResolvedWorkspace {

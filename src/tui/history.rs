@@ -419,6 +419,7 @@ mod tests {
             local: Some(LocalBinding {
                 path: ".rune/notes".to_string(),
             }),
+            worker: None,
         };
         let proj_ws = ResolvedWorkspace {
             config: proj_cfg.clone(),

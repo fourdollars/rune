@@ -23,6 +23,83 @@ pub struct LocalBinding {
     pub path: String,
 }
 
+/// Optional reverse-control worker settings for a `Notes`-backed workspace.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerConfig {
+    /// Whether this workspace registers as a remote worker when connected.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Worker identifier used with `!name <prompt>` (1..=32 ASCII chars, `[a-zA-Z0-9._-]`).
+    #[serde(default)]
+    pub name: String,
+    /// Whether other non-Guest users in the same notebook may invoke this worker.
+    #[serde(default)]
+    pub allow_others: bool,
+    /// Whether Rune Notes' cloud AI may delegate tasks via `delegate_to_worker` (Phase 2).
+    #[serde(default)]
+    pub allow_ai: bool,
+    /// Optional short label shown in Web UI tooltip/autocomplete (max 80 Unicode scalar values).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Validate a worker identifier: trimmed, 1..=32 ASCII chars matching `[a-zA-Z0-9._-]`.
+pub fn validate_worker_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Worker name cannot be empty".to_string());
+    }
+    if trimmed.len() > 32 {
+        return Err("Worker name must be at most 32 characters".to_string());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("Worker name may only contain letters, digits, '.', '_', or '-'".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate optional worker description: trimmed empty -> `None`, max 80 Unicode scalar values.
+pub fn validate_worker_description(desc: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = desc else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > 80 {
+        return Err("Worker description must be at most 80 characters".to_string());
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Derive a valid default worker name from a workspace name.
+pub fn sanitize_worker_name(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            out.push(ch);
+            prev_dash = ch == '-';
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    let trimmed = out.trim_end_matches('-').to_string();
+    if trimmed.is_empty() {
+        "worker".to_string()
+    } else {
+        trimmed
+    }
+}
+
 /// Serializable workspace configuration (used in both `.rune/workspace.toml` and `~/.rune/workspaces.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceConfig {
@@ -37,6 +114,8 @@ pub struct WorkspaceConfig {
     pub notes: Option<NotesBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local: Option<LocalBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<WorkerConfig>,
 }
 
 /// Global workspace registry stored at `~/.rune/workspaces.toml`.
@@ -353,6 +432,7 @@ pub fn resolve_workspace(
                     notebook: notebook.clone(),
                 }),
                 local: None,
+                worker: None,
             };
             return Ok(Some(resolve_from_config(
                 cfg,
@@ -377,6 +457,7 @@ pub fn resolve_workspace(
                 local: Some(LocalBinding {
                     path: local_dir.clone(),
                 }),
+                worker: None,
             };
             return Ok(Some(resolve_from_config(
                 cfg,
@@ -491,6 +572,7 @@ mod tests {
                     .to_string_lossy()
                     .to_string(),
             }),
+            worker: None,
         };
         upsert_global_workspace(&global_path, global_ws, true).unwrap();
 
@@ -511,6 +593,7 @@ mod tests {
                 notebook: "Rune".to_string(),
             }),
             local: None,
+            worker: None,
         };
         let proj_file = save_project_workspace(&project, &proj_ws).unwrap();
         let r2 = resolve_workspace(&subdir, &global_path, &CliWorkspaceOverride::default())
@@ -549,6 +632,7 @@ mod tests {
             local: Some(LocalBinding {
                 path: ".rune/notes".to_string(),
             }),
+            worker: None,
         };
         save_project_workspace(&project, &cfg).unwrap();
 
@@ -583,6 +667,7 @@ mod tests {
             local: Some(LocalBinding {
                 path: ".rune/notes".to_string(),
             }),
+            worker: None,
         };
         let ws2 = WorkspaceConfig {
             name: "beta".to_string(),
@@ -593,6 +678,7 @@ mod tests {
                 notebook: "Rune".to_string(),
             }),
             local: None,
+            worker: None,
         };
         upsert_global_workspace(&global_path, ws1, true).unwrap();
         upsert_global_workspace(&global_path, ws2, false).unwrap();
@@ -637,6 +723,7 @@ mod tests {
                 notebook: name.to_string(),
             }),
             local: None,
+            worker: None,
         };
 
         upsert_global_workspace(&global_path, mk_ws("rune", &rune_dir), false).unwrap();
@@ -691,11 +778,125 @@ mod tests {
             local: Some(LocalBinding {
                 path: ".rune/notes".to_string(),
             }),
+            worker: None,
         };
         save_project_workspace(&rune_dir, &proj_cfg).unwrap();
         let r_proj = resolve_workspace(&rune_sub, &global_path, &cli)
             .unwrap()
             .unwrap();
         assert_eq!(r_proj.config.name, "proj-override");
+    }
+
+    #[test]
+    fn test_worker_config_toml_roundtrip_and_backward_compat() {
+        let legacy_toml = r#"
+name = "legacy"
+backend = "notes"
+
+[notes]
+url = "https://notes.example.com"
+notebook = "Ops"
+"#;
+        let legacy: WorkspaceConfig = toml::from_str(legacy_toml).unwrap();
+        assert!(legacy.worker.is_none());
+
+        let with_defaults_toml = r#"
+name = "ops"
+backend = "notes"
+
+[notes]
+url = "https://notes.example.com"
+notebook = "Ops"
+
+[worker]
+enabled = true
+name = "workbox"
+"#;
+        let parsed: WorkspaceConfig = toml::from_str(with_defaults_toml).unwrap();
+        let w = parsed.worker.clone().expect("worker section parsed");
+        assert!(w.enabled);
+        assert_eq!(w.name, "workbox");
+        assert!(!w.allow_others);
+        assert!(!w.allow_ai);
+        assert!(w.description.is_none());
+
+        let roundtrip = toml::to_string(&parsed).unwrap();
+        let reparsed: WorkspaceConfig = toml::from_str(&roundtrip).unwrap();
+        assert_eq!(reparsed, parsed);
+
+        let with_desc_toml = r#"
+name = "ops"
+backend = "notes"
+
+[notes]
+url = "https://notes.example.com"
+notebook = "Ops"
+
+[worker]
+enabled = true
+name = "workbox"
+allow_others = true
+allow_ai = true
+description = "Prod log viewer"
+"#;
+        let parsed_full: WorkspaceConfig = toml::from_str(with_desc_toml).unwrap();
+        let wf = parsed_full.worker.unwrap();
+        assert!(wf.allow_others);
+        assert!(wf.allow_ai);
+        assert_eq!(wf.description.as_deref(), Some("Prod log viewer"));
+    }
+
+    #[test]
+    fn test_validate_worker_name_rules() {
+        assert_eq!(validate_worker_name("workbox").unwrap(), "workbox");
+        assert_eq!(validate_worker_name("  dev.box_1-a  ").unwrap(), "dev.box_1-a");
+        assert!(validate_worker_name(&"a".repeat(32)).is_ok());
+
+        assert!(validate_worker_name("").is_err());
+        assert!(validate_worker_name("   ").is_err());
+        assert!(validate_worker_name("bad name").is_err());
+        assert!(validate_worker_name("a/b").is_err());
+        assert!(validate_worker_name("工作站").is_err());
+        assert!(validate_worker_name(&"a".repeat(33)).is_err());
+    }
+
+    #[test]
+    fn test_validate_worker_description_unicode_scalar_limit() {
+        assert_eq!(validate_worker_description(None).unwrap(), None);
+        assert_eq!(validate_worker_description(Some("   ")).unwrap(), None);
+        assert_eq!(
+            validate_worker_description(Some("  Prod logs  ")).unwrap(),
+            Some("Prod logs".to_string())
+        );
+
+        let cjk_60 = "中".repeat(60); // 180 bytes, 60 Unicode scalar values -> OK
+        assert_eq!(cjk_60.len(), 180);
+        assert_eq!(
+            validate_worker_description(Some(&cjk_60)).unwrap(),
+            Some(cjk_60)
+        );
+
+        let cjk_80 = "字".repeat(80);
+        assert!(validate_worker_description(Some(&cjk_80)).is_ok());
+
+        let cjk_81 = "字".repeat(81);
+        assert!(validate_worker_description(Some(&cjk_81)).is_err());
+
+        let ascii_81 = "a".repeat(81);
+        assert!(validate_worker_description(Some(&ascii_81)).is_err());
+    }
+
+    #[test]
+    fn test_sanitize_worker_name() {
+        let s = sanitize_worker_name("My Ops/Box!");
+        assert_eq!(s, "My-Ops-Box");
+        assert!(validate_worker_name(&s).is_ok());
+
+        let empty = sanitize_worker_name("///");
+        assert!(validate_worker_name(&empty).is_ok());
+
+        let long = sanitize_worker_name(&"x".repeat(45));
+        assert_eq!(long.len(), 32);
+        assert!(validate_worker_name(&long).is_ok());
     }
 }
