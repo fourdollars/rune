@@ -193,7 +193,7 @@ function updateOnlineWorkers(workers) {
     if (list.length === 0) {
         const li = document.createElement('li');
         li.className = 'online-user-empty';
-        li.textContent = 'No workers online';
+        li.textContent = 'No agents online';
         ul.appendChild(li);
         return;
     }
@@ -201,10 +201,11 @@ function updateOnlineWorkers(workers) {
         const li = document.createElement('li');
         li.className = 'online-user-item';
         const header = document.createElement('div');
+        const statusEmoji = w.status === 'busy' ? '🟡' : '🟢';
         const vis = w.allow_others ? 'shared' : 'only you';
         const ai = w.allow_ai ? ' · AI' : '';
         const q = w.queue_len > 0 ? ` · +${w.queue_len} queued` : '';
-        header.textContent = `${w.name} (${w.workspace}) · ${w.status}${q} · ${vis}${ai}`;
+        header.textContent = `${statusEmoji} ${w.name} (${w.workspace})${q} · ${vis}${ai}`;
         li.appendChild(header);
         if (w.description) {
             const desc = document.createElement('div');
