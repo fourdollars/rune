@@ -202,8 +202,9 @@ function updateOnlineWorkers(workers) {
         li.className = 'online-user-item';
         const header = document.createElement('div');
         const vis = w.allow_others ? 'shared' : 'only you';
+        const ai = w.allow_ai ? ' · AI' : '';
         const q = w.queue_len > 0 ? ` · +${w.queue_len} queued` : '';
-        header.textContent = `${w.name} (${w.workspace}) · ${w.status}${q} · ${vis}`;
+        header.textContent = `${w.name} (${w.workspace}) · ${w.status}${q} · ${vis}${ai}`;
         li.appendChild(header);
         if (w.description) {
             const desc = document.createElement('div');

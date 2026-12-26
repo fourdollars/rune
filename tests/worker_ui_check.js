@@ -20,10 +20,11 @@ assert(sseEventsSrc.includes('updateOnlineWorkers(msg.workers)'));
 assert(sseEventsSrc.includes('msg.nickname'));
 assert(sseEventsSrc.includes('msg.is_worker'));
 
-// 3. Verify chat-history.js excludes is_worker from context overlay restore.
+// 3. Verify chat-history.js excludes is_worker from context overlay restore and renders AI badge.
 const historySrc = fs.readFileSync(path.join(webDir, 'chat-history.js'), 'utf8');
 assert(historySrc.includes('!m.is_worker'));
 assert(historySrc.includes('my_queued_items'));
+assert(historySrc.includes('w.allow_ai'));
 
 // 4. Verify chat-stream.js skips context overlay when isWorker is true.
 const streamSrc = fs.readFileSync(path.join(webDir, 'chat-stream.js'), 'utf8');
