@@ -184,6 +184,8 @@ function updateOnlineWorkers(workers) {
     }
     const countEl = document.getElementById('online-workers-count');
     if (countEl) countEl.textContent = String(list.length);
+    const popoverLabel = document.getElementById('online-workers-popover-label');
+    if (popoverLabel) popoverLabel.textContent = list.length === 1 ? 'Agent' : 'Agents';
     const popoverCount = document.getElementById('online-workers-popover-count');
     if (popoverCount) popoverCount.textContent = String(list.length);
 
