@@ -950,6 +950,19 @@ pub async fn run(config: RuneConfig, opts: NotesOptions) {
             "/api/notes/{note}/persona/status",
             get(api::persona_status_handler),
         )
+        // Remote TUI Workers
+        .route(
+            "/api/notes/{note}/workers/stream",
+            get(api::worker_stream_handler),
+        )
+        .route(
+            "/api/notes/{note}/workers/{worker_id}/events",
+            post(api::worker_events_handler),
+        )
+        .route(
+            "/api/notes/{note}/workers/{name}/queue/{task_id}",
+            axum::routing::delete(api::worker_queue_cancel_handler),
+        )
         // Scheduled Jobs (Cron)
         .route(
             "/api/notes/{note}/jobs",
