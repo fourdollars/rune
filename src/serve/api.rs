@@ -36,6 +36,245 @@ use tracing::{debug, info, warn};
 /// Maximum pending prompts queued per remote TUI worker (Q9).
 pub const MAX_WORKER_QUEUE_LEN: usize = 20;
 
+/// Maximum `delegate_to_worker` calls allowed per cloud AI turn (Phase 2).
+pub const MAX_DELEGATIONS_PER_TURN: usize = 3;
+
+/// Default timeout for a single `delegate_to_worker` call (Phase 2).
+pub const DELEGATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Summary of an online worker eligible for cloud AI delegation on a specific caller's turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EligibleAiWorker {
+    pub name: String,
+    pub workspace: String,
+    pub description: Option<String>,
+    pub status: String,
+}
+
+/// List workers eligible for `delegate_to_worker` on `caller_login`'s turn.
+/// Strictly enforces `w.allow_ai && (w.owner == caller_login || w.allow_others)`.
+pub async fn list_eligible_ai_workers(
+    room: &NoteRoom,
+    caller_login: &str,
+) -> Vec<EligibleAiWorker> {
+    let workers = room.workers.read().await;
+    let mut out: Vec<EligibleAiWorker> = workers
+        .values()
+        .filter(|w| w.allow_ai && (w.owner == caller_login || w.allow_others))
+        .map(|w| EligibleAiWorker {
+            name: w.name.clone(),
+            workspace: w.workspace.clone(),
+            description: w.description.clone(),
+            status: if w.active_task.is_some() {
+                "busy".to_string()
+            } else {
+                "idle".to_string()
+            },
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// Format the dynamic system prompt section listing eligible `allow_ai` workers.
+/// Returns an empty string when no workers are eligible (zero token overhead / zero leakage).
+pub fn build_ai_workers_prompt_section(workers: &[EligibleAiWorker]) -> String {
+    if workers.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec![
+        "\n\n## Remote TUI Workers (`delegate_to_worker`)".to_string(),
+        "You may delegate high-level tasks requiring local workspace files/tools to the authorized online workers below (max 3 delegations per turn; busy workers fail fast):".to_string(),
+    ];
+    for w in workers {
+        let desc = w
+            .description
+            .as_deref()
+            .filter(|d| !d.is_empty())
+            .map(|d| format!(" — {}", d))
+            .unwrap_or_default();
+        lines.push(format!(
+            "- `{}` (workspace: `{}`, status: `{}`){}",
+            w.name, w.workspace, w.status, desc
+        ));
+    }
+    lines.join("\n")
+}
+
+/// RAII guard cancelling an in-flight `AiDelegate` task if the awaiting future is dropped early
+/// (e.g. user pressed Stop or replaced the cloud turn).
+struct AiDelegateGuard {
+    room: Arc<NoteRoom>,
+    worker_name: String,
+    task_id: String,
+    session_id: String,
+    completed: bool,
+}
+
+impl Drop for AiDelegateGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let room = Arc::clone(&self.room);
+        let worker_name = self.worker_name.clone();
+        let task_id = self.task_id.clone();
+        let session_id = self.session_id.clone();
+        tokio::spawn(async move {
+            cleanup_ai_delegate_task(&room, &worker_name, &task_id, &session_id).await;
+        });
+    }
+}
+
+async fn cleanup_ai_delegate_task(
+    room: &Arc<NoteRoom>,
+    worker_name: &str,
+    task_id: &str,
+    session_id: &str,
+) {
+    let cancel_tx = {
+        let mut workers = room.workers.write().await;
+        if let Some(w) = workers.get_mut(worker_name) {
+            let matches = w.active_task.as_ref().is_some_and(|t| t.task_id == task_id);
+            if matches {
+                w.active_task.take();
+                Some(w.tx.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(tx) = cancel_tx {
+        let _ = tx.try_send(WorkerCmd::Cancel {
+            task_id: task_id.to_string(),
+        });
+        broadcast_to_room(
+            room,
+            &SseMsg::ToolStatus {
+                tool: format!("delegate_to_worker:{}", worker_name),
+                state: "done".to_string(),
+                session_id: Some(session_id.to_string()),
+            },
+        );
+        broadcast_workers_update(room).await;
+        dispatch_eligible_worker_tasks(room).await;
+    }
+}
+
+/// Execute a single `delegate_to_worker` call with atomic RBAC/busy checks, per-turn cap,
+/// timeout cleanup, and early-drop cancellation guard (Phase 2).
+pub async fn execute_delegate_to_worker(
+    room: Arc<NoteRoom>,
+    session_id: String,
+    caller_login: String,
+    worker_name: String,
+    prompt: String,
+    counter: Arc<std::sync::atomic::AtomicUsize>,
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    let count = counter.fetch_add(1, Ordering::Relaxed);
+    if count >= MAX_DELEGATIONS_PER_TURN {
+        return Err(format!(
+            "Delegation limit reached (max {} per turn)",
+            MAX_DELEGATIONS_PER_TURN
+        ));
+    }
+
+    let task_id = crate::serve::oauth::generate_session_id();
+    let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+    let worker_tx = {
+        let mut workers = room.workers.write().await;
+        let Some(w) = workers.get_mut(&worker_name) else {
+            return Err(format!(
+                "Worker '{}' is offline or unavailable",
+                worker_name
+            ));
+        };
+        if !w.allow_ai || (w.owner != caller_login && !w.allow_others) {
+            return Err(format!(
+                "Worker '{}' does not allow AI delegation for '{}'",
+                worker_name, caller_login
+            ));
+        }
+        if w.active_task.is_some() {
+            return Err(format!("Worker '{}' is busy; try again later", worker_name));
+        }
+        let tx = w.tx.clone();
+        w.active_task = Some(ActiveWorkerTask {
+            task_id: task_id.clone(),
+            session_id: session_id.clone(),
+            caller: caller_login.clone(),
+            origin: TaskOrigin::AiDelegate,
+            started_at: std::time::Instant::now(),
+            result_tx: Some(res_tx),
+            last_meta: None,
+        });
+        tx
+    };
+
+    let cmd = WorkerCmd::Task {
+        task_id: task_id.clone(),
+        session_id: session_id.clone(),
+        caller: caller_login,
+        origin: TaskOrigin::AiDelegate,
+        prompt,
+    };
+    if worker_tx.try_send(cmd).is_err() {
+        cleanup_ai_delegate_task(&room, &worker_name, &task_id, &session_id).await;
+        return Err(format!("Failed to send task to worker '{}'", worker_name));
+    }
+
+    let mut guard = AiDelegateGuard {
+        room: Arc::clone(&room),
+        worker_name: worker_name.clone(),
+        task_id: task_id.clone(),
+        session_id: session_id.clone(),
+        completed: false,
+    };
+
+    broadcast_workers_update(&room).await;
+    broadcast_to_room(
+        &room,
+        &SseMsg::ToolStatus {
+            tool: format!("delegate_to_worker:{}", worker_name),
+            state: "start".to_string(),
+            session_id: Some(session_id.clone()),
+        },
+    );
+
+    let outcome = match tokio::time::timeout(timeout, res_rx).await {
+        Ok(Ok(res)) => {
+            guard.completed = true;
+            res
+        }
+        Ok(Err(_)) => {
+            guard.completed = true;
+            Err(format!("Worker '{}' dropped the task", worker_name))
+        }
+        Err(_) => {
+            guard.completed = true;
+            cleanup_ai_delegate_task(&room, &worker_name, &task_id, &session_id).await;
+            return Err(format!(
+                "Delegation to worker '{}' timed out after {}s",
+                worker_name,
+                timeout.as_secs()
+            ));
+        }
+    };
+
+    broadcast_to_room(
+        &room,
+        &SseMsg::ToolStatus {
+            tool: format!("delegate_to_worker:{}", worker_name),
+            state: "done".to_string(),
+            session_id: Some(session_id),
+        },
+    );
+    outcome
+}
+
 /// Origin of a remote worker task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -6205,11 +6444,41 @@ async fn handle_chat_message(
         }
     }));
 
+    let caller_login = nickname.clone();
     agent.user_name = if !nickname.is_empty() && nickname != "user" {
         Some(nickname)
     } else {
         None
     };
+
+    // Phase 2: dynamically expose `delegate_to_worker` only when authorized `allow_ai` workers are online.
+    let eligible_ai_workers = list_eligible_ai_workers(&room, &caller_login).await;
+    if !eligible_ai_workers.is_empty() {
+        agent.set_delegate_to_worker_enabled(true);
+        let delegate_room = Arc::clone(&room);
+        let delegate_sess = session_id.clone();
+        let delegate_caller = caller_login.clone();
+        let delegate_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        agent.delegate_worker_callback =
+            Some(Arc::new(move |worker_name: String, prompt: String| {
+                let room = Arc::clone(&delegate_room);
+                let sess = delegate_sess.clone();
+                let caller = delegate_caller.clone();
+                let counter = Arc::clone(&delegate_counter);
+                Box::pin(async move {
+                    execute_delegate_to_worker(
+                        room,
+                        sess,
+                        caller,
+                        worker_name,
+                        prompt,
+                        counter,
+                        DELEGATE_TIMEOUT,
+                    )
+                    .await
+                })
+            }));
+    }
     agent.markdown_dir = Some(state.note_markdown_dir(&note_id));
     agent.chat_db = Some(state.chat_db.clone());
     agent.chat_note_id = Some(note_id.clone());
@@ -6262,8 +6531,12 @@ async fn handle_chat_message(
     }));
 
     // Set system prompt: per-note override + optional persona files > global config > default
-    let (system_prompt, _loaded_personas) =
+    let (mut system_prompt, _loaded_personas) =
         build_effective_note_system_prompt(&state, &note_id).await;
+    let workers_prompt = build_ai_workers_prompt_section(&eligible_ai_workers);
+    if !workers_prompt.is_empty() {
+        system_prompt.push_str(&workers_prompt);
+    }
     agent.set_system_prompt(&system_prompt);
 
     // Load recent chat history into agent context for this session (up to 20 records).
@@ -12960,5 +13233,304 @@ mod isolation_tests {
 
         worker_task.abort();
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_list_eligible_ai_workers_respects_allow_others_and_allow_ai() {
+        let (state, _tmp) = make_state();
+        let room = state.get_or_create_room("note-ai-matrix").await;
+
+        let mk = |name: &str, allow_others: bool, allow_ai: bool| {
+            let room = Arc::clone(&room);
+            let name = name.to_string();
+            async move {
+                let (tx, _rx) = tokio::sync::mpsc::channel(4);
+                crate::serve::api::register_worker_for_test(
+                    &room,
+                    &name,
+                    "alice",
+                    allow_others,
+                    allow_ai,
+                    "ws",
+                    Some(format!("desc {}", name)),
+                    tx,
+                )
+                .await
+                .unwrap();
+            }
+        };
+        mk("w_ff", false, false).await;
+        mk("w_tf", true, false).await;
+        mk("w_ft", false, true).await;
+        mk("w_tt", true, true).await;
+
+        let alice_list: Vec<String> = crate::serve::api::list_eligible_ai_workers(&room, "alice")
+            .await
+            .into_iter()
+            .map(|w| w.name)
+            .collect();
+        assert_eq!(alice_list, vec!["w_ft", "w_tt"]);
+
+        let bob_list: Vec<String> = crate::serve::api::list_eligible_ai_workers(&room, "bob")
+            .await
+            .into_iter()
+            .map(|w| w.name)
+            .collect();
+        assert_eq!(bob_list, vec!["w_tt"]);
+
+        let prompt_empty = crate::serve::api::build_ai_workers_prompt_section(&[]);
+        assert!(prompt_empty.is_empty());
+        let bob_workers = crate::serve::api::list_eligible_ai_workers(&room, "bob").await;
+        let prompt_bob = crate::serve::api::build_ai_workers_prompt_section(&bob_workers);
+        assert!(prompt_bob.contains("w_tt"));
+        assert!(!prompt_bob.contains("w_ft"));
+        assert!(!prompt_bob.contains("w_ff"));
+        assert!(!prompt_bob.contains("w_tf"));
+    }
+
+    #[tokio::test]
+    async fn test_execute_delegate_to_worker_busy_cap_timeout_and_toctou() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+        let (state, _tmp) = make_state();
+        let room = state.get_or_create_room("note-ai-limits").await;
+
+        let (tx_ai, mut rx_ai) = tokio::sync::mpsc::channel(16);
+        crate::serve::api::register_worker_for_test(
+            &room, "aibox", "alice", false, true, "ops", None, tx_ai,
+        )
+        .await
+        .unwrap();
+        let (tx_noai, _rx_noai) = tokio::sync::mpsc::channel(4);
+        crate::serve::api::register_worker_for_test(
+            &room, "noai", "alice", true, false, "ops", None, tx_noai,
+        )
+        .await
+        .unwrap();
+
+        let counter = Arc::new(AtomicUsize::new(0));
+
+        // 1. allow_ai = false rejected
+        let r_noai = crate::serve::api::execute_delegate_to_worker(
+            Arc::clone(&room),
+            "main".to_string(),
+            "alice".to_string(),
+            "noai".to_string(),
+            "hi".to_string(),
+            Arc::clone(&counter),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(r_noai.is_err());
+
+        // 2. Non-owner calling private allow_ai worker rejected
+        let r_priv = crate::serve::api::execute_delegate_to_worker(
+            Arc::clone(&room),
+            "main".to_string(),
+            "bob".to_string(),
+            "aibox".to_string(),
+            "hi".to_string(),
+            Arc::clone(&counter),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(r_priv.is_err());
+
+        // 3. Timeout sends WorkerCmd::Cancel, clears active_task, and wakes waiting queued human task
+        let counter_t = Arc::new(AtomicUsize::new(0));
+        {
+            let mut workers = room.workers.write().await;
+            workers.get_mut("aibox").unwrap().queued_tasks.push_back(
+                crate::serve::api::QueuedWorkerTask {
+                    task_id: "t-wait".to_string(),
+                    session_id: "s-other".to_string(),
+                    caller: "alice".to_string(),
+                    origin: crate::serve::api::TaskOrigin::Human,
+                    prompt: "after timeout".to_string(),
+                    enqueued_at: std::time::Instant::now(),
+                },
+            );
+        }
+        let r_to = crate::serve::api::execute_delegate_to_worker(
+            Arc::clone(&room),
+            "main".to_string(),
+            "alice".to_string(),
+            "aibox".to_string(),
+            "slow".to_string(),
+            counter_t,
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(r_to.unwrap_err().to_lowercase().contains("timed out"));
+        let mut saw_cancel = false;
+        let mut saw_wait = false;
+        while let Ok(cmd) = rx_ai.try_recv() {
+            match cmd {
+                crate::serve::api::WorkerCmd::Cancel { .. } => saw_cancel = true,
+                crate::serve::api::WorkerCmd::Task { task_id, .. } if task_id == "t-wait" => {
+                    saw_wait = true
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_cancel, "timeout must send WorkerCmd::Cancel");
+        assert!(saw_wait, "timeout must wake waiting queued task");
+
+        // 4. Busy worker fails fast without enqueuing (Q9)
+        let r_busy = crate::serve::api::execute_delegate_to_worker(
+            Arc::clone(&room),
+            "main".to_string(),
+            "alice".to_string(),
+            "aibox".to_string(),
+            "second".to_string(),
+            Arc::new(AtomicUsize::new(0)),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(r_busy.unwrap_err().to_lowercase().contains("busy"));
+        assert!(room.workers.read().await["aibox"].queued_tasks.is_empty());
+
+        // 5. Per-turn delegation cap (3)
+        let cap_counter = Arc::new(AtomicUsize::new(3));
+        let r_cap = crate::serve::api::execute_delegate_to_worker(
+            Arc::clone(&room),
+            "main".to_string(),
+            "alice".to_string(),
+            "aibox".to_string(),
+            "fourth".to_string(),
+            cap_counter,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(r_cap.unwrap_err().contains("limit"));
+    }
+
+    #[tokio::test]
+    async fn test_execute_delegate_to_worker_drop_guard_cancels_active_task() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+        let (state, _tmp) = make_state();
+        let room = state.get_or_create_room("note-ai-drop").await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        crate::serve::api::register_worker_for_test(
+            &room, "dropbox", "alice", false, true, "ops", None, tx,
+        )
+        .await
+        .unwrap();
+
+        let fut = crate::serve::api::execute_delegate_to_worker(
+            Arc::clone(&room),
+            "main".to_string(),
+            "alice".to_string(),
+            "dropbox".to_string(),
+            "abort me".to_string(),
+            Arc::new(AtomicUsize::new(0)),
+            Duration::from_secs(10),
+        );
+        // Abort future mid-flight (simulating Stop / Cancel & Replace).
+        let _ = tokio::time::timeout(Duration::from_millis(30), fut).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let mut saw_cancel = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, crate::serve::api::WorkerCmd::Cancel { .. }) {
+                saw_cancel = true;
+            }
+        }
+        assert!(saw_cancel, "dropping in-flight delegation must send Cancel");
+        assert!(room.workers.read().await["dropbox"].active_task.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_mock_ai_delegate_e2e_16kb_cap_and_no_separate_worker_message() {
+        use axum::extract::{Path, State};
+        use axum::response::IntoResponse;
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+        let (state, _tmp) = make_state();
+        let note_id = "note-ai-16k";
+        let room = state.get_or_create_room(note_id).await;
+        let mut rx_room = room.broadcast_tx.subscribe();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let wid = crate::serve::api::register_worker_for_test(
+            &room, "devbox", "alice", false, true, "ops", None, tx,
+        )
+        .await
+        .unwrap();
+
+        let delegate_fut = tokio::spawn({
+            let room = Arc::clone(&room);
+            async move {
+                crate::serve::api::execute_delegate_to_worker(
+                    room,
+                    "main".to_string(),
+                    "alice".to_string(),
+                    "devbox".to_string(),
+                    "dump big".to_string(),
+                    Arc::new(AtomicUsize::new(0)),
+                    Duration::from_secs(5),
+                )
+                .await
+            }
+        });
+
+        let task_id = match tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            crate::serve::api::WorkerCmd::Task {
+                task_id, origin, ..
+            } => {
+                assert_eq!(origin, crate::serve::api::TaskOrigin::AiDelegate);
+                task_id
+            }
+            other => panic!("expected WorkerCmd::Task, got {:?}", other),
+        };
+
+        let alice = Some(axum::extract::Extension(crate::serve::AuthenticatedUser {
+            login: "alice".to_string(),
+            role: crate::serve::oauth::Role::User,
+        }));
+        let big = "x".repeat(20 * 1024);
+        let resp = crate::serve::api::worker_events_handler(
+            State(state.clone()),
+            Path((note_id.to_string(), wid)),
+            axum::http::HeaderMap::new(),
+            alice,
+            axum::Json(crate::serve::api::WorkerEvent::Done {
+                task_id,
+                final_text: big,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+
+        let result = delegate_fut.await.unwrap().unwrap();
+        assert!(result.contains("truncated to 16 KB"));
+        assert!(result.len() <= 16 * 1024 + 64);
+
+        let rows = state
+            .chat_db
+            .load_recent_session(note_id, "main", 10)
+            .unwrap();
+        assert!(
+            rows.is_empty(),
+            "AiDelegate must not persist a separate worker assistant row"
+        );
+
+        let mut saw_start = false;
+        let mut saw_done = false;
+        while let Ok(ev) = rx_room.try_recv() {
+            if ev.contains("delegate_to_worker:devbox") && ev.contains(r#""state":"start""#) {
+                saw_start = true;
+            }
+            if ev.contains("delegate_to_worker:devbox") && ev.contains(r#""state":"done""#) {
+                saw_done = true;
+            }
+        }
+        assert!(saw_start && saw_done);
     }
 }
