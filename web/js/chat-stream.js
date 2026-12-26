@@ -7,7 +7,9 @@ globalThis.appendToLastAssistant = function appendToLastAssistant(token, nicknam
         const sender = document.createElement('div');
         sender.className = 'sender';
         const nameSpan = document.createElement('span');
-        nameSpan.textContent = (isWorker || (nickname && nickname !== 'ᚱᚢᚾᛖ')) ? (nickname || 'TUI') : 'ᚱ';
+        nameSpan.textContent = isWorker
+            ? (nickname && nickname.startsWith('🖥') ? nickname : `🖥 ${nickname || 'agent'}`)
+            : ((nickname && nickname !== 'ᚱᚢᚾᛖ') ? nickname : 'ᚱ');
         const timeSpan = document.createElement('span');
         timeSpan.className = 'msg-time';
         timeSpan.textContent = fmtTime(null);

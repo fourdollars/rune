@@ -533,8 +533,13 @@ fn build_queue_wire(tasks: &VecDeque<QueuedWorkerTask>) -> Vec<WorkerQueueItemWi
 }
 
 /// Format the display nickname for a remote worker assistant message.
-pub fn worker_display_nickname(name: &str) -> String {
-    format!("{} (TUI)", name)
+pub fn worker_display_nickname(name: &str, workspace: &str) -> String {
+    let ws = if workspace.trim().is_empty() {
+        name
+    } else {
+        workspace
+    };
+    format!("{} ({})", name, ws)
 }
 
 /// Capture an internal snapshot of all registered workers in a room.
@@ -2097,10 +2102,10 @@ pub async fn worker_events_handler(
     let room = state.get_or_create_room(&note_id).await;
 
     // Locate worker by worker_id and verify owner.
-    let worker_name = {
+    let (worker_name, worker_workspace) = {
         let workers = room.workers.read().await;
         match workers.values().find(|w| w.worker_id == worker_id) {
-            Some(w) if w.owner == user.login => w.name.clone(),
+            Some(w) if w.owner == user.login => (w.name.clone(), w.workspace.clone()),
             Some(_) => {
                 return (
                     StatusCode::FORBIDDEN,
@@ -2118,7 +2123,7 @@ pub async fn worker_events_handler(
         }
     };
 
-    let display_nick = worker_display_nickname(&worker_name);
+    let display_nick = worker_display_nickname(&worker_name, &worker_workspace);
 
     match event {
         WorkerEvent::QueueCancelled { task_id } => {
@@ -4562,6 +4567,7 @@ pub async fn chat_cancel_handler(
             Forbidden,
             Cancelled {
                 wname: String,
+                wworkspace: String,
                 tx: mpsc::Sender<WorkerCmd>,
                 active: ActiveWorkerTask,
             },
@@ -4589,9 +4595,15 @@ pub async fn chat_cancel_handler(
                 if !allowed {
                     CancelWorkerResult::Forbidden
                 } else {
+                    let wworkspace = w.workspace.clone();
                     let tx = w.tx.clone();
                     let active = w.active_task.take().expect("active_task matched");
-                    CancelWorkerResult::Cancelled { wname, tx, active }
+                    CancelWorkerResult::Cancelled {
+                        wname,
+                        wworkspace,
+                        tx,
+                        active,
+                    }
                 }
             } else {
                 CancelWorkerResult::NotWorker
@@ -4603,13 +4615,18 @@ pub async fn chat_cancel_handler(
                     "Only the caller, worker owner, or admin can cancel this worker task",
                 ));
             }
-            CancelWorkerResult::Cancelled { wname, tx, active } => {
+            CancelWorkerResult::Cancelled {
+                wname,
+                wworkspace,
+                tx,
+                active,
+            } => {
                 let _ = tx.try_send(WorkerCmd::Cancel {
                     task_id: active.task_id,
                 });
                 match active.origin {
                     TaskOrigin::Human => {
-                        let display_nick = worker_display_nickname(&wname);
+                        let display_nick = worker_display_nickname(&wname, &wworkspace);
                         room.set_session_status(sess, "idle").await;
                         if let Some(partial) = room.clear_streaming_tokens(sess).await {
                             if !partial.content.trim().is_empty() {
@@ -12273,7 +12290,7 @@ mod isolation_tests {
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].is_worker);
-        assert_eq!(rows[0].nickname, "workbox (TUI)");
+        assert_eq!(rows[0].nickname, "workbox (ops)");
         assert!(rows[0].content.contains("partial worker output"));
         assert!(rows[0].content.contains("*(Cancelled by worker)*"));
     }
@@ -12646,7 +12663,7 @@ mod isolation_tests {
             .load_recent_session(note_id, "main", 10)
             .unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].nickname, "workbox (TUI)");
+        assert_eq!(rows[0].nickname, "workbox (ops)");
         assert!(rows[0].is_worker);
         assert!(rows[0].content.contains("*(Stopped)*"));
     }
@@ -13285,7 +13302,7 @@ mod isolation_tests {
                     .iter()
                     .find(|r| r.is_worker && r.content == "chunk-1 chunk-2")
                     .expect("slow-1 persisted");
-                assert_eq!(slow_row.nickname, "devbox (TUI)");
+                assert_eq!(slow_row.nickname, "devbox (mock-ws)");
                 assert_eq!(slow_row.model.as_deref(), Some("mock-llm"));
                 assert_eq!(slow_row.tokens_in, Some(42));
                 assert_eq!(slow_row.tokens_out, Some(18));

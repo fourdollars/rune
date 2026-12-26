@@ -31,7 +31,9 @@ globalThis.replayHistory = function replayHistory(messages) {
             const sender = document.createElement('div');
             sender.className = 'sender';
             const nameSpan = document.createElement('span');
-            nameSpan.textContent = (m.is_worker || (m.nickname && m.nickname !== 'ᚱᚢᚾᛖ')) ? m.nickname : 'ᚱ';
+            nameSpan.textContent = m.is_worker
+                ? (m.nickname && m.nickname.startsWith('🖥') ? m.nickname : `🖥 ${m.nickname || 'agent'}`)
+                : ((m.nickname && m.nickname !== 'ᚱᚢᚾᛖ') ? m.nickname : 'ᚱ');
             sender.appendChild(nameSpan);
             // Model in header
             if (m.model) {
