@@ -49,6 +49,9 @@ pub struct ChatRecord {
     /// Archive filename if this record was found in archives (search only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archive_file: Option<String>,
+    /// True when this message was produced by a remote TUI worker (`!name` command).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_worker: bool,
 }
 
 fn default_session_id() -> String {
@@ -142,7 +145,8 @@ fn init_schema(conn: &Connection) -> anyhow::Result<()> {
             tool_calls     INTEGER,
             thinking       TEXT,
             context_tokens INTEGER,
-            duration_ms    INTEGER
+            duration_ms    INTEGER,
+            is_worker      INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_messages_session
             ON messages(note_id, id);
@@ -221,6 +225,7 @@ fn init_schema(conn: &Connection) -> anyhow::Result<()> {
         "ALTER TABLE messages ADD COLUMN thinking TEXT",
         "ALTER TABLE messages ADD COLUMN context_tokens INTEGER",
         "ALTER TABLE messages ADD COLUMN duration_ms INTEGER",
+        "ALTER TABLE messages ADD COLUMN is_worker INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE sessions ADD COLUMN public INTEGER DEFAULT 0",
         "ALTER TABLE sessions ADD COLUMN model_override TEXT",
         "ALTER TABLE sessions ADD COLUMN icon TEXT",
@@ -338,6 +343,77 @@ impl ChatDb {
         context_tokens: Option<i32>,
         duration_ms: Option<u64>,
     ) -> anyhow::Result<i64> {
+        self.insert_session_with_meta_inner(
+            note_id,
+            session_id,
+            role,
+            nickname,
+            content,
+            model,
+            tokens_in,
+            tokens_out,
+            steps,
+            tool_calls,
+            thinking,
+            context_tokens,
+            duration_ms,
+            false,
+        )
+    }
+
+    /// Insert a remote TUI worker message (`is_worker = 1`) with optional metadata.
+    pub fn insert_worker_session_with_meta(
+        &self,
+        note_id: &str,
+        session_id: &str,
+        role: &str,
+        nickname: &str,
+        content: &str,
+        model: Option<&str>,
+        tokens_in: Option<i32>,
+        tokens_out: Option<i32>,
+        steps: Option<i32>,
+        tool_calls: Option<i32>,
+        thinking: Option<&str>,
+        context_tokens: Option<i32>,
+        duration_ms: Option<u64>,
+    ) -> anyhow::Result<i64> {
+        self.insert_session_with_meta_inner(
+            note_id,
+            session_id,
+            role,
+            nickname,
+            content,
+            model,
+            tokens_in,
+            tokens_out,
+            steps,
+            tool_calls,
+            thinking,
+            context_tokens,
+            duration_ms,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_session_with_meta_inner(
+        &self,
+        note_id: &str,
+        session_id: &str,
+        role: &str,
+        nickname: &str,
+        content: &str,
+        model: Option<&str>,
+        tokens_in: Option<i32>,
+        tokens_out: Option<i32>,
+        steps: Option<i32>,
+        tool_calls: Option<i32>,
+        thinking: Option<&str>,
+        context_tokens: Option<i32>,
+        duration_ms: Option<u64>,
+        is_worker: bool,
+    ) -> anyhow::Result<i64> {
         let conn = self.conn.lock().unwrap();
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -349,8 +425,8 @@ impl ChatDb {
             session_id
         };
         conn.execute(
-            "INSERT INTO messages (note_id, session_id, role, nickname, content, created_at, model, tokens_in, tokens_out, steps, tool_calls, thinking, context_tokens, duration_ms)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            "INSERT INTO messages (note_id, session_id, role, nickname, content, created_at, model, tokens_in, tokens_out, steps, tool_calls, thinking, context_tokens, duration_ms, is_worker)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
             params![
                 note_id,
                 s_id,
@@ -365,7 +441,8 @@ impl ChatDb {
                 tool_calls,
                 thinking,
                 context_tokens,
-                duration_ms.map(|d| d as i64)
+                duration_ms.map(|d| d as i64),
+                i32::from(is_worker),
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -429,7 +506,7 @@ impl ChatDb {
             session_id
         };
         let mut stmt = conn.prepare(
-            "SELECT id, note_id, session_id, role, nickname, content, created_at, model, tokens_in, tokens_out, steps, tool_calls, thinking, context_tokens, duration_ms
+            "SELECT id, note_id, session_id, role, nickname, content, created_at, model, tokens_in, tokens_out, steps, tool_calls, thinking, context_tokens, duration_ms, is_worker
              FROM messages
              WHERE note_id = ?1 AND session_id = ?2
              ORDER BY id DESC
@@ -458,6 +535,7 @@ impl ChatDb {
                         .flatten()
                         .map(|v| v as u64),
                     archive_file: None,
+                    is_worker: row.get::<_, i32>(15).unwrap_or(0) != 0,
                 })
             })?
             .filter_map(|r| r.ok())
@@ -690,6 +768,48 @@ impl ChatDb {
                 duration_ms,
             ) {
                 warn!("Failed to persist chat message: {}", e);
+            }
+        })
+        .await
+        .ok();
+    }
+
+    /// Async wrapper for insert_worker_session_with_meta (`is_worker = 1`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_worker_session_with_meta_async(
+        &self,
+        note_id: String,
+        session_id: String,
+        role: String,
+        nickname: String,
+        content: String,
+        model: Option<String>,
+        tokens_in: Option<i32>,
+        tokens_out: Option<i32>,
+        steps: Option<i32>,
+        tool_calls: Option<i32>,
+        thinking: Option<String>,
+        context_tokens: Option<i32>,
+        duration_ms: Option<u64>,
+    ) {
+        let db = self.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = db.insert_worker_session_with_meta(
+                &note_id,
+                &session_id,
+                &role,
+                &nickname,
+                &content,
+                model.as_deref(),
+                tokens_in,
+                tokens_out,
+                steps,
+                tool_calls,
+                thinking.as_deref(),
+                context_tokens,
+                duration_ms,
+            ) {
+                warn!("Failed to persist worker chat message: {}", e);
             }
         })
         .await
@@ -1482,7 +1602,7 @@ impl ChatDb {
         };
         // Load all messages for this session
         let mut stmt = conn.prepare(
-            "SELECT id, note_id, session_id, role, nickname, content, created_at, model, tokens_in, tokens_out, steps, tool_calls, thinking, context_tokens, duration_ms
+            "SELECT id, note_id, session_id, role, nickname, content, created_at, model, tokens_in, tokens_out, steps, tool_calls, thinking, context_tokens, duration_ms, is_worker
              FROM messages WHERE note_id = ?1 AND session_id = ?2 ORDER BY id ASC",
         )?;
         let records: Vec<ChatRecord> = stmt
@@ -1508,6 +1628,7 @@ impl ChatDb {
                         .flatten()
                         .map(|v| v as u64),
                     archive_file: None,
+                    is_worker: row.get::<_, i32>(15).unwrap_or(0) != 0,
                 })
             })?
             .filter_map(|r| r.ok())
@@ -1598,7 +1719,7 @@ impl ChatDb {
         // 2. Search live DB
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, note_id, session_id, role, nickname, content, created_at, model, tokens_in, tokens_out, steps, tool_calls, thinking, context_tokens, duration_ms
+            "SELECT id, note_id, session_id, role, nickname, content, created_at, model, tokens_in, tokens_out, steps, tool_calls, thinking, context_tokens, duration_ms, is_worker
              FROM messages WHERE note_id = ?1 ORDER BY id ASC",
         )?;
         let live: Vec<ChatRecord> = stmt
@@ -1624,6 +1745,7 @@ impl ChatDb {
                         .flatten()
                         .map(|v| v as u64),
                     archive_file: None,
+                    is_worker: row.get::<_, i32>(15).unwrap_or(0) != 0,
                 })
             })?
             .filter_map(|r| r.ok())
@@ -1687,8 +1809,8 @@ impl ChatDb {
 
         for r in &records {
             tx.execute(
-                "INSERT INTO messages (note_id, session_id, role, nickname, content, created_at, model, tokens_in, tokens_out, steps, tool_calls, thinking, context_tokens, duration_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                "INSERT INTO messages (note_id, session_id, role, nickname, content, created_at, model, tokens_in, tokens_out, steps, tool_calls, thinking, context_tokens, duration_ms, is_worker)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     r.note_id,
                     r.session_id,
@@ -1704,6 +1826,7 @@ impl ChatDb {
                     r.thinking,
                     r.context_tokens,
                     r.duration_ms.map(|d| d as i64),
+                    i32::from(r.is_worker),
                 ],
             )?;
         }
@@ -1983,6 +2106,7 @@ mod tests {
             context_tokens: None,
             duration_ms: None,
             archive_file: None,
+            is_worker: false,
         };
         let mut f = std::fs::File::create(&arc_path).unwrap();
         writeln!(f, "{}", serde_json::to_string(&old_rec).unwrap()).unwrap();
@@ -2766,6 +2890,73 @@ mod tests {
         db.delete_chat_session("LineBot", "user:U12345").unwrap();
         let list_final = db.list_chat_sessions_meta("LineBot").unwrap();
         assert!(!list_final.iter().any(|s| s.session_id == "user:U12345"));
+    }
+
+    #[test]
+    fn test_is_worker_column_migration_and_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (
+                    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                    note_id        TEXT    NOT NULL DEFAULT 'default',
+                    session_id     TEXT    NOT NULL DEFAULT 'main',
+                    role           TEXT    NOT NULL,
+                    nickname       TEXT    NOT NULL,
+                    content        TEXT    NOT NULL,
+                    created_at     INTEGER NOT NULL,
+                    model          TEXT,
+                    tokens_in      INTEGER,
+                    tokens_out     INTEGER,
+                    steps          INTEGER,
+                    tool_calls     INTEGER,
+                    thinking       TEXT,
+                    context_tokens INTEGER,
+                    duration_ms    INTEGER
+                );
+                INSERT INTO messages (note_id, session_id, role, nickname, content, created_at)
+                VALUES ('Rune', 'main', 'assistant', 'ᚱᚢᚾᛖ', 'legacy reply', 1000);",
+            )
+            .unwrap();
+        }
+
+        let db = ChatDb::open(&db_path).unwrap();
+        let rows = db.load_recent_session("Rune", "main", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].is_worker);
+        let json = serde_json::to_string(&rows[0]).unwrap();
+        assert!(!json.contains("is_worker"));
+    }
+
+    #[tokio::test]
+    async fn test_insert_worker_session_persists_is_worker_true() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ChatDb::open(&dir.path().join("worker.db")).unwrap();
+        db.insert_worker_session_with_meta_async(
+            "Rune".to_string(),
+            "main".to_string(),
+            "assistant".to_string(),
+            "workbox (TUI)".to_string(),
+            "found 3 errors".to_string(),
+            Some("local-model".to_string()),
+            Some(10),
+            Some(20),
+            Some(1),
+            Some(0),
+            None,
+            Some(1234),
+            Some(500),
+        )
+        .await;
+
+        let rows = db.load_recent_session("Rune", "main", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_worker);
+        assert_eq!(rows[0].nickname, "workbox (TUI)");
+        let json = serde_json::to_string(&rows[0]).unwrap();
+        assert!(json.contains("\"is_worker\":true"));
     }
 }
 

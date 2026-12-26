@@ -3680,6 +3680,7 @@ read(3, "root:x:0:0:...", 4096) = 1234"#;
                     context_tokens: None,
                     duration_ms: None,
                     archive_file: None,
+                    is_worker: false,
                 },
                 ChatRecord {
                     id: 2,
@@ -3698,6 +3699,7 @@ read(3, "root:x:0:0:...", 4096) = 1234"#;
                     context_tokens: None,
                     duration_ms: None,
                     archive_file: None,
+                    is_worker: false,
                 },
             ];
             // Verify filtering: tool_call roles should be excluded
@@ -3730,6 +3732,7 @@ read(3, "root:x:0:0:...", 4096) = 1234"#;
                 context_tokens: None,
                 duration_ms: None,
                 archive_file: None,
+                is_worker: false,
             }
         }
 
