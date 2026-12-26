@@ -58,6 +58,7 @@ pub const HELP_SECTIONS: &[HelpSection] = &[
             ("Ctrl+W / /ws", "Workspace Manager (n/e/d/Enter)"),
             ("Ctrl+F", "Browse markdown files (@note / $EDITOR)"),
             ("Ctrl+R", "Reconnect / re-check rune notes server"),
+            ("Ctrl+Q / /queue", "Remote worker prompt queue (Delete cancels)"),
         ],
     },
     HelpSection {
@@ -108,6 +109,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/model", "Switch LLM model (or open picker)"),
     ("/thinking", "Switch thinking level (or open picker)"),
     ("/policy", "Show sandbox policy summary"),
+    ("/queue", "View/cancel remote worker prompt queue"),
     ("/clear", "Clear chat transcript"),
     ("/help", "Show keybindings help"),
     ("/quit", "Exit Rune TUI"),

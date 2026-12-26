@@ -553,6 +553,7 @@ pub enum Modal {
     Files(FilesModalState),
     ModelPicker(ModelPickerState),
     ThinkingPicker(ThinkingPickerState),
+    WorkerQueue { selected: usize },
     Help(u16),
 }
 
@@ -608,6 +609,21 @@ pub enum AppMsg {
     },
     AgentFinished,
     SystemNotice(String),
+    WorkerStatus {
+        status: WorkerConnStatus,
+        name: Option<String>,
+    },
+    WorkerQueueSync(Vec<QueuedTaskInfo>),
+    WorkerTaskStarted(RemoteTaskInfo),
+    WorkerTaskEnded(String),
+    WorkerNotice(String),
+}
+
+/// Worker cancel request queued by `handle_key` for `WorkerManager` in `run_event_loop`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingWorkerCancel {
+    Active(String),
+    Queued(String),
 }
 
 /// Actions returned from `handle_key` that require terminal/process orchestration.
@@ -655,6 +671,7 @@ pub struct App {
     pub cancel_tx: Option<tokio::sync::watch::Sender<u64>>,
     pub worker_state: WorkerUiState,
     pub pending_worker_reconcile: bool,
+    pub pending_worker_cancels: Vec<PendingWorkerCancel>,
 }
 
 impl App {
@@ -711,6 +728,7 @@ impl App {
             cancel_tx: None,
             worker_state: WorkerUiState::default(),
             pending_worker_reconcile: false,
+            pending_worker_cancels: Vec::new(),
         }
     }
 
@@ -989,6 +1007,7 @@ impl App {
 
         self.local_files = scan_local_files(&ws.work_dir);
         self.workspace = Some(ws.clone());
+        self.pending_worker_reconcile = true;
         match ws.config.backend {
             WorkspaceBackendKind::Local => {
                 let notes_dir = ws
@@ -1384,6 +1403,42 @@ impl App {
             AppMsg::SystemNotice(text) => {
                 self.entries.push(ChatEntry::System(text));
             }
+            AppMsg::WorkerStatus { status, name } => {
+                self.worker_state.status = status;
+                self.worker_state.active_name = name;
+            }
+            AppMsg::WorkerQueueSync(items) => {
+                self.worker_state.queued_tasks = items;
+                if let Modal::WorkerQueue { ref mut selected } = self.modal {
+                    let total = usize::from(self.worker_state.active_task.is_some())
+                        + self.worker_state.queued_tasks.len();
+                    if total == 0 {
+                        *selected = 0;
+                    } else if *selected >= total {
+                        *selected = total - 1;
+                    }
+                }
+            }
+            AppMsg::WorkerTaskStarted(info) => {
+                self.worker_state.status = WorkerConnStatus::Running;
+                self.worker_state.active_task = Some(info);
+            }
+            AppMsg::WorkerTaskEnded(task_id) => {
+                if self
+                    .worker_state
+                    .active_task
+                    .as_ref()
+                    .is_some_and(|t| t.task_id == task_id)
+                {
+                    self.worker_state.active_task = None;
+                }
+                if matches!(self.worker_state.status, WorkerConnStatus::Running) {
+                    self.worker_state.status = WorkerConnStatus::Online;
+                }
+            }
+            AppMsg::WorkerNotice(msg) => {
+                self.entries.push(ChatEntry::System(msg));
+            }
         }
     }
 
@@ -1423,6 +1478,10 @@ impl App {
                 }
                 KeyCode::Char('r') => {
                     self.reconnect();
+                    return UiAction::None;
+                }
+                KeyCode::Char('q') => {
+                    self.modal = Modal::WorkerQueue { selected: 0 };
                     return UiAction::None;
                 }
                 KeyCode::Char('a') => {
@@ -1726,6 +1785,60 @@ impl App {
     fn handle_modal_key(&mut self, key: KeyEvent) -> UiAction {
         let modal = std::mem::replace(&mut self.modal, Modal::None);
         match modal {
+            Modal::WorkerQueue { mut selected } => {
+                let total = usize::from(self.worker_state.active_task.is_some())
+                    + self.worker_state.queued_tasks.len();
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        self.modal = Modal::None;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if total > 0 {
+                            selected = (selected + 1).min(total - 1);
+                        }
+                        self.modal = Modal::WorkerQueue { selected };
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        selected = selected.saturating_sub(1);
+                        self.modal = Modal::WorkerQueue { selected };
+                    }
+                    KeyCode::Delete => {
+                        let has_active = self.worker_state.active_task.is_some();
+                        if has_active && selected == 0 {
+                            if let Some(active) = self.worker_state.active_task.take() {
+                                self.pending_worker_cancels
+                                    .push(PendingWorkerCancel::Active(active.task_id));
+                                self.entries.push(ChatEntry::System(format!(
+                                    "[remote] Cancelling active task from {} ({})...",
+                                    active.caller, active.origin
+                                )));
+                            }
+                        } else {
+                            let q_idx = selected - usize::from(has_active);
+                            if q_idx < self.worker_state.queued_tasks.len() {
+                                let removed = self.worker_state.queued_tasks.remove(q_idx);
+                                self.pending_worker_cancels
+                                    .push(PendingWorkerCancel::Queued(removed.task_id));
+                                self.entries.push(ChatEntry::System(format!(
+                                    "[remote] Cancelled queued task from {} ({}).",
+                                    removed.caller, removed.origin
+                                )));
+                            }
+                        }
+                        let new_total = usize::from(self.worker_state.active_task.is_some())
+                            + self.worker_state.queued_tasks.len();
+                        let clamped = if new_total == 0 {
+                            0
+                        } else {
+                            selected.min(new_total - 1)
+                        };
+                        self.modal = Modal::WorkerQueue { selected: clamped };
+                    }
+                    _ => {
+                        self.modal = Modal::WorkerQueue { selected };
+                    }
+                }
+            }
             Modal::Help(mut scroll) => match key.code {
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter | KeyCode::Char('?') => {}
                 KeyCode::Down | KeyCode::Char('j') => {
@@ -2480,6 +2593,7 @@ impl App {
                     }
                     let _ = self.cmd_tx.send(ActorCmd::ClearHistory);
                 }
+                "/queue" => self.modal = Modal::WorkerQueue { selected: 0 },
                 "/help" => self.modal = Modal::Help(0),
                 "/quit" | "/exit" => {
                     self.should_quit = true;
@@ -3884,5 +3998,75 @@ mod tests {
             Some("updated desc")
         );
         assert!(app.pending_worker_reconcile);
+    }
+
+    #[tokio::test]
+    async fn test_worker_queue_modal_delete_active_and_queued() {
+        let (mut app, _tmp, _cmd_rx, _msg_rx) = make_test_app();
+        app.worker_state.status = WorkerConnStatus::Running;
+        app.worker_state.active_name = Some("workbox".to_string());
+        app.worker_state.active_task = Some(RemoteTaskInfo {
+            task_id: "t-ai".to_string(),
+            session_id: "main".to_string(),
+            caller: "bob".to_string(),
+            origin: "ai_delegate".to_string(),
+            prompt: "ai delegated".to_string(),
+            started_at: std::time::Instant::now(),
+        });
+        app.worker_state.queued_tasks = vec![
+            QueuedTaskInfo {
+                task_id: "t-q1".to_string(),
+                session_id: "main".to_string(),
+                caller: "carol".to_string(),
+                origin: "human".to_string(),
+                prompt_preview: "first queued".to_string(),
+                position: 1,
+            },
+            QueuedTaskInfo {
+                task_id: "t-q2".to_string(),
+                session_id: "s2".to_string(),
+                caller: "alice".to_string(),
+                origin: "human".to_string(),
+                prompt_preview: "second queued".to_string(),
+                position: 2,
+            },
+        ];
+
+        // Ctrl+Q opens WorkerQueue modal
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        assert!(matches!(app.modal, Modal::WorkerQueue { selected: 0 }));
+
+        // Move down to first queued item (index 1) and press Delete
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(
+            app.pending_worker_cancels,
+            vec![PendingWorkerCancel::Queued("t-q1".to_string())]
+        );
+        assert_eq!(app.worker_state.queued_tasks.len(), 1);
+        assert_eq!(app.worker_state.queued_tasks[0].task_id, "t-q2");
+
+        // Move up to active AI task (index 0) and press Delete -> TUI can cancel AI tasks too (Q11)
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(
+            app.pending_worker_cancels,
+            vec![
+                PendingWorkerCancel::Queued("t-q1".to_string()),
+                PendingWorkerCancel::Active("t-ai".to_string()),
+            ]
+        );
+        assert!(app.worker_state.active_task.is_none());
+
+        // Close with Esc, reopen with /queue
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::None));
+        for c in "/queue".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        // First Enter accepts slash autocomplete; second Enter submits `/queue`.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::WorkerQueue { selected: 0 }));
     }
 }

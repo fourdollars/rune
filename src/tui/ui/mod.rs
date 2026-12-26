@@ -53,6 +53,7 @@ pub fn draw(frame: &mut Frame, app: &App) -> u16 {
         Modal::Files(fm) => draw_files_modal(frame, fm, area),
         Modal::ModelPicker(mp) => draw_model_picker_modal(frame, app, mp, area),
         Modal::ThinkingPicker(tp) => draw_thinking_picker_modal(frame, app, tp, area),
+        Modal::WorkerQueue { selected } => draw_worker_queue_modal(frame, app, *selected, area),
         Modal::Help(scroll) => draw_help_modal(frame, *scroll, area),
     }
     max_scroll
@@ -685,8 +686,48 @@ fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
         used += Span::raw(run_text).width();
     }
 
+    if let Some(ref wname) = app.worker_state.active_name {
+        let (w_color, w_state) = match app.worker_state.status {
+            crate::tui::app::WorkerConnStatus::Online => (Color::Green, "idle"),
+            crate::tui::app::WorkerConnStatus::Running => (Color::Yellow, "busy"),
+            crate::tui::app::WorkerConnStatus::Connecting => (Color::Cyan, "..."),
+            crate::tui::app::WorkerConnStatus::Error(_) => (Color::Red, "err"),
+            crate::tui::app::WorkerConnStatus::Offline => (Color::DarkGray, "off"),
+        };
+        let sep_w = if used > 1 { " │ " } else { "" };
+        let label = format!("W:{} ({})", wname, w_state);
+        if used + Span::raw(sep_w).width() + Span::raw(&label).width() <= left_avail {
+            if !sep_w.is_empty() {
+                left_spans.push(Span::styled(sep_w, Style::default().fg(Color::DarkGray)));
+                used += Span::raw(sep_w).width();
+            }
+            left_spans.push(Span::styled(label.clone(), Style::default().fg(w_color)));
+            used += Span::raw(label).width();
+        }
+    }
+
+    // Q10: bottom status bar shows Queue count ONLY when queue_len > 0.
+    let q_len = app.worker_state.queued_tasks.len();
+    if q_len > 0 {
+        let sep_q = if used > 1 { " │ " } else { "" };
+        let q_label = format!("[Ctrl+Q] Queue ({})", q_len);
+        if used + Span::raw(sep_q).width() + Span::raw(&q_label).width() <= left_avail {
+            if !sep_q.is_empty() {
+                left_spans.push(Span::styled(sep_q, Style::default().fg(Color::DarkGray)));
+                used += Span::raw(sep_q).width();
+            }
+            left_spans.push(Span::styled(
+                q_label.clone(),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            used += Span::raw(q_label).width();
+        }
+    }
+
     let compact_hint = "[?] Help";
-    let sep = if app.running { " │ " } else { "" };
+    let sep = if used > 1 { " │ " } else { "" };
     let sep_w = Span::raw(sep).width();
     let full_w = Span::raw(STATUS_HINTS).width();
     let compact_w = Span::raw(compact_hint).width();
@@ -846,6 +887,63 @@ fn visible_text_window(value: &str, cursor_byte: usize, max_width: usize) -> (St
         .map(|(_, _, w)| *w)
         .sum();
     (visible, cursor_col.min(max_width.saturating_sub(1)))
+}
+
+fn draw_worker_queue_modal(frame: &mut Frame, app: &App, selected: usize, area: Rect) {
+    let popup = centered_rect(76, 18, area);
+    frame.render_widget(Clear, popup);
+
+    let mut items: Vec<ListItem> = Vec::new();
+    let mut idx = 0usize;
+    if let Some(ref active) = app.worker_state.active_task {
+        let elapsed = active.started_at.elapsed().as_secs();
+        let preview: String = active.prompt.chars().take(48).collect();
+        let line = format!(
+            "[RUNNING {}s] {} ({}, {}) — {}",
+            elapsed, active.caller, active.origin, active.session_id, preview
+        );
+        let style = if idx == selected {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Yellow)
+        };
+        items.push(ListItem::new(line).style(style));
+        idx += 1;
+    }
+
+    for q in &app.worker_state.queued_tasks {
+        let line = format!(
+            "[#{}] {} ({}, {}) — {}",
+            q.position, q.caller, q.origin, q.session_id, q.prompt_preview
+        );
+        let style = if idx == selected {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        items.push(ListItem::new(line).style(style));
+        idx += 1;
+    }
+
+    if items.is_empty() {
+        items.push(
+            ListItem::new("  No active or queued remote worker tasks.")
+                .style(Style::default().fg(Color::DarkGray)),
+        );
+    }
+
+    let title = format!(
+        " Remote Worker Queue ({} queued) — [↑/↓] Select  [Del] Cancel  [Esc/q] Close ",
+        app.worker_state.queued_tasks.len()
+    );
+    let list = List::new(items).block(Block::default().borders(Borders::ALL).title(title));
+    frame.render_widget(list, popup);
 }
 
 fn draw_workspace_modal(frame: &mut Frame, wm: &WorkspaceModalState, area: Rect) {
@@ -2368,5 +2466,62 @@ mod tests {
         assert_eq!(row_text(&lines), "> ");
         assert_eq!(lines[0].spans[0].style.fg, Some(Color::Cyan));
         assert_eq!((row, col), (0, 2));
+    }
+
+    #[test]
+    fn test_status_bar_hides_queue_count_when_empty_and_shows_when_nonempty() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let tmp = tempfile::tempdir().unwrap();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (msg_tx, _msg_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            tmp.path().to_path_buf(),
+            "test".to_string(),
+            "low".to_string(),
+            "allowlist".to_string(),
+            vec![],
+            cmd_tx,
+            msg_tx,
+        );
+        app.worker_state.active_name = Some("devbox".to_string());
+        app.worker_state.status = crate::tui::app::WorkerConnStatus::Online;
+
+        let render_bottom = |app: &App| -> String {
+            let backend = TestBackend::new(100, 1);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|f| draw_status_bar(f, app, f.area()))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            (0..100)
+                .map(|x| buf[(x, 0)].symbol().to_string())
+                .collect::<String>()
+        };
+
+        let empty_bar = render_bottom(&app);
+        assert!(empty_bar.contains("W:devbox (idle)"));
+        assert!(!empty_bar.contains("Queue"));
+
+        app.worker_state.queued_tasks = vec![
+            crate::tui::app::QueuedTaskInfo {
+                task_id: "t1".to_string(),
+                session_id: "main".to_string(),
+                caller: "alice".to_string(),
+                origin: "human".to_string(),
+                prompt_preview: "p1".to_string(),
+                position: 1,
+            },
+            crate::tui::app::QueuedTaskInfo {
+                task_id: "t2".to_string(),
+                session_id: "main".to_string(),
+                caller: "bob".to_string(),
+                origin: "human".to_string(),
+                prompt_preview: "p2".to_string(),
+                position: 2,
+            },
+        ];
+        let queued_bar = render_bottom(&app);
+        assert!(queued_bar.contains("Queue (2)"));
     }
 }

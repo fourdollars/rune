@@ -3,6 +3,7 @@ pub mod bang_history;
 pub mod history;
 pub mod keymap;
 pub mod ui;
+pub mod worker;
 
 use std::io;
 use std::path::PathBuf;
@@ -480,6 +481,7 @@ async fn run_tui(args: TuiCliArgs) -> Result<(), String> {
     // like file-not-found soft-fail back to the LLM instead of aborting the turn;
     // raw TTY prompts remain disabled because `approval_decision_callback` is registered).
     let provider = init_provider(&cfg);
+    let base_cfg = cfg.clone();
     let mut agent = Agent::new(cfg, provider, true, None);
     let skills: Vec<String> = Vec::new();
 
@@ -632,8 +634,20 @@ async fn run_tui(args: TuiCliArgs) -> Result<(), String> {
     let mut terminal =
         Terminal::new(backend).map_err(|e| format!("failed to initialize terminal: {}", e))?;
 
-    let result = run_event_loop(&mut terminal, &mut app, &mut msg_rx).await;
+    let mut worker_mgr = worker::WorkerManager::new(
+        app.msg_tx.clone(),
+        app.credentials_path.clone(),
+        base_cfg,
+    );
+    worker_mgr.reconcile(
+        app.workspace.as_ref(),
+        &app.active_model,
+        &app.thinking_level,
+    );
 
+    let result = run_event_loop(&mut terminal, &mut app, &mut msg_rx, &mut worker_mgr).await;
+
+    worker_mgr.stop();
     app.persist_history();
     restore_terminal();
     #[cfg(unix)]
@@ -645,10 +659,30 @@ async fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
     msg_rx: &mut mpsc::UnboundedReceiver<AppMsg>,
+    worker_mgr: &mut worker::WorkerManager,
 ) -> Result<(), String> {
     loop {
         while let Ok(msg) = msg_rx.try_recv() {
             app.handle_msg(msg);
+        }
+
+        if app.pending_worker_reconcile {
+            app.pending_worker_reconcile = false;
+            worker_mgr.reconcile(
+                app.workspace.as_ref(),
+                &app.active_model,
+                &app.thinking_level,
+            );
+        }
+
+        if !app.pending_worker_cancels.is_empty() {
+            let cancels = std::mem::take(&mut app.pending_worker_cancels);
+            for c in cancels {
+                match c {
+                    app::PendingWorkerCancel::Active(tid) => worker_mgr.cancel_active(tid),
+                    app::PendingWorkerCancel::Queued(tid) => worker_mgr.cancel_queued(tid),
+                }
+            }
         }
 
         let mut max_scroll = 0u16;

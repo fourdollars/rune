@@ -1,0 +1,952 @@
+//! Remote TUI Worker client (SSE control channel + HTTP POST event reporting + isolated Agent runner).
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures::StreamExt;
+use reqwest::header::{AUTHORIZATION, COOKIE};
+use reqwest::StatusCode;
+use serde::Deserialize;
+use tokio::sync::{mpsc, Mutex};
+use tokio_util::sync::CancellationToken;
+
+use crate::agent::{Agent, AgentEvent, StopReason};
+use crate::cli::init_provider;
+use crate::config::RuneConfig;
+use crate::markdown_store::{NotesAuth, RuneNotesStore};
+use crate::notes_auth::CredentialsStore;
+use crate::tui::app::{AppMsg, QueuedTaskInfo, RemoteTaskInfo, WorkerConnStatus};
+use crate::workspace::{ResolvedWorkspace, WorkerConfig, WorkspaceBackendKind};
+
+pub const TOKEN_BATCH_INTERVAL: Duration = Duration::from_millis(60);
+pub const TOKEN_BATCH_BYTES: usize = 256;
+pub const MAX_BACKOFF_SECS: u64 = 30;
+
+/// Build an isolated remote-task `RuneConfig` forced to `policy.mode = "allowlist"` (Q2).
+/// `work_dir` remains RW through `ToolRegistry::is_path_in_work_dir()` when `write_file` is allowed.
+pub fn build_remote_agent_config(base: &RuneConfig, model: &str, thinking: &str) -> RuneConfig {
+    let mut cfg = base.clone();
+    cfg.model = model.to_string();
+    cfg.thinking = Some(thinking.to_string());
+    cfg.policy.mode = "allowlist".to_string();
+    cfg
+}
+
+/// Format the registration notice listing effective remote allowlist rules and `work_dir` RW reminder.
+pub fn format_registration_notice(worker_name: &str, cfg: &RuneConfig) -> String {
+    let tools = &cfg.policy.allowed_tools;
+    let cmds = &cfg.policy.allowed_commands;
+    if tools.is_empty() && cmds.is_empty() {
+        return format!(
+            "[remote] Worker '{}' online. Policy forced to allowlist — currently Default-Deny (no tools/commands allowed).",
+            worker_name
+        );
+    }
+    let has_write = tools.iter().any(|t| t == "*" || t == "write_file");
+    let rw_note = if has_write {
+        " Note: work_dir is RW by default when write_file is allowed."
+    } else {
+        ""
+    };
+    format!(
+        "[remote] Worker '{}' online (allowlist). allowed_tools=[{}], allowed_commands=[{}].{}",
+        worker_name,
+        tools.join(", "),
+        cmds.join(", "),
+        rw_note
+    )
+}
+
+/// Exponential backoff helper: 1s → 2s → 4s → 8s → 16s → 30s (capped).
+pub fn next_backoff_secs(current: u64) -> u64 {
+    if current == 0 {
+        1
+    } else {
+        current.saturating_mul(2).min(MAX_BACKOFF_SECS)
+    }
+}
+
+/// Whether an HTTP status from `/workers/stream` should stop automatic reconnection.
+pub fn is_terminal_http_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::CONFLICT
+    )
+}
+
+/// Parsed SSE frame (`event` + `data`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SseFrame {
+    pub event: String,
+    pub data: String,
+}
+
+/// Incremental SSE frame parser handling `\r\n`, multi-line `data:`, and comment lines (`:`).
+#[derive(Debug, Default)]
+pub struct SseFrameParser {
+    buf: String,
+    cur_event: Option<String>,
+    cur_data: Vec<String>,
+}
+
+impl SseFrameParser {
+    pub fn push_chunk(&mut self, chunk: &str) -> Vec<SseFrame> {
+        self.buf.push_str(chunk);
+        let mut out = Vec::new();
+        while let Some(pos) = self.buf.find('\n') {
+            let mut line = self.buf[..pos].to_string();
+            self.buf.drain(..=pos);
+            if line.ends_with('\r') {
+                line.pop();
+            }
+            if line.is_empty() {
+                if !self.cur_data.is_empty() {
+                    let event = self
+                        .cur_event
+                        .take()
+                        .unwrap_or_else(|| "message".to_string());
+                    let data = self.cur_data.join("\n");
+                    self.cur_data.clear();
+                    out.push(SseFrame { event, data });
+                } else {
+                    self.cur_event = None;
+                }
+                continue;
+            }
+            if line.starts_with(':') {
+                continue;
+            }
+            if let Some(val) = line.strip_prefix("event:") {
+                self.cur_event = Some(val.trim().to_string());
+            } else if let Some(val) = line.strip_prefix("data:") {
+                let data_part = val.strip_prefix(' ').unwrap_or(val);
+                self.cur_data.push(data_part.to_string());
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WireRegistered {
+    worker_id: String,
+    #[allow(dead_code)]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireQueueItem {
+    task_id: String,
+    session_id: String,
+    caller: String,
+    origin: String,
+    prompt_preview: String,
+    position: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireQueueSync {
+    queued_tasks: Vec<WireQueueItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireTask {
+    task_id: String,
+    session_id: String,
+    caller: String,
+    origin: String,
+    prompt: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireCancel {
+    task_id: String,
+}
+
+/// Minimal RFC 3986 percent-encoder for query parameters (handles UTF-8 CJK safely).
+pub fn pct_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+fn apply_auth(req: reqwest::RequestBuilder, auth: &NotesAuth) -> reqwest::RequestBuilder {
+    match auth {
+        NotesAuth::None => req,
+        NotesAuth::Bearer(tok) => req.header(AUTHORIZATION, format!("Bearer {}", tok)),
+        NotesAuth::Cookie(sid) => req.header(COOKIE, format!("rune_sid={}", sid)),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveKey {
+    server_url: String,
+    notebook: String,
+    worker: WorkerConfig,
+}
+
+/// Owns the background SSE worker connection and active task cancellation handle.
+pub struct WorkerManager {
+    active_key: Option<ActiveKey>,
+    conn_cancel: Option<CancellationToken>,
+    events_url: Arc<Mutex<Option<String>>>,
+    auth: Arc<Mutex<NotesAuth>>,
+    active_task_cancel: Arc<Mutex<Option<(String, CancellationToken)>>>,
+    msg_tx: mpsc::UnboundedSender<AppMsg>,
+    credentials_path: std::path::PathBuf,
+    base_config: RuneConfig,
+    http: reqwest::Client,
+}
+
+impl WorkerManager {
+    pub fn new(
+        msg_tx: mpsc::UnboundedSender<AppMsg>,
+        credentials_path: std::path::PathBuf,
+        base_config: RuneConfig,
+    ) -> Self {
+        Self {
+            active_key: None,
+            conn_cancel: None,
+            events_url: Arc::new(Mutex::new(None)),
+            auth: Arc::new(Mutex::new(NotesAuth::None)),
+            active_task_cancel: Arc::new(Mutex::new(None)),
+            msg_tx,
+            credentials_path,
+            base_config,
+            http: reqwest::Client::new(),
+        }
+    }
+
+    /// Reconcile the background worker connection against the active workspace.
+    pub fn reconcile(&mut self, workspace: Option<&ResolvedWorkspace>, model: &str, thinking: &str) {
+        let next_key = workspace.and_then(|ws| {
+            if ws.config.backend != WorkspaceBackendKind::Notes {
+                return None;
+            }
+            let notes = ws.config.notes.as_ref()?;
+            let worker = ws.config.worker.as_ref()?;
+            if !worker.enabled {
+                return None;
+            }
+            Some(ActiveKey {
+                server_url: notes.url.trim_end_matches('/').to_string(),
+                notebook: notes.notebook.clone(),
+                worker: worker.clone(),
+            })
+        });
+
+        if self.active_key == next_key {
+            return;
+        }
+
+        self.stop();
+
+        let (Some(key), Some(ws)) = (next_key, workspace) else {
+            return;
+        };
+
+        let auth = CredentialsStore::load(&self.credentials_path)
+            .map(|c| c.notes_auth_for(&key.server_url))
+            .unwrap_or(NotesAuth::None);
+
+        let conn_cancel = CancellationToken::new();
+        self.active_key = Some(key.clone());
+        self.conn_cancel = Some(conn_cancel.clone());
+        let events_url_slot = Arc::clone(&self.events_url);
+        let auth_slot = Arc::clone(&self.auth);
+        let active_task_cancel = Arc::clone(&self.active_task_cancel);
+        let msg_tx = self.msg_tx.clone();
+        let http = self.http.clone();
+        let base_config = self.base_config.clone();
+        let work_dir = ws.work_dir.clone();
+        let model = model.to_string();
+        let thinking = thinking.to_string();
+        let ws_name = ws.config.name.clone();
+
+        tokio::spawn(async move {
+            *auth_slot.lock().await = auth.clone();
+            let mut backoff = 1u64;
+
+            loop {
+                if conn_cancel.is_cancelled() {
+                    break;
+                }
+                let _ = msg_tx.send(AppMsg::WorkerStatus {
+                    status: WorkerConnStatus::Connecting,
+                    name: Some(key.worker.name.clone()),
+                });
+
+                let mut url = format!(
+                    "{}/api/notes/{}/workers/stream?name={}&allow_others={}&allow_ai={}&workspace={}",
+                    key.server_url,
+                    pct_encode(&key.notebook),
+                    pct_encode(&key.worker.name),
+                    key.worker.allow_others,
+                    key.worker.allow_ai,
+                    pct_encode(&ws_name),
+                );
+                if let Some(ref desc) = key.worker.description {
+                    if !desc.trim().is_empty() {
+                        url.push_str("&description=");
+                        url.push_str(&pct_encode(desc));
+                    }
+                }
+
+                let req = apply_auth(http.get(&url), &auth);
+                let resp = tokio::select! {
+                    _ = conn_cancel.cancelled() => break,
+                    r = req.send() => r,
+                };
+
+                let resp = match resp {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = msg_tx.send(AppMsg::WorkerStatus {
+                            status: WorkerConnStatus::Error(e.to_string()),
+                            name: Some(key.worker.name.clone()),
+                        });
+                        tokio::select! {
+                            _ = conn_cancel.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
+                        }
+                        backoff = next_backoff_secs(backoff);
+                        continue;
+                    }
+                };
+
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    let notice = match status {
+                        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                            format!(
+                                "[remote] Auth failed ({}): run `rune tui login --notes-url {}`",
+                                status.as_u16(),
+                                key.server_url
+                            )
+                        }
+                        StatusCode::CONFLICT => format!(
+                            "[remote] Worker name '{}' is already registered by another user; rename it in workspace settings.",
+                            key.worker.name
+                        ),
+                        _ => format!("[remote] Worker stream failed ({}): {}", status.as_u16(), body),
+                    };
+                    let _ = msg_tx.send(AppMsg::WorkerNotice(notice));
+                    let _ = msg_tx.send(AppMsg::WorkerStatus {
+                        status: WorkerConnStatus::Error(format!("HTTP {}", status.as_u16())),
+                        name: Some(key.worker.name.clone()),
+                    });
+                    if is_terminal_http_status(status) {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = conn_cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
+                    }
+                    backoff = next_backoff_secs(backoff);
+                    continue;
+                }
+
+                backoff = 1;
+                let mut stream = resp.bytes_stream();
+                let mut parser = SseFrameParser::default();
+                let mut worker_id: Option<String> = None;
+                let mut replaced = false;
+
+                loop {
+                    let next = tokio::select! {
+                        _ = conn_cancel.cancelled() => {
+                            if let Some((_, ttok)) = active_task_cancel.lock().await.take() {
+                                ttok.cancel();
+                            }
+                            break;
+                        }
+                        item = stream.next() => item,
+                    };
+                    let Some(item) = next else {
+                        break;
+                    };
+                    let Ok(bytes) = item else {
+                        break;
+                    };
+                    let text = String::from_utf8_lossy(&bytes);
+                    for frame in parser.push_chunk(&text) {
+                        match frame.event.as_str() {
+                            "worker_registered" => {
+                                if let Ok(reg) = serde_json::from_str::<WireRegistered>(&frame.data) {
+                                    let ev_url = format!(
+                                        "{}/api/notes/{}/workers/{}/events",
+                                        key.server_url,
+                                        pct_encode(&key.notebook),
+                                        pct_encode(&reg.worker_id),
+                                    );
+                                    *events_url_slot.lock().await = Some(ev_url);
+                                    worker_id = Some(reg.worker_id);
+                                    let _ = msg_tx.send(AppMsg::WorkerStatus {
+                                        status: WorkerConnStatus::Online,
+                                        name: Some(key.worker.name.clone()),
+                                    });
+                                    let remote_cfg =
+                                        build_remote_agent_config(&base_config, &model, &thinking);
+                                    let _ = msg_tx.send(AppMsg::WorkerNotice(
+                                        format_registration_notice(&key.worker.name, &remote_cfg),
+                                    ));
+                                }
+                            }
+                            "worker_queue_sync" => {
+                                if let Ok(sync) = serde_json::from_str::<WireQueueSync>(&frame.data) {
+                                    let items = sync
+                                        .queued_tasks
+                                        .into_iter()
+                                        .map(|q| QueuedTaskInfo {
+                                            task_id: q.task_id,
+                                            session_id: q.session_id,
+                                            caller: q.caller,
+                                            origin: q.origin,
+                                            prompt_preview: q.prompt_preview,
+                                            position: q.position,
+                                        })
+                                        .collect();
+                                    let _ = msg_tx.send(AppMsg::WorkerQueueSync(items));
+                                }
+                            }
+                            "worker_replaced" => {
+                                replaced = true;
+                                let _ = msg_tx.send(AppMsg::WorkerNotice(format!(
+                                    "[remote] Worker '{}' was replaced by another connection with the same account; auto-reconnect stopped.",
+                                    key.worker.name
+                                )));
+                                let _ = msg_tx.send(AppMsg::WorkerStatus {
+                                    status: WorkerConnStatus::Offline,
+                                    name: None,
+                                });
+                                break;
+                            }
+                            "worker_cancel" => {
+                                if let Ok(c) = serde_json::from_str::<WireCancel>(&frame.data) {
+                                    let mut guard = active_task_cancel.lock().await;
+                                    if guard.as_ref().is_some_and(|(id, _)| id == &c.task_id) {
+                                        if let Some((_, tok)) = guard.take() {
+                                            tok.cancel();
+                                        }
+                                    }
+                                }
+                            }
+                            "worker_task" => {
+                                if let Ok(task) = serde_json::from_str::<WireTask>(&frame.data) {
+                                    if let Some(ref wid) = worker_id {
+                                        let ev_url = format!(
+                                            "{}/api/notes/{}/workers/{}/events",
+                                            key.server_url,
+                                            pct_encode(&key.notebook),
+                                            pct_encode(wid),
+                                        );
+                                        if active_task_cancel.lock().await.is_some() {
+                                            let _ = post_worker_event(
+                                                &http,
+                                                &ev_url,
+                                                &auth,
+                                                serde_json::json!({
+                                                    "type": "error",
+                                                    "task_id": task.task_id,
+                                                    "message": "Worker busy"
+                                                }),
+                                            )
+                                            .await;
+                                            continue;
+                                        }
+                                        let task_tok = CancellationToken::new();
+                                        *active_task_cancel.lock().await =
+                                            Some((task.task_id.clone(), task_tok.clone()));
+
+                                        let http_t = http.clone();
+                                        let auth_t = auth.clone();
+                                        let msg_tx_t = msg_tx.clone();
+                                        let active_slot_t = Arc::clone(&active_task_cancel);
+                                        let base_cfg_t = base_config.clone();
+                                        let model_t = model.clone();
+                                        let thinking_t = thinking.clone();
+                                        let work_dir_t = work_dir.clone();
+                                        let server_url_t = key.server_url.clone();
+                                        let notebook_t = key.notebook.clone();
+                                        let wname_t = key.worker.name.clone();
+
+                                        tokio::spawn(async move {
+                                            run_remote_task(
+                                                http_t,
+                                                ev_url,
+                                                auth_t,
+                                                msg_tx_t,
+                                                active_slot_t,
+                                                task_tok,
+                                                base_cfg_t,
+                                                model_t,
+                                                thinking_t,
+                                                work_dir_t,
+                                                server_url_t,
+                                                notebook_t,
+                                                wname_t,
+                                                task,
+                                            )
+                                            .await;
+                                        });
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if replaced {
+                        break;
+                    }
+                }
+
+                *events_url_slot.lock().await = None;
+                if replaced || conn_cancel.is_cancelled() {
+                    break;
+                }
+                let _ = msg_tx.send(AppMsg::WorkerStatus {
+                    status: WorkerConnStatus::Offline,
+                    name: Some(key.worker.name.clone()),
+                });
+                tokio::select! {
+                    _ = conn_cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
+                }
+                backoff = next_backoff_secs(backoff);
+            }
+        });
+    }
+
+    /// Cancel an active remote task from the TUI Queue panel (own, others', or AI — Q11).
+    pub fn cancel_active(&self, task_id: String) {
+        let active_slot = Arc::clone(&self.active_task_cancel);
+        let events_url = Arc::clone(&self.events_url);
+        let auth = Arc::clone(&self.auth);
+        let http = self.http.clone();
+        tokio::spawn(async move {
+            {
+                let mut guard = active_slot.lock().await;
+                if guard.as_ref().is_some_and(|(id, _)| id == &task_id) {
+                    if let Some((_, tok)) = guard.take() {
+                        tok.cancel();
+                    }
+                }
+            }
+            if let Some(url) = events_url.lock().await.clone() {
+                let auth_val = auth.lock().await.clone();
+                let _ = post_worker_event(
+                    &http,
+                    &url,
+                    &auth_val,
+                    serde_json::json!({
+                        "type": "task_cancelled",
+                        "task_id": task_id
+                    }),
+                )
+                .await;
+            }
+        });
+    }
+
+    /// Cancel a queued remote task from the TUI Queue panel (`Delete` key — Q3, Q11).
+    pub fn cancel_queued(&self, task_id: String) {
+        let events_url = Arc::clone(&self.events_url);
+        let auth = Arc::clone(&self.auth);
+        let http = self.http.clone();
+        tokio::spawn(async move {
+            if let Some(url) = events_url.lock().await.clone() {
+                let auth_val = auth.lock().await.clone();
+                let _ = post_worker_event(
+                    &http,
+                    &url,
+                    &auth_val,
+                    serde_json::json!({
+                        "type": "queue_cancelled",
+                        "task_id": task_id
+                    }),
+                )
+                .await;
+            }
+        });
+    }
+
+    /// Stop the current SSE connection and cancel any active task.
+    pub fn stop(&mut self) {
+        if let Some(tok) = self.conn_cancel.take() {
+            tok.cancel();
+        }
+        self.active_key = None;
+        let _ = self.msg_tx.send(AppMsg::WorkerQueueSync(Vec::new()));
+        let _ = self.msg_tx.send(AppMsg::WorkerStatus {
+            status: WorkerConnStatus::Offline,
+            name: None,
+        });
+    }
+}
+
+async fn post_worker_event(
+    http: &reqwest::Client,
+    events_url: &str,
+    auth: &NotesAuth,
+    payload: serde_json::Value,
+) -> Result<(), String> {
+    let req = apply_auth(http.post(events_url).json(&payload), auth);
+    req.send()
+        .await
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_remote_task(
+    http: reqwest::Client,
+    events_url: String,
+    auth: NotesAuth,
+    msg_tx: mpsc::UnboundedSender<AppMsg>,
+    active_slot: Arc<Mutex<Option<(String, CancellationToken)>>>,
+    task_tok: CancellationToken,
+    base_config: RuneConfig,
+    model: String,
+    thinking: String,
+    work_dir: std::path::PathBuf,
+    server_url: String,
+    notebook: String,
+    worker_name: String,
+    task: WireTask,
+) {
+    let started = Instant::now();
+    let is_ai_delegate = task.origin == "ai_delegate";
+    let prefix = if is_ai_delegate {
+        format!("[remote:ai] {}'s AI → !{}: {}", task.caller, worker_name, task.prompt)
+    } else {
+        format!("[remote] {} → !{}: {}", task.caller, worker_name, task.prompt)
+    };
+    let _ = msg_tx.send(AppMsg::WorkerTaskStarted(RemoteTaskInfo {
+        task_id: task.task_id.clone(),
+        session_id: task.session_id.clone(),
+        caller: task.caller.clone(),
+        origin: task.origin.clone(),
+        prompt: task.prompt.clone(),
+        started_at: started,
+    }));
+    let _ = msg_tx.send(AppMsg::WorkerNotice(prefix));
+
+    let remote_cfg = build_remote_agent_config(&base_config, &model, &thinking);
+    let provider = init_provider(&remote_cfg);
+    let mut agent = Agent::new(remote_cfg, provider, true, None);
+    agent.set_work_dir(Some(work_dir));
+    if let Ok(store) = RuneNotesStore::new(&server_url, &notebook, auth.clone()) {
+        agent.set_markdown_workspace(Arc::new(store));
+    }
+    agent.approval_decision_callback = None;
+    agent.approval_callback = None;
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<(bool, String)>();
+    if !is_ai_delegate {
+        // Human task: stream tokens batched every 60ms / 256 bytes.
+        let tok_tx = ev_tx.clone();
+        agent.token_callback = Some(Arc::new(move |tok: &str| {
+            let _ = tok_tx.send((true, tok.to_string()));
+        }));
+    }
+    let http_tool = http.clone();
+    let url_tool = events_url.clone();
+    let auth_tool = auth.clone();
+    let tid_tool = task.task_id.clone();
+    agent.event_callback = Some(Arc::new(move |ev: AgentEvent| {
+        if let AgentEvent::ToolStart { name, .. } = ev {
+            let http_c = http_tool.clone();
+            let url_c = url_tool.clone();
+            let auth_c = auth_tool.clone();
+            let tid_c = tid_tool.clone();
+            let _ = ev_tx.send((false, String::new()));
+            tokio::spawn(async move {
+                let _ = post_worker_event(
+                    &http_c,
+                    &url_c,
+                    &auth_c,
+                    serde_json::json!({
+                        "type": "tool_status",
+                        "task_id": tid_c,
+                        "tool": name,
+                        "state": "start"
+                    }),
+                )
+                .await;
+            });
+        }
+    }));
+
+    // Batching uploader task (flushes on 60ms tick, >= 256 bytes, or tool boundary signal).
+    let http_up = http.clone();
+    let url_up = events_url.clone();
+    let auth_up = auth.clone();
+    let tid_up = task.task_id.clone();
+    let uploader = tokio::spawn(async move {
+        let mut buf = String::new();
+        let mut tick = tokio::time::interval(TOKEN_BATCH_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                msg = ev_rx.recv() => {
+                    match msg {
+                        Some((true, chunk)) => {
+                            buf.push_str(&chunk);
+                            if buf.len() >= TOKEN_BATCH_BYTES {
+                                let payload = std::mem::take(&mut buf);
+                                let _ = post_worker_event(
+                                    &http_up,
+                                    &url_up,
+                                    &auth_up,
+                                    serde_json::json!({
+                                        "type": "token",
+                                        "task_id": tid_up,
+                                        "content": payload
+                                    }),
+                                ).await;
+                            }
+                        }
+                        Some((false, _)) => {
+                            if !buf.is_empty() {
+                                let payload = std::mem::take(&mut buf);
+                                let _ = post_worker_event(
+                                    &http_up,
+                                    &url_up,
+                                    &auth_up,
+                                    serde_json::json!({
+                                        "type": "token",
+                                        "task_id": tid_up,
+                                        "content": payload
+                                    }),
+                                ).await;
+                            }
+                        }
+                        None => {
+                            if !buf.is_empty() {
+                                let payload = std::mem::take(&mut buf);
+                                let _ = post_worker_event(
+                                    &http_up,
+                                    &url_up,
+                                    &auth_up,
+                                    serde_json::json!({
+                                        "type": "token",
+                                        "task_id": tid_up,
+                                        "content": payload
+                                    }),
+                                ).await;
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ = tick.tick() => {
+                    if !buf.is_empty() {
+                        let payload = std::mem::take(&mut buf);
+                        let _ = post_worker_event(
+                            &http_up,
+                            &url_up,
+                            &auth_up,
+                            serde_json::json!({
+                                "type": "token",
+                                "task_id": tid_up,
+                                "content": payload
+                            }),
+                        ).await;
+                    }
+                }
+            }
+        }
+    });
+
+    let outcome = tokio::select! {
+        stop = agent.run(&task.prompt) => Some(stop),
+        _ = task_tok.cancelled() => None,
+    };
+
+    // Drop callbacks so uploader drains and exits before Meta/Done are sent.
+    agent.token_callback = None;
+    agent.event_callback = None;
+    let _ = uploader.await;
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let elapsed_s = elapsed_ms as f64 / 1000.0;
+    let tag = if is_ai_delegate {
+        "[remote:ai]"
+    } else {
+        "[remote]"
+    };
+
+    match outcome {
+        None => {
+            let _ = msg_tx.send(AppMsg::WorkerNotice(format!("{} cancelled", tag)));
+        }
+        Some(stop) => {
+            if !is_ai_delegate {
+                let _ = post_worker_event(
+                    &http,
+                    &events_url,
+                    &auth,
+                    serde_json::json!({
+                        "type": "meta",
+                        "task_id": task.task_id,
+                        "model": agent.config.model,
+                        "thinking": agent.config.thinking,
+                        "tokens_in": agent.tokens_in,
+                        "tokens_out": agent.tokens_out,
+                        "context_tokens": agent.context_tokens(),
+                        "context_window": agent.config.context_window,
+                        "steps": agent.step_count(),
+                        "tool_calls": agent.tool_call_count(),
+                        "duration_ms": elapsed_ms
+                    }),
+                )
+                .await;
+            }
+            match stop {
+                StopReason::FinalAnswer(ans) => {
+                    let _ = post_worker_event(
+                        &http,
+                        &events_url,
+                        &auth,
+                        serde_json::json!({
+                            "type": "done",
+                            "task_id": task.task_id,
+                            "final_text": ans
+                        }),
+                    )
+                    .await;
+                    let _ = msg_tx.send(AppMsg::WorkerNotice(format!(
+                        "{} done ({:.1}s)",
+                        tag, elapsed_s
+                    )));
+                }
+                StopReason::Error(err) => {
+                    let _ = post_worker_event(
+                        &http,
+                        &events_url,
+                        &auth,
+                        serde_json::json!({
+                            "type": "error",
+                            "task_id": task.task_id,
+                            "message": err
+                        }),
+                    )
+                    .await;
+                    let _ = msg_tx.send(AppMsg::WorkerNotice(format!("{} error: {}", tag, err)));
+                }
+                other => {
+                    let msg = format!("{:?}", other);
+                    let _ = post_worker_event(
+                        &http,
+                        &events_url,
+                        &auth,
+                        serde_json::json!({
+                            "type": "error",
+                            "task_id": task.task_id,
+                            "message": msg
+                        }),
+                    )
+                    .await;
+                    let _ = msg_tx.send(AppMsg::WorkerNotice(format!("{} stopped: {}", tag, msg)));
+                }
+            }
+        }
+    }
+
+    {
+        let mut guard = active_slot.lock().await;
+        if guard.as_ref().is_some_and(|(id, _)| id == &task.task_id) {
+            guard.take();
+        }
+    }
+    let _ = msg_tx.send(AppMsg::WorkerTaskEnded(task.task_id));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_remote_agent_config_forces_allowlist() {
+        let mut base = RuneConfig::default();
+        base.policy.mode = "confirm".to_string();
+        let r1 = build_remote_agent_config(&base, "m1", "high");
+        assert_eq!(r1.policy.mode, "allowlist");
+        assert_eq!(r1.model, "m1");
+        assert_eq!(r1.thinking.as_deref(), Some("high"));
+
+        base.policy.mode = "unrestricted".to_string();
+        let r2 = build_remote_agent_config(&base, "m2", "off");
+        assert_eq!(r2.policy.mode, "allowlist");
+    }
+
+    #[test]
+    fn test_sse_frame_parser_worker_events() {
+        let mut parser = SseFrameParser::default();
+        assert!(parser.push_chunk(": keep-alive\n\n").is_empty());
+
+        let frames1 = parser.push_chunk("event: worker_registered\r\ndata: {\"worker_id\":\"abc\"");
+        assert!(frames1.is_empty());
+        let frames2 = parser.push_chunk(",\"name\":\"dev\"}\r\n\r\n");
+        assert_eq!(frames2.len(), 1);
+        assert_eq!(frames2[0].event, "worker_registered");
+        assert_eq!(frames2[0].data, r#"{"worker_id":"abc","name":"dev"}"#);
+
+        let frames3 = parser.push_chunk(
+            "event: worker_replaced\ndata: {\"type\":\"worker_replaced\"}\n\n\
+             event: worker_cancel\ndata: {\"task_id\":\"t1\"}\n\n",
+        );
+        assert_eq!(frames3.len(), 2);
+        assert_eq!(frames3[0].event, "worker_replaced");
+        assert_eq!(frames3[1].event, "worker_cancel");
+    }
+
+    #[test]
+    fn test_backoff_and_terminal_statuses() {
+        let mut b = 1;
+        let seq: Vec<u64> = (0..7)
+            .map(|_| {
+                let cur = b;
+                b = next_backoff_secs(b);
+                cur
+            })
+            .collect();
+        assert_eq!(seq, vec![1, 2, 4, 8, 16, 30, 30]);
+
+        assert!(is_terminal_http_status(StatusCode::UNAUTHORIZED));
+        assert!(is_terminal_http_status(StatusCode::FORBIDDEN));
+        assert!(is_terminal_http_status(StatusCode::CONFLICT));
+        assert!(!is_terminal_http_status(StatusCode::BAD_GATEWAY));
+        assert!(!is_terminal_http_status(StatusCode::INTERNAL_SERVER_ERROR));
+    }
+
+    #[test]
+    fn test_registration_notice_warns_default_deny_and_rw_work_dir() {
+        let cfg_empty = RuneConfig::default();
+        let n1 = format_registration_notice("devbox", &cfg_empty);
+        assert!(n1.contains("Default-Deny"));
+
+        let mut cfg_rw = RuneConfig::default();
+        cfg_rw.policy.allowed_tools = vec!["read_file".to_string(), "write_file".to_string()];
+        let n2 = format_registration_notice("devbox", &cfg_rw);
+        assert!(n2.contains("work_dir is RW by default"));
+    }
+
+    #[test]
+    fn test_pct_encode_unicode() {
+        assert_eq!(pct_encode("Ops/Log 測試"), "Ops%2FLog%20%E6%B8%AC%E8%A9%A6");
+    }
+}
