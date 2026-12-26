@@ -31,7 +31,7 @@ globalThis.replayHistory = function replayHistory(messages) {
             const sender = document.createElement('div');
             sender.className = 'sender';
             const nameSpan = document.createElement('span');
-            nameSpan.textContent = 'ᚱ';
+            nameSpan.textContent = (m.is_worker || (m.nickname && m.nickname !== 'ᚱᚢᚾᛖ')) ? m.nickname : 'ᚱ';
             sender.appendChild(nameSpan);
             // Model in header
             if (m.model) {
@@ -73,9 +73,9 @@ globalThis.replayHistory = function replayHistory(messages) {
     addSystemMessage('── current ──');
     chatMessages.scrollTop = chatMessages.scrollHeight;
 
-    // Restore context overlay from the last assistant message that has context_tokens
+    // Restore context overlay from the last non-worker assistant message that has context_tokens (Q1)
     const lastWithCtx = [...messages].reverse().find(
-        m => m.role === 'assistant' && m.context_tokens != null && m.model
+        m => m.role === 'assistant' && !m.is_worker && m.context_tokens != null && m.model
     );
     if (lastWithCtx) {
         const modelEntry = availableModels.find(m => m.id === lastWithCtx.model);
@@ -173,3 +173,79 @@ function closeOnlineUsers() {
     }
 }
 globalThis.closeOnlineUsers = closeOnlineUsers;
+
+function updateOnlineWorkers(workers) {
+    const list = Array.isArray(workers) ? workers : [];
+    globalThis.onlineWorkers = list;
+    const wrapper = document.getElementById('online-workers-wrapper');
+    const guest = typeof isGuest !== 'undefined' && isGuest;
+    if (wrapper) {
+        wrapper.classList.toggle('hidden', guest || list.length === 0);
+    }
+    const countEl = document.getElementById('online-workers-count');
+    if (countEl) countEl.textContent = String(list.length);
+    const popoverCount = document.getElementById('online-workers-popover-count');
+    if (popoverCount) popoverCount.textContent = String(list.length);
+
+    const ul = document.getElementById('online-workers-list');
+    if (!ul) return;
+    ul.replaceChildren();
+    if (list.length === 0) {
+        const li = document.createElement('li');
+        li.className = 'online-user-empty';
+        li.textContent = 'No workers online';
+        ul.appendChild(li);
+        return;
+    }
+    list.forEach(w => {
+        const li = document.createElement('li');
+        li.className = 'online-user-item';
+        const header = document.createElement('div');
+        const vis = w.allow_others ? 'shared' : 'only you';
+        const q = w.queue_len > 0 ? ` · +${w.queue_len} queued` : '';
+        header.textContent = `${w.name} (${w.workspace}) · ${w.status}${q} · ${vis}`;
+        li.appendChild(header);
+        if (w.description) {
+            const desc = document.createElement('div');
+            desc.style.cssText = 'font-size:11px;opacity:0.75;';
+            desc.textContent = w.description;
+            li.appendChild(desc);
+        }
+        if (Array.isArray(w.my_queued_items) && w.my_queued_items.length > 0) {
+            w.my_queued_items.forEach(item => {
+                const qRow = document.createElement('div');
+                qRow.style.cssText = 'display:flex;justify-content:space-between;align-items:center;font-size:11px;margin-top:4px;gap:6px;';
+                const qText = document.createElement('span');
+                qText.textContent = `#${item.position} ${item.prompt_preview}`;
+                const cancelBtn = document.createElement('button');
+                cancelBtn.type = 'button';
+                cancelBtn.textContent = 'Cancel';
+                cancelBtn.style.cssText = 'font-size:11px;padding:1px 6px;cursor:pointer;';
+                cancelBtn.addEventListener('click', async () => {
+                    if (!currentNoteId) return;
+                    const res = await fetch(
+                        `/api/notes/${encodeURIComponent(currentNoteId)}/workers/${encodeURIComponent(w.name)}/queue/${encodeURIComponent(item.task_id)}`,
+                        { method: 'DELETE', credentials: 'same-origin' }
+                    );
+                    if (!res.ok) {
+                        const err = await res.json().catch(() => ({}));
+                        addSystemMessage(err.error || 'Failed to cancel queued task');
+                    }
+                });
+                qRow.append(qText, cancelBtn);
+                li.appendChild(qRow);
+            });
+        }
+        ul.appendChild(li);
+    });
+}
+globalThis.updateOnlineWorkers = updateOnlineWorkers;
+
+function toggleOnlineWorkers() {
+    const popover = document.getElementById('online-workers-popover');
+    if (!popover) return;
+    const isHidden = popover.classList.toggle('hidden');
+    const btn = document.getElementById('btn-online-workers');
+    if (btn) btn.setAttribute('aria-expanded', String(!isHidden));
+}
+globalThis.toggleOnlineWorkers = toggleOnlineWorkers;

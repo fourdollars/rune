@@ -849,7 +849,10 @@ description = "Prod log viewer"
     #[test]
     fn test_validate_worker_name_rules() {
         assert_eq!(validate_worker_name("workbox").unwrap(), "workbox");
-        assert_eq!(validate_worker_name("  dev.box_1-a  ").unwrap(), "dev.box_1-a");
+        assert_eq!(
+            validate_worker_name("  dev.box_1-a  ").unwrap(),
+            "dev.box_1-a"
+        );
         assert!(validate_worker_name(&"a".repeat(32)).is_ok());
 
         assert!(validate_worker_name("").is_err());

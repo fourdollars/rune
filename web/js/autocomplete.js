@@ -31,6 +31,17 @@ function detectTrigger(input) {
     const cursor = input.selectionStart;
     const text = input.value.slice(0, cursor);
 
+    // Line-start `!` triggers online TUI worker autocomplete (avoids mid-sentence `!`).
+    const bangMatch = /^!([a-zA-Z0-9._-]*)$/.exec(text);
+    if (bangMatch) {
+        return {
+            trigger: '!',
+            query: bangMatch[1],
+            start: 0,
+            end: cursor,
+        };
+    }
+
     // Look backwards from cursor to find a trigger (+ or @)
     // Must be preceded by start of string, newline, or whitespace
     const match = /(?:^|\s)([+@])([a-zA-Z0-9_\-\.]*)$/.exec(text);
@@ -66,7 +77,22 @@ export function updateAutocomplete(inputEl = null, autocompleteEl = null) {
     activeRange = range;
     const queryLower = range.query.toLowerCase();
 
-    if (activeTrigger === '+') {
+    if (activeTrigger === '!') {
+        const workers = Array.isArray(globalThis.onlineWorkers) ? globalThis.onlineWorkers : [];
+        filteredItems = workers
+            .filter(w => (w.name || '').toLowerCase().includes(queryLower))
+            .map(w => {
+                const parts = [w.workspace, w.status];
+                if (w.queue_len > 0) parts.push(`+${w.queue_len} queued`);
+                if (w.description) parts.push(w.description);
+                return {
+                    type: 'worker',
+                    name: w.name,
+                    description: parts.filter(Boolean).join(' · '),
+                    insertText: `!${w.name} `,
+                };
+            });
+    } else if (activeTrigger === '+') {
         filteredItems = cachedSkills
             .filter(s => (s.name || '').toLowerCase().includes(queryLower))
             .map(s => ({
@@ -116,7 +142,7 @@ function renderAutocomplete() {
 
         const prefix = document.createElement('span');
         prefix.className = 'chat-autocomplete-prefix';
-        prefix.textContent = item.type === 'skill' ? '+' : '@';
+        prefix.textContent = item.type === 'worker' ? '!' : (item.type === 'skill' ? '+' : '@');
         row.appendChild(prefix);
 
         const name = document.createElement('span');

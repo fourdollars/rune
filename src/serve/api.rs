@@ -1677,11 +1677,11 @@ pub async fn worker_stream_handler(
         Ok(n) => n,
         Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
     };
-    let description = match crate::workspace::validate_worker_description(query.description.as_deref())
-    {
-        Ok(d) => d,
-        Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
-    };
+    let description =
+        match crate::workspace::validate_worker_description(query.description.as_deref()) {
+            Ok(d) => d,
+            Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+        };
     let workspace = query
         .workspace
         .as_deref()
@@ -1724,10 +1724,7 @@ pub async fn worker_stream_handler(
     };
 
     let init_cmds = vec![
-        WorkerCmd::Registered {
-            worker_id,
-            name,
-        },
+        WorkerCmd::Registered { worker_id, name },
         WorkerCmd::QueueSync {
             queued_tasks: queue_wire,
         },
@@ -1767,7 +1764,11 @@ pub async fn worker_events_handler(
     Json(event): Json<WorkerEvent>,
 ) -> impl IntoResponse {
     let Some(user) = resolve_authenticated_user(&state, &headers, req_ext.as_ref()).await else {
-        return (StatusCode::UNAUTHORIZED, Json(ApiResponse::err("Unauthorized"))).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ApiResponse::err("Unauthorized")),
+        )
+            .into_response();
     };
     if user.role == crate::serve::oauth::Role::Guest {
         return (
@@ -1809,7 +1810,8 @@ pub async fn worker_events_handler(
                 let mut workers = room.workers.write().await;
                 if let Some(w) = workers.get_mut(&worker_name) {
                     if w.worker_id != worker_id {
-                        return (StatusCode::CONFLICT, Json(ApiResponse::err("Stale worker"))).into_response();
+                        return (StatusCode::CONFLICT, Json(ApiResponse::err("Stale worker")))
+                            .into_response();
                     }
                     if let Some(pos) = w.queued_tasks.iter().position(|t| t.task_id == task_id) {
                         let task = w.queued_tasks.remove(pos).expect("pos valid");
@@ -1835,10 +1837,7 @@ pub async fn worker_events_handler(
             broadcast_to_room(
                 &room,
                 &SseMsg::System {
-                    content: format!(
-                        "排隊中的 '!{}' 任務已被 TUI 取消",
-                        worker_name
-                    ),
+                    content: format!("排隊中的 '!{}' 任務已被 TUI 取消", worker_name),
                     session_id: Some(task.session_id),
                 },
             );
@@ -2269,7 +2268,11 @@ pub async fn worker_queue_cancel_handler(
     req_ext: Option<axum::extract::Extension<crate::serve::AuthenticatedUser>>,
 ) -> impl IntoResponse {
     let Some(user) = resolve_authenticated_user(&state, &headers, req_ext.as_ref()).await else {
-        return (StatusCode::UNAUTHORIZED, Json(ApiResponse::err("Unauthorized"))).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ApiResponse::err("Unauthorized")),
+        )
+            .into_response();
     };
     if user.role == crate::serve::oauth::Role::Guest {
         return (
@@ -2316,10 +2319,7 @@ pub async fn worker_queue_cancel_handler(
     broadcast_to_room(
         &room,
         &SseMsg::System {
-            content: format!(
-                "{} 已取消排隊中的 '!{}' 任務",
-                user.login, worker_name
-            ),
+            content: format!("{} 已取消排隊中的 '!{}' 任務", user.login, worker_name),
             session_id: Some(outcome.session_id),
         },
     );
@@ -2558,9 +2558,9 @@ pub async fn chat_handler(
                 workers
                     .values()
                     .find(|w| {
-                        w.active_task
-                            .as_ref()
-                            .is_some_and(|t| t.session_id == session_id && t.origin == TaskOrigin::Human)
+                        w.active_task.as_ref().is_some_and(|t| {
+                            t.session_id == session_id && t.origin == TaskOrigin::Human
+                        })
                     })
                     .map(|w| w.name.clone())
             };
@@ -2669,10 +2669,7 @@ async fn route_worker_prompt(
                 broadcast_to_room(
                     room,
                     &SseMsg::System {
-                        content: format!(
-                            "找不到可用的 Worker '{}'（離線或無權限）",
-                            worker_name
-                        ),
+                        content: format!("找不到可用的 Worker '{}'（離線或無權限）", worker_name),
                         session_id: Some(session_id.to_string()),
                     },
                 );
@@ -2734,10 +2731,7 @@ async fn route_worker_prompt(
             broadcast_to_room(
                 room,
                 &SseMsg::System {
-                    content: format!(
-                        "找不到可用的 Worker '{}'（離線或無權限）",
-                        worker_name
-                    ),
+                    content: format!("找不到可用的 Worker '{}'（離線或無權限）", worker_name),
                     session_id: Some(session_id.to_string()),
                 },
             );
@@ -2820,10 +2814,7 @@ async fn route_worker_prompt(
             broadcast_to_room(
                 room,
                 &SseMsg::System {
-                    content: format!(
-                        "已加入 '{}' 排隊（第 {} 位）",
-                        worker_name, position
-                    ),
+                    content: format!("已加入 '{}' 排隊（第 {} 位）", worker_name, position),
                     session_id: Some(session_id.to_string()),
                 },
             );
@@ -4210,9 +4201,9 @@ pub async fn chat_cancel_handler(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let caller_info = req_ext
-        .as_ref()
-        .map(|axum::extract::Extension(u)| (u.login.clone(), u.role == crate::serve::oauth::Role::Admin));
+    let caller_info = req_ext.as_ref().map(|axum::extract::Extension(u)| {
+        (u.login.clone(), u.role == crate::serve::oauth::Role::Admin)
+    });
 
     if let Some(ref sess) = session_id {
         // Check if an active worker task owns this session first.
@@ -4362,9 +4353,7 @@ pub async fn chat_cancel_handler(
                     Some((login, is_admin)) => {
                         *is_admin
                             || *login == w.owner
-                            || w.active_task
-                                .as_ref()
-                                .is_some_and(|t| t.caller == *login)
+                            || w.active_task.as_ref().is_some_and(|t| t.caller == *login)
                     }
                     None => true,
                 };
@@ -11521,14 +11510,7 @@ mod isolation_tests {
         // Register first connection for alice
         let (tx1, mut rx1) = tokio::sync::mpsc::channel(8);
         let id1 = crate::serve::api::register_worker_for_test(
-            &room,
-            "workbox",
-            "alice",
-            false,
-            false,
-            "ops",
-            None,
-            tx1,
+            &room, "workbox", "alice", false, false, "ops", None, tx1,
         )
         .await
         .unwrap();
@@ -11560,14 +11542,7 @@ mod isolation_tests {
         // Same owner ("alice") reconnects -> old tx receives Replaced, new worker stays registered
         let (tx2, _rx2) = tokio::sync::mpsc::channel(8);
         let id2 = crate::serve::api::register_worker_for_test(
-            &room,
-            "workbox",
-            "alice",
-            false,
-            false,
-            "ops",
-            None,
-            tx2,
+            &room, "workbox", "alice", false, false, "ops", None, tx2,
         )
         .await
         .unwrap();
@@ -11580,18 +11555,16 @@ mod isolation_tests {
         // Add a queued task to the new worker
         {
             let mut workers = room.workers.write().await;
-            workers
-                .get_mut("workbox")
-                .unwrap()
-                .queued_tasks
-                .push_back(crate::serve::api::QueuedWorkerTask {
+            workers.get_mut("workbox").unwrap().queued_tasks.push_back(
+                crate::serve::api::QueuedWorkerTask {
                     task_id: "t-keep".to_string(),
                     session_id: "main".to_string(),
                     caller: "alice".to_string(),
                     origin: crate::serve::api::TaskOrigin::Human,
                     prompt: "keep me".to_string(),
                     enqueued_at: std::time::Instant::now(),
-                });
+                },
+            );
         }
 
         // Dropping old guard MUST NOT remove the new worker or wipe its queue
@@ -11599,7 +11572,9 @@ mod isolation_tests {
         tokio::task::yield_now().await;
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         let workers = room.workers.read().await;
-        let w = workers.get("workbox").expect("new worker must survive old guard drop");
+        let w = workers
+            .get("workbox")
+            .expect("new worker must survive old guard drop");
         assert_eq!(w.worker_id, id2);
         assert_eq!(w.queued_tasks.len(), 1);
     }
@@ -11613,14 +11588,7 @@ mod isolation_tests {
 
         let (tx_priv, _rx_priv) = tokio::sync::mpsc::channel(8);
         crate::serve::api::register_worker_for_test(
-            &room,
-            "privbox",
-            "alice",
-            false,
-            false,
-            "secret",
-            None,
-            tx_priv,
+            &room, "privbox", "alice", false, false, "secret", None, tx_priv,
         )
         .await
         .unwrap();
@@ -11642,22 +11610,24 @@ mod isolation_tests {
         {
             let mut workers = room.workers.write().await;
             let w = workers.get_mut("sharedbox").unwrap();
-            w.queued_tasks.push_back(crate::serve::api::QueuedWorkerTask {
-                task_id: "t-alice".to_string(),
-                session_id: "s1".to_string(),
-                caller: "alice".to_string(),
-                origin: crate::serve::api::TaskOrigin::Human,
-                prompt: "alice secret prompt".to_string(),
-                enqueued_at: std::time::Instant::now(),
-            });
-            w.queued_tasks.push_back(crate::serve::api::QueuedWorkerTask {
-                task_id: "t-bob".to_string(),
-                session_id: "main".to_string(),
-                caller: "bob".to_string(),
-                origin: crate::serve::api::TaskOrigin::Human,
-                prompt: "bob prompt".to_string(),
-                enqueued_at: std::time::Instant::now(),
-            });
+            w.queued_tasks
+                .push_back(crate::serve::api::QueuedWorkerTask {
+                    task_id: "t-alice".to_string(),
+                    session_id: "s1".to_string(),
+                    caller: "alice".to_string(),
+                    origin: crate::serve::api::TaskOrigin::Human,
+                    prompt: "alice secret prompt".to_string(),
+                    enqueued_at: std::time::Instant::now(),
+                });
+            w.queued_tasks
+                .push_back(crate::serve::api::QueuedWorkerTask {
+                    task_id: "t-bob".to_string(),
+                    session_id: "main".to_string(),
+                    caller: "bob".to_string(),
+                    origin: crate::serve::api::TaskOrigin::Human,
+                    prompt: "bob prompt".to_string(),
+                    enqueued_at: std::time::Instant::now(),
+                });
         }
 
         let snap = crate::serve::api::snapshot_room_workers(&room).await;
@@ -11722,14 +11692,7 @@ mod isolation_tests {
         let room = state.get_or_create_room("note-evt").await;
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let wid = crate::serve::api::register_worker_for_test(
-            &room,
-            "workbox",
-            "alice",
-            false,
-            false,
-            "ops",
-            None,
-            tx,
+            &room, "workbox", "alice", false, false, "ops", None, tx,
         )
         .await
         .unwrap();
@@ -11745,14 +11708,15 @@ mod isolation_tests {
                 started_at: std::time::Instant::now(),
                 result_tx: None,
             });
-            w.queued_tasks.push_back(crate::serve::api::QueuedWorkerTask {
-                task_id: "t-q1".to_string(),
-                session_id: "main".to_string(),
-                caller: "alice".to_string(),
-                origin: crate::serve::api::TaskOrigin::Human,
-                prompt: "queued prompt".to_string(),
-                enqueued_at: std::time::Instant::now(),
-            });
+            w.queued_tasks
+                .push_back(crate::serve::api::QueuedWorkerTask {
+                    task_id: "t-q1".to_string(),
+                    session_id: "main".to_string(),
+                    caller: "alice".to_string(),
+                    origin: crate::serve::api::TaskOrigin::Human,
+                    prompt: "queued prompt".to_string(),
+                    enqueued_at: std::time::Instant::now(),
+                });
         }
         room.append_streaming_token_with_meta(
             "main",
@@ -12126,7 +12090,10 @@ mod isolation_tests {
                 beta_started = true;
             }
         }
-        assert!(beta_started, "expected beta task B to start after alpha finished");
+        assert!(
+            beta_started,
+            "expected beta task B to start after alpha finished"
+        );
     }
 
     #[tokio::test]
@@ -12184,12 +12151,9 @@ mod isolation_tests {
         // Cancel-all by carol must NOT touch bob/alice's worker task
         let mut all_params = std::collections::HashMap::new();
         all_params.insert("note_id".to_string(), note_id.to_string());
-        let _ = crate::serve::api::chat_cancel_handler(
-            State(state.clone()),
-            carol,
-            Query(all_params),
-        )
-        .await;
+        let _ =
+            crate::serve::api::chat_cancel_handler(State(state.clone()), carol, Query(all_params))
+                .await;
         assert!(room.workers.read().await["workbox"].active_task.is_some());
 
         // Caller bob cancels "main" -> succeeds, sends Cancel, persists with worker nickname & is_worker=true
@@ -12197,12 +12161,8 @@ mod isolation_tests {
             login: "bob".to_string(),
             role: crate::serve::oauth::Role::User,
         }));
-        let res_bob = crate::serve::api::chat_cancel_handler(
-            State(state.clone()),
-            bob,
-            Query(params),
-        )
-        .await;
+        let res_bob =
+            crate::serve::api::chat_cancel_handler(State(state.clone()), bob, Query(params)).await;
         assert!(res_bob.0.ok);
         assert!(matches!(
             rx_priv.try_recv(),

@@ -1708,7 +1708,7 @@ mod tests {
             .unwrap();
 
         let cursor = terminal.get_cursor_position().unwrap();
-        let popup = centered_rect(70, 18, Rect::new(0, 0, 100, 30));
+        let popup = centered_rect(72, 22, Rect::new(0, 0, 100, 30));
         // Focused row 0 (Name), prefix 18 cols + "筆記" width 4 cols
         assert_eq!(cursor.y, popup.y + 1);
         assert_eq!(cursor.x, popup.x + 1 + 18 + 4);

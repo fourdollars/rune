@@ -634,11 +634,8 @@ async fn run_tui(args: TuiCliArgs) -> Result<(), String> {
     let mut terminal =
         Terminal::new(backend).map_err(|e| format!("failed to initialize terminal: {}", e))?;
 
-    let mut worker_mgr = worker::WorkerManager::new(
-        app.msg_tx.clone(),
-        app.credentials_path.clone(),
-        base_cfg,
-    );
+    let mut worker_mgr =
+        worker::WorkerManager::new(app.msg_tx.clone(), app.credentials_path.clone(), base_cfg);
     worker_mgr.reconcile(
         app.workspace.as_ref(),
         &app.active_model,

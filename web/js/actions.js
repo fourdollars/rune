@@ -85,6 +85,7 @@ const actions = {
     'show-pane': element => showPane(element.dataset.pane),
     'toggle-online-users': () => toggleOnlineUsers(),
     'close-online-users': () => closeOnlineUsers(),
+    'toggle-online-workers': () => toggleOnlineWorkers(),
     'toggle-quota-popover': () => toggleQuotaPopover(),
     'row-menu': element => toggleRowMenu(element),
     'open-command-palette': () => openCommandPalette(),

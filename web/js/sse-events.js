@@ -76,14 +76,14 @@ globalThis.handleMessage = function handleMessage(msg) {
                 setSessionStatus(tokenSess, 'typing');
             }
             if (tokenSess === currentSessionId) {
-                appendToLastAssistant(msg.content);
+                appendToLastAssistant(msg.content, msg.nickname || null, Boolean(msg.is_worker));
             }
             break;
         }
         case 'chat_meta': {
             const metaSess = msg.session_id || 'main';
             if (metaSess === currentSessionId) {
-                attachMetaToLastAssistant(msg.model, msg.tokens_in, msg.tokens_out, msg.context_tokens, msg.context_window, msg.steps, msg.tool_calls, msg.thinking, msg.duration_ms);
+                attachMetaToLastAssistant(msg.model, msg.tokens_in, msg.tokens_out, msg.context_tokens, msg.context_window, msg.steps, msg.tool_calls, msg.thinking, msg.duration_ms, Boolean(msg.is_worker));
                 if (msg.usage) {
                     providerUsage = msg.usage;
                     updateUsageIndicator();
@@ -327,6 +327,14 @@ globalThis.handleMessage = function handleMessage(msg) {
             break;
         case 'users_update':
             updateOnlineCount(msg.count, msg.users);
+            break;
+        case 'workers_update':
+            if (typeof updateOnlineWorkers === 'function') {
+                updateOnlineWorkers(msg.workers);
+            }
+            if (typeof updateChatActionBtn === 'function') {
+                updateChatActionBtn();
+            }
             break;
         case 'approval_request':
             showApprovalRequest(msg.id, msg.detail);

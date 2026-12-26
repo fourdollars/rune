@@ -32,7 +32,19 @@ globalThis.updateChatActionBtn = function updateChatActionBtn() {
             btn.title = 'Stop generating (Ctrl+Enter)';
             btn.setAttribute('aria-label', 'Stop generating');
         }
+        // Q7: disable Stop button when session is busy with another user's Worker task.
+        const workers = Array.isArray(globalThis.onlineWorkers) ? globalThis.onlineWorkers : [];
+        const activeWorker = workers.find(w => w.status === 'busy' && w.active_session_id === sess);
+        const canCancel = !activeWorker
+            || isAdmin
+            || activeWorker.owner === myNickname
+            || activeWorker.active_caller === myNickname;
+        btn.disabled = !canCancel;
+        btn.title = canCancel
+            ? 'Stop generating (Ctrl+Enter)'
+            : `Running on ${activeWorker.name} (only caller, owner, or admin can stop)`;
     } else {
+        btn.disabled = false;
         if (btn.classList.contains('stop-mode')) {
             btn.classList.remove('stop-mode');
             btn.dataset.icon = 'send';

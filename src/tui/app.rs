@@ -2221,36 +2221,34 @@ impl App {
                         }
                         self.modal = Modal::WorkspaceManager(wm);
                     }
-                    KeyCode::Enter => {
-                        match self.build_worker_config_from_modal(&wm) {
-                            Err(err) => {
+                    KeyCode::Enter => match self.build_worker_config_from_modal(&wm) {
+                        Err(err) => {
+                            wm.error = Some(err);
+                            self.modal = Modal::WorkspaceManager(wm);
+                        }
+                        Ok(new_worker) => {
+                            let editing_active = wm
+                                .editing_original
+                                .as_ref()
+                                .zip(self.workspace.as_ref())
+                                .is_some_and(|((_, orig_src), active)| orig_src == &active.source);
+                            let old_worker = self
+                                .workspace
+                                .as_ref()
+                                .and_then(|w| w.config.worker.as_ref());
+                            if editing_active
+                                && Self::worker_config_changed(old_worker, new_worker.as_ref())
+                                && self.worker_state.has_active_or_queued()
+                            {
+                                wm.mode = WsModalMode::ConfirmWorkerReload;
+                                wm.error = None;
+                                self.modal = Modal::WorkspaceManager(wm);
+                            } else if let Err(err) = self.commit_new_workspace(&wm) {
                                 wm.error = Some(err);
                                 self.modal = Modal::WorkspaceManager(wm);
                             }
-                            Ok(new_worker) => {
-                                let editing_active = wm
-                                    .editing_original
-                                    .as_ref()
-                                    .zip(self.workspace.as_ref())
-                                    .is_some_and(|((_, orig_src), active)| {
-                                        orig_src == &active.source
-                                    });
-                                let old_worker =
-                                    self.workspace.as_ref().and_then(|w| w.config.worker.as_ref());
-                                if editing_active
-                                    && Self::worker_config_changed(old_worker, new_worker.as_ref())
-                                    && self.worker_state.has_active_or_queued()
-                                {
-                                    wm.mode = WsModalMode::ConfirmWorkerReload;
-                                    wm.error = None;
-                                    self.modal = Modal::WorkspaceManager(wm);
-                                } else if let Err(err) = self.commit_new_workspace(&wm) {
-                                    wm.error = Some(err);
-                                    self.modal = Modal::WorkspaceManager(wm);
-                                }
-                            }
                         }
-                    }
+                    },
                     KeyCode::Backspace => {
                         wm.backspace();
                         self.modal = Modal::WorkspaceManager(wm);
@@ -2360,10 +2358,7 @@ impl App {
         self.modal = Modal::WorkspaceManager(wm);
     }
 
-    pub fn worker_config_changed(
-        old: Option<&WorkerConfig>,
-        new: Option<&WorkerConfig>,
-    ) -> bool {
+    pub fn worker_config_changed(old: Option<&WorkerConfig>, new: Option<&WorkerConfig>) -> bool {
         old != new
     }
 
@@ -2382,8 +2377,7 @@ impl App {
             {
                 return Ok(None);
             }
-            let description =
-                validate_worker_description(Some(&wm.worker_description))?;
+            let description = validate_worker_description(Some(&wm.worker_description))?;
             return Ok(Some(WorkerConfig {
                 enabled: false,
                 name: wm.worker_name.trim().to_string(),
@@ -2409,7 +2403,10 @@ impl App {
             return Err("Workspace name is required".to_string());
         }
         let worker = self.build_worker_config_from_modal(wm)?;
-        let old_worker = self.workspace.as_ref().and_then(|w| w.config.worker.clone());
+        let old_worker = self
+            .workspace
+            .as_ref()
+            .and_then(|w| w.config.worker.clone());
         let work_dir_path = if wm.work_dir.trim().is_empty() {
             self.cwd.clone()
         } else {

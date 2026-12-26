@@ -58,7 +58,10 @@ pub const HELP_SECTIONS: &[HelpSection] = &[
             ("Ctrl+W / /ws", "Workspace Manager (n/e/d/Enter)"),
             ("Ctrl+F", "Browse markdown files (@note / $EDITOR)"),
             ("Ctrl+R", "Reconnect / re-check rune notes server"),
-            ("Ctrl+Q / /queue", "Remote worker prompt queue (Delete cancels)"),
+            (
+                "Ctrl+Q / /queue",
+                "Remote worker prompt queue (Delete cancels)",
+            ),
         ],
     },
     HelpSection {

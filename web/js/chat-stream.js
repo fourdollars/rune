@@ -1,5 +1,5 @@
 import './state.js';
-globalThis.appendToLastAssistant = function appendToLastAssistant(token) {
+globalThis.appendToLastAssistant = function appendToLastAssistant(token, nickname = null, isWorker = false) {
     if (!currentAssistantEl) {
         const div = document.createElement('div');
         div.className = 'chat-msg assistant';
@@ -7,7 +7,7 @@ globalThis.appendToLastAssistant = function appendToLastAssistant(token) {
         const sender = document.createElement('div');
         sender.className = 'sender';
         const nameSpan = document.createElement('span');
-        nameSpan.textContent = 'ᚱ';
+        nameSpan.textContent = (isWorker || (nickname && nickname !== 'ᚱᚢᚾᛖ')) ? (nickname || 'TUI') : 'ᚱ';
         const timeSpan = document.createElement('span');
         timeSpan.className = 'msg-time';
         timeSpan.textContent = fmtTime(null);
@@ -45,7 +45,7 @@ globalThis.finalizeAssistantMessage = function finalizeAssistantMessage() {
     currentAssistantDiv = null;
 };
 
-globalThis.attachMetaToLastAssistant = function attachMetaToLastAssistant(model, tokIn, tokOut, ctxTokens, ctxWindow, steps, toolCalls, thinking, durationMs) {
+globalThis.attachMetaToLastAssistant = function attachMetaToLastAssistant(model, tokIn, tokOut, ctxTokens, ctxWindow, steps, toolCalls, thinking, durationMs, isWorker = false) {
     const target = currentAssistantDiv || chatMessages.querySelector('.chat-msg.assistant:last-child');
     if (!target) return;
     const sender = target.querySelector('.sender');
@@ -79,8 +79,8 @@ globalThis.attachMetaToLastAssistant = function attachMetaToLastAssistant(model,
             chatMessages.scrollTop = chatMessages.scrollHeight;
         }
     }
-    // Update context overlay
-    if (ctxWindow && ctxWindow > 0) updateContextOverlay(ctxTokens || 0, ctxWindow);
+    // Update context overlay (skip for local worker replies so cloud context usage isn't clobbered)
+    if (!isWorker && ctxWindow && ctxWindow > 0) updateContextOverlay(ctxTokens || 0, ctxWindow);
 };
 
 globalThis.updateContextOverlay = function updateContextOverlay(ctxTokens, ctxWindow) {

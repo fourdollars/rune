@@ -618,18 +618,20 @@ async fn execute_line_agent_and_reply(
         let msg = SseMsg::ChatToken {
             content: token.to_string(),
             session_id: Some(sess_id_token.clone()),
+            nickname: None,
+            is_worker: false,
         };
         broadcast_to_room(&room_for_token, &msg);
         // Accumulate for clients that reconnect mid-stream
         if let Ok(mut tokens) = streaming_buf.try_write() {
             let buf = tokens.entry(sess_id_token.clone()).or_default();
             // Update status to "typing" on first token
-            if buf.is_empty() {
+            if buf.content.is_empty() {
                 if let Ok(mut statuses) = status_for_token.try_write() {
                     statuses.insert(sess_id_token.clone(), "typing".to_string());
                 }
             }
-            buf.push_str(token);
+            buf.content.push_str(token);
         }
     });
     agent.token_callback = Some(token_callback);
@@ -762,6 +764,8 @@ async fn execute_line_agent_and_reply(
         duration_ms: Some(duration_ms),
         usage,
         session_id: Some(session_id.clone()),
+        nickname: None,
+        is_worker: false,
     };
     broadcast_to_room(&room, &meta);
 

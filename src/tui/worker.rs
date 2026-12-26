@@ -228,7 +228,12 @@ impl WorkerManager {
     }
 
     /// Reconcile the background worker connection against the active workspace.
-    pub fn reconcile(&mut self, workspace: Option<&ResolvedWorkspace>, model: &str, thinking: &str) {
+    pub fn reconcile(
+        &mut self,
+        workspace: Option<&ResolvedWorkspace>,
+        model: &str,
+        thinking: &str,
+    ) {
         let next_key = workspace.and_then(|ws| {
             if ws.config.backend != WorkspaceBackendKind::Notes {
                 return None;
@@ -383,7 +388,8 @@ impl WorkerManager {
                     for frame in parser.push_chunk(&text) {
                         match frame.event.as_str() {
                             "worker_registered" => {
-                                if let Ok(reg) = serde_json::from_str::<WireRegistered>(&frame.data) {
+                                if let Ok(reg) = serde_json::from_str::<WireRegistered>(&frame.data)
+                                {
                                     let ev_url = format!(
                                         "{}/api/notes/{}/workers/{}/events",
                                         key.server_url,
@@ -404,7 +410,8 @@ impl WorkerManager {
                                 }
                             }
                             "worker_queue_sync" => {
-                                if let Ok(sync) = serde_json::from_str::<WireQueueSync>(&frame.data) {
+                                if let Ok(sync) = serde_json::from_str::<WireQueueSync>(&frame.data)
+                                {
                                     let items = sync
                                         .queued_tasks
                                         .into_iter()
@@ -630,9 +637,15 @@ async fn run_remote_task(
     let started = Instant::now();
     let is_ai_delegate = task.origin == "ai_delegate";
     let prefix = if is_ai_delegate {
-        format!("[remote:ai] {}'s AI → !{}: {}", task.caller, worker_name, task.prompt)
+        format!(
+            "[remote:ai] {}'s AI → !{}: {}",
+            task.caller, worker_name, task.prompt
+        )
     } else {
-        format!("[remote] {} → !{}: {}", task.caller, worker_name, task.prompt)
+        format!(
+            "[remote] {} → !{}: {}",
+            task.caller, worker_name, task.prompt
+        )
     };
     let _ = msg_tx.send(AppMsg::WorkerTaskStarted(RemoteTaskInfo {
         task_id: task.task_id.clone(),

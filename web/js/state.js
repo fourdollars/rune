@@ -44,6 +44,7 @@ const initial = {
     sessionsMeta: [],
     unreadSessions: new Set(),
     sessionStatuses: new Map(),
+    onlineWorkers: [],
 };
 
 const listeners = new Set();
