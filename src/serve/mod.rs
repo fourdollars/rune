@@ -926,18 +926,18 @@ pub async fn run(config: RuneConfig, opts: NotesOptions) {
             "/api/notes/{note}/persona/status",
             get(api::persona_status_handler),
         )
-        // Remote TUI Workers
+        // Remote Agents
         .route(
-            "/api/notes/{note}/workers/stream",
-            get(api::worker_stream_handler),
+            "/api/notes/{note}/agents/stream",
+            get(api::remote_agent_stream_handler),
         )
         .route(
-            "/api/notes/{note}/workers/{worker_id}/events",
-            post(api::worker_events_handler),
+            "/api/notes/{note}/agents/{agent_id}/events",
+            post(api::remote_agent_events_handler),
         )
         .route(
-            "/api/notes/{note}/workers/{name}/queue/{task_id}",
-            axum::routing::delete(api::worker_queue_cancel_handler),
+            "/api/notes/{note}/agents/{name}/queue/{task_id}",
+            axum::routing::delete(api::remote_agent_queue_cancel_handler),
         )
         // Scheduled Jobs (Cron)
         .route(
@@ -1469,7 +1469,7 @@ pub fn is_admin_only_mutation(path: &str, method: &axum::http::Method) -> bool {
             && !path.contains("/system-prompt")
             && !path.contains("/persona")
             && !path.contains("/jobs")
-            && !is_worker_queue_cancel_path(path)
+            && !is_agent_queue_cancel_path(path)
             && method == axum::http::Method::DELETE)
         || (path.starts_with("/api/notes/")
             && !path.contains("/files")
@@ -1485,13 +1485,13 @@ pub fn is_admin_only_mutation(path: &str, method: &axum::http::Method) -> bool {
         || (path.contains("/jobs") && method != axum::http::Method::GET)
 }
 
-/// Match `DELETE /api/notes/{note}/workers/{name}/queue/{task_id}` exactly by path segments.
-pub fn is_worker_queue_cancel_path(path: &str) -> bool {
+/// Match `DELETE /api/notes/{note}/agents/{name}/queue/{task_id}` exactly by path segments.
+pub fn is_agent_queue_cancel_path(path: &str) -> bool {
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     segs.len() == 7
         && segs[0] == "api"
         && segs[1] == "notes"
-        && segs[3] == "workers"
+        && segs[3] == "agents"
         && segs[5] == "queue"
 }
 
@@ -2624,19 +2624,19 @@ mod tests {
     }
 
     #[test]
-    fn test_is_worker_queue_cancel_path_segment_aware() {
-        assert!(is_worker_queue_cancel_path(
-            "/api/notes/Rune/workers/devbox/queue/task-123"
+    fn test_is_agent_queue_cancel_path_segment_aware() {
+        assert!(is_agent_queue_cancel_path(
+            "/api/notes/Rune/agents/devbox/queue/task-123"
         ));
-        assert!(!is_worker_queue_cancel_path("/api/notes/Rune"));
-        assert!(!is_worker_queue_cancel_path(
-            "/api/notes/Rune/workers/devbox/queue"
+        assert!(!is_agent_queue_cancel_path("/api/notes/Rune"));
+        assert!(!is_agent_queue_cancel_path(
+            "/api/notes/Rune/agents/devbox/queue"
         ));
-        assert!(!is_worker_queue_cancel_path(
-            "/api/notes/workers/foo/bar/queue/extra"
+        assert!(!is_agent_queue_cancel_path(
+            "/api/notes/agents/foo/bar/queue/extra"
         ));
-        assert!(!is_worker_queue_cancel_path(
-            "/api/notes/Rune/notworkers/devbox/queue/t1"
+        assert!(!is_agent_queue_cancel_path(
+            "/api/notes/Rune/notagents/devbox/queue/t1"
         ));
     }
 }

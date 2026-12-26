@@ -60,7 +60,7 @@ pub const HELP_SECTIONS: &[HelpSection] = &[
             ("Ctrl+R", "Reconnect / re-check rune notes server"),
             (
                 "Ctrl+Q / /queue",
-                "Remote worker prompt queue (Delete cancels)",
+                "Remote agent prompt queue (Delete cancels)",
             ),
         ],
     },
@@ -112,7 +112,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/model", "Switch LLM model (or open picker)"),
     ("/thinking", "Switch thinking level (or open picker)"),
     ("/policy", "Show sandbox policy summary"),
-    ("/queue", "View/cancel remote worker prompt queue"),
+    ("/queue", "View/cancel remote agent prompt queue"),
     ("/clear", "Clear chat transcript"),
     ("/help", "Show keybindings help"),
     ("/quit", "Exit Rune TUI"),

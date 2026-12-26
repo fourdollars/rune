@@ -31,7 +31,7 @@ function detectTrigger(input) {
     const cursor = input.selectionStart;
     const text = input.value.slice(0, cursor);
 
-    // Line-start `!` triggers online TUI worker autocomplete (avoids mid-sentence `!`).
+    // Line-start `!` triggers online remote agent autocomplete (avoids mid-sentence `!`).
     const bangMatch = /^!([a-zA-Z0-9._-]*)$/.exec(text);
     if (bangMatch) {
         return {
@@ -78,15 +78,15 @@ export function updateAutocomplete(inputEl = null, autocompleteEl = null) {
     const queryLower = range.query.toLowerCase();
 
     if (activeTrigger === '!') {
-        const workers = Array.isArray(globalThis.onlineWorkers) ? globalThis.onlineWorkers : [];
-        filteredItems = workers
+        const agents = Array.isArray(globalThis.onlineAgents) ? globalThis.onlineAgents : [];
+        filteredItems = agents
             .filter(w => (w.name || '').toLowerCase().includes(queryLower))
             .map(w => {
                 const parts = [w.workspace, w.status];
                 if (w.queue_len > 0) parts.push(`+${w.queue_len} queued`);
                 if (w.description) parts.push(w.description);
                 return {
-                    type: 'worker',
+                    type: 'agent',
                     name: w.name,
                     description: parts.filter(Boolean).join(' · '),
                     insertText: `!${w.name} `,
@@ -142,7 +142,7 @@ function renderAutocomplete() {
 
         const prefix = document.createElement('span');
         prefix.className = 'chat-autocomplete-prefix';
-        prefix.textContent = item.type === 'worker' ? '!' : (item.type === 'skill' ? '+' : '@');
+        prefix.textContent = item.type === 'agent' ? '!' : (item.type === 'skill' ? '+' : '@');
         row.appendChild(prefix);
 
         const name = document.createElement('span');

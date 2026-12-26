@@ -53,7 +53,7 @@ pub fn draw(frame: &mut Frame, app: &App) -> u16 {
         Modal::Files(fm) => draw_files_modal(frame, fm, area),
         Modal::ModelPicker(mp) => draw_model_picker_modal(frame, app, mp, area),
         Modal::ThinkingPicker(tp) => draw_thinking_picker_modal(frame, app, tp, area),
-        Modal::WorkerQueue { selected } => draw_worker_queue_modal(frame, app, *selected, area),
+        Modal::AgentQueue { selected } => draw_agent_queue_modal(frame, app, *selected, area),
         Modal::Help(scroll) => draw_help_modal(frame, *scroll, area),
     }
     max_scroll
@@ -686,13 +686,13 @@ fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
         used += Span::raw(run_text).width();
     }
 
-    if let Some(ref wname) = app.worker_state.active_name {
-        let (w_color, w_state) = match app.worker_state.status {
-            crate::tui::app::WorkerConnStatus::Online => (Color::Green, "idle"),
-            crate::tui::app::WorkerConnStatus::Running => (Color::Yellow, "busy"),
-            crate::tui::app::WorkerConnStatus::Connecting => (Color::Cyan, "..."),
-            crate::tui::app::WorkerConnStatus::Error(_) => (Color::Red, "err"),
-            crate::tui::app::WorkerConnStatus::Offline => (Color::DarkGray, "off"),
+    if let Some(ref wname) = app.remote_agent_state.active_name {
+        let (w_color, w_state) = match app.remote_agent_state.status {
+            crate::tui::app::RemoteAgentConnStatus::Online => (Color::Green, "idle"),
+            crate::tui::app::RemoteAgentConnStatus::Running => (Color::Yellow, "busy"),
+            crate::tui::app::RemoteAgentConnStatus::Connecting => (Color::Cyan, "..."),
+            crate::tui::app::RemoteAgentConnStatus::Error(_) => (Color::Red, "err"),
+            crate::tui::app::RemoteAgentConnStatus::Offline => (Color::DarkGray, "off"),
         };
         let sep_w = if used > 1 { " │ " } else { "" };
         let label = format!("W:{} ({})", wname, w_state);
@@ -707,7 +707,7 @@ fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     // Q10: bottom status bar shows Queue count ONLY when queue_len > 0.
-    let q_len = app.worker_state.queued_tasks.len();
+    let q_len = app.remote_agent_state.queued_tasks.len();
     if q_len > 0 {
         let sep_q = if used > 1 { " │ " } else { "" };
         let q_label = format!("[Ctrl+Q] Queue ({})", q_len);
@@ -889,13 +889,13 @@ fn visible_text_window(value: &str, cursor_byte: usize, max_width: usize) -> (St
     (visible, cursor_col.min(max_width.saturating_sub(1)))
 }
 
-fn draw_worker_queue_modal(frame: &mut Frame, app: &App, selected: usize, area: Rect) {
+fn draw_agent_queue_modal(frame: &mut Frame, app: &App, selected: usize, area: Rect) {
     let popup = centered_rect(76, 18, area);
     frame.render_widget(Clear, popup);
 
     let mut items: Vec<ListItem> = Vec::new();
     let mut idx = 0usize;
-    if let Some(ref active) = app.worker_state.active_task {
+    if let Some(ref active) = app.remote_agent_state.active_task {
         let elapsed = active.started_at.elapsed().as_secs();
         let preview: String = active.prompt.chars().take(48).collect();
         let line = format!(
@@ -914,7 +914,7 @@ fn draw_worker_queue_modal(frame: &mut Frame, app: &App, selected: usize, area: 
         idx += 1;
     }
 
-    for q in &app.worker_state.queued_tasks {
+    for q in &app.remote_agent_state.queued_tasks {
         let line = format!(
             "[#{}] {} ({}, {}) — {}",
             q.position, q.caller, q.origin, q.session_id, q.prompt_preview
@@ -933,14 +933,14 @@ fn draw_worker_queue_modal(frame: &mut Frame, app: &App, selected: usize, area: 
 
     if items.is_empty() {
         items.push(
-            ListItem::new("  No active or queued remote worker tasks.")
+            ListItem::new("  No active or queued remote agent tasks.")
                 .style(Style::default().fg(Color::DarkGray)),
         );
     }
 
     let title = format!(
-        " Remote Worker Queue ({} queued) — [↑/↓] Select  [Del] Cancel  [Esc/q] Close ",
-        app.worker_state.queued_tasks.len()
+        " Remote Agent Queue ({} queued) — [↑/↓] Select  [Del] Cancel  [Esc/q] Close ",
+        app.remote_agent_state.queued_tasks.len()
     );
     let list = List::new(items).block(Block::default().borders(Borders::ALL).title(title));
     frame.render_widget(list, popup);
@@ -1034,17 +1034,17 @@ fn draw_workspace_modal(frame: &mut Frame, wm: &WorkspaceModalState, area: Rect)
                 .wrap(Wrap { trim: false });
             frame.render_widget(widget, popup);
         }
-        WsModalMode::ConfirmWorkerReload => {
+        WsModalMode::ConfirmAgentReload => {
             let lines = vec![
                 Line::from(""),
                 Line::from(Span::styled(
-                    "Active or queued remote worker tasks exist.",
+                    "Active or queued remote agent tasks exist.",
                     Style::default()
                         .fg(Color::Yellow)
                         .add_modifier(Modifier::BOLD),
                 )),
                 Line::from(""),
-                Line::from("Applying the new [worker] settings will abort the running"),
+                Line::from("Applying the new [remote_agent] settings will abort the running"),
                 Line::from("task and clear any queued prompts on this workspace."),
                 Line::from(""),
                 Line::from(Span::styled(
@@ -1056,7 +1056,7 @@ fn draw_workspace_modal(frame: &mut Frame, wm: &WorkspaceModalState, area: Rect)
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
-                        .title(" Apply Worker Settings? "),
+                        .title(" Apply Agent Settings? "),
                 )
                 .wrap(Wrap { trim: false });
             frame.render_widget(widget, popup);
@@ -1134,28 +1134,28 @@ fn draw_workspace_modal(frame: &mut Frame, wm: &WorkspaceModalState, area: Rect)
                         &wm.notebook,
                         CreateField::Notebook,
                     ));
-                    let enabled_label = if wm.worker_enabled {
+                    let enabled_label = if wm.agent_enabled {
                         "(•) On   ( ) Off (Space to toggle)"
                     } else {
                         "( ) On   (•) Off (Space to toggle)"
                     };
                     lines.push(make_toggle_field(
-                        "Worker:",
+                        "Remote Agent:",
                         enabled_label,
-                        CreateField::WorkerEnabled,
+                        CreateField::AgentEnabled,
                     ));
-                    if wm.worker_enabled {
+                    if wm.agent_enabled {
                         lines.push(make_text_field(
-                            "Worker Name:",
-                            &wm.worker_name,
-                            CreateField::WorkerName,
+                            "Agent Name:",
+                            &wm.agent_name,
+                            CreateField::AgentName,
                         ));
                         lines.push(make_text_field(
                             "Description:",
-                            &wm.worker_description,
-                            CreateField::WorkerDescription,
+                            &wm.agent_description,
+                            CreateField::AgentDescription,
                         ));
-                        let others_label = if wm.worker_allow_others {
+                        let others_label = if wm.agent_allow_others {
                             "(•) Allow others  ( ) Owner only (Space)"
                         } else {
                             "( ) Allow others  (•) Owner only (Space)"
@@ -1163,9 +1163,9 @@ fn draw_workspace_modal(frame: &mut Frame, wm: &WorkspaceModalState, area: Rect)
                         lines.push(make_toggle_field(
                             "Callers:",
                             others_label,
-                            CreateField::WorkerAllowOthers,
+                            CreateField::AgentAllowOthers,
                         ));
-                        let ai_label = if wm.worker_allow_ai {
+                        let ai_label = if wm.agent_allow_ai {
                             "(•) Allow AI  ( ) No AI (Phase 2; prompt-inj risk)"
                         } else {
                             "( ) Allow AI  (•) No AI (Phase 2; Space)"
@@ -1173,7 +1173,7 @@ fn draw_workspace_modal(frame: &mut Frame, wm: &WorkspaceModalState, area: Rect)
                         lines.push(make_toggle_field(
                             "Cloud AI:",
                             ai_label,
-                            CreateField::WorkerAllowAi,
+                            CreateField::AgentAllowAi,
                         ));
                     }
                 }
@@ -2484,8 +2484,8 @@ mod tests {
             cmd_tx,
             msg_tx,
         );
-        app.worker_state.active_name = Some("devbox".to_string());
-        app.worker_state.status = crate::tui::app::WorkerConnStatus::Online;
+        app.remote_agent_state.active_name = Some("devbox".to_string());
+        app.remote_agent_state.status = crate::tui::app::RemoteAgentConnStatus::Online;
 
         let render_bottom = |app: &App| -> String {
             let backend = TestBackend::new(100, 1);
@@ -2503,7 +2503,7 @@ mod tests {
         assert!(empty_bar.contains("W:devbox (idle)"));
         assert!(!empty_bar.contains("Queue"));
 
-        app.worker_state.queued_tasks = vec![
+        app.remote_agent_state.queued_tasks = vec![
             crate::tui::app::QueuedTaskInfo {
                 task_id: "t1".to_string(),
                 session_id: "main".to_string(),

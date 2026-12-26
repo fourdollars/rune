@@ -76,14 +76,14 @@ globalThis.handleMessage = function handleMessage(msg) {
                 setSessionStatus(tokenSess, 'typing');
             }
             if (tokenSess === currentSessionId) {
-                appendToLastAssistant(msg.content, msg.nickname || null, Boolean(msg.is_worker));
+                appendToLastAssistant(msg.content, msg.nickname || null, Boolean(msg.is_remote_agent));
             }
             break;
         }
         case 'chat_meta': {
             const metaSess = msg.session_id || 'main';
             if (metaSess === currentSessionId) {
-                attachMetaToLastAssistant(msg.model, msg.tokens_in, msg.tokens_out, msg.context_tokens, msg.context_window, msg.steps, msg.tool_calls, msg.thinking, msg.duration_ms, Boolean(msg.is_worker));
+                attachMetaToLastAssistant(msg.model, msg.tokens_in, msg.tokens_out, msg.context_tokens, msg.context_window, msg.steps, msg.tool_calls, msg.thinking, msg.duration_ms, Boolean(msg.is_remote_agent));
                 if (msg.usage) {
                     providerUsage = msg.usage;
                     updateUsageIndicator();
@@ -328,9 +328,9 @@ globalThis.handleMessage = function handleMessage(msg) {
         case 'users_update':
             updateOnlineCount(msg.count, msg.users);
             break;
-        case 'workers_update':
-            if (typeof updateOnlineWorkers === 'function') {
-                updateOnlineWorkers(msg.workers);
+        case 'agents_update':
+            if (typeof updateOnlineAgents === 'function') {
+                updateOnlineAgents(msg.agents);
             }
             if (typeof updateChatActionBtn === 'function') {
                 updateChatActionBtn();

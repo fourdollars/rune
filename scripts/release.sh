@@ -12,7 +12,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-FEATURES="tui,vim"
+FEATURES="notes,tui,vim"
 ENABLE_UPX=true
 
 while [ $# -gt 0 ]; do

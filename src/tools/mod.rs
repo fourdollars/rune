@@ -82,7 +82,7 @@ pub struct ToolRegistry {
     serve_mode: bool,
     markdown_workspace_mode: bool,
     agent_skills: bool,
-    delegate_to_worker_enabled: bool,
+    delegate_to_agent_enabled: bool,
     work_dir: Option<PathBuf>,
     policy_mode: String,
     policy_allowed_tools: Vec<String>,
@@ -108,7 +108,7 @@ impl ToolRegistry {
             serve_mode: false,
             markdown_workspace_mode: false,
             agent_skills: false,
-            delegate_to_worker_enabled: false,
+            delegate_to_agent_enabled: false,
             work_dir: None,
             allowed_dirs,
             allowed_domains: Vec::new(),
@@ -169,9 +169,9 @@ impl ToolRegistry {
         self.agent_skills
     }
 
-    /// Enable the dynamic `delegate_to_worker` tool for a single authorized serve turn (Phase 2).
-    pub fn set_delegate_to_worker_enabled(&mut self, enabled: bool) {
-        self.delegate_to_worker_enabled = enabled;
+    /// Enable the dynamic `delegate_to_agent` tool for a single authorized serve turn (Phase 2).
+    pub fn set_delegate_to_agent_enabled(&mut self, enabled: bool) {
+        self.delegate_to_agent_enabled = enabled;
     }
 
     /// Set allowed tools list.
@@ -191,7 +191,7 @@ impl ToolRegistry {
                 _ => {}
             }
         }
-        if self.delegate_to_worker_enabled && name == "delegate_to_worker" {
+        if self.delegate_to_agent_enabled && name == "delegate_to_agent" {
             return true;
         }
         if self.markdown_workspace_mode {
@@ -655,20 +655,20 @@ stderr: {}",
             }));
         }
 
-        // Dynamic remote worker delegation tool (serve mode, authorized human turns only — Phase 2)
-        if self.delegate_to_worker_enabled {
+        // Dynamic remote agent delegation tool (serve mode, authorized human turns only — Phase 2)
+        if self.delegate_to_agent_enabled {
             tools.push(serde_json::json!({
                 "type": "function",
                 "function": {
-                    "name": "delegate_to_worker",
-                    "description": "Delegate a high-level task to an authorized online remote TUI worker that has access to local workspace files/tools. Returns the worker's final summary (truncated to 16 KB).",
+                    "name": "delegate_to_agent",
+                    "description": "Delegate a high-level task to an authorized online remote agent that has access to local workspace files/tools. Returns the agent's final summary (truncated to 16 KB).",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "worker_name": { "type": "string", "description": "Name of the online remote TUI worker" },
-                            "prompt": { "type": "string", "description": "Clear, self-contained task prompt for the worker" }
+                            "agent_name": { "type": "string", "description": "Name of the online remote agent" },
+                            "prompt": { "type": "string", "description": "Clear, self-contained task prompt for the agent" }
                         },
-                        "required": ["worker_name", "prompt"]
+                        "required": ["agent_name", "prompt"]
                     }
                 }
             }));
@@ -3152,29 +3152,29 @@ mod tests {
     }
 
     #[test]
-    fn test_delegate_to_worker_disabled_by_default_and_enabled_explicitly() {
+    fn test_delegate_to_agent_disabled_by_default_and_enabled_explicitly() {
         let mut registry = ToolRegistry::new(vec![]);
-        assert!(!registry.is_tool_allowed("delegate_to_worker"));
+        assert!(!registry.is_tool_allowed("delegate_to_agent"));
         let schema_off = serde_json::to_string(&registry.tool_definitions()).unwrap();
-        assert!(!schema_off.contains("delegate_to_worker"));
+        assert!(!schema_off.contains("delegate_to_agent"));
 
-        // Even serve_mode alone must NOT enable delegate_to_worker (Cron isolation).
+        // Even serve_mode alone must NOT enable delegate_to_agent (Cron isolation).
         registry.set_serve_mode(true);
-        assert!(!registry.is_tool_allowed("delegate_to_worker"));
+        assert!(!registry.is_tool_allowed("delegate_to_agent"));
         let schema_serve = serde_json::to_string(&registry.tool_definitions()).unwrap();
-        assert!(!schema_serve.contains("delegate_to_worker"));
+        assert!(!schema_serve.contains("delegate_to_agent"));
 
-        registry.set_delegate_to_worker_enabled(true);
-        assert!(registry.is_tool_allowed("delegate_to_worker"));
+        registry.set_delegate_to_agent_enabled(true);
+        assert!(registry.is_tool_allowed("delegate_to_agent"));
         let defs = registry.tool_definitions();
         let entry = defs
             .iter()
-            .find(|t| t["function"]["name"] == "delegate_to_worker")
-            .expect("delegate_to_worker schema present");
+            .find(|t| t["function"]["name"] == "delegate_to_agent")
+            .expect("delegate_to_agent schema present");
         let req = entry["function"]["parameters"]["required"]
             .as_array()
             .unwrap();
-        assert!(req.iter().any(|v| v == "worker_name"));
+        assert!(req.iter().any(|v| v == "agent_name"));
         assert!(req.iter().any(|v| v == "prompt"));
     }
 }

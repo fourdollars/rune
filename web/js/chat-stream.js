@@ -1,5 +1,5 @@
 import './state.js';
-globalThis.appendToLastAssistant = function appendToLastAssistant(token, nickname = null, isWorker = false) {
+globalThis.appendToLastAssistant = function appendToLastAssistant(token, nickname = null, isRemoteAgent = false) {
     if (!currentAssistantEl) {
         const div = document.createElement('div');
         div.className = 'chat-msg assistant';
@@ -7,7 +7,7 @@ globalThis.appendToLastAssistant = function appendToLastAssistant(token, nicknam
         const sender = document.createElement('div');
         sender.className = 'sender';
         const nameSpan = document.createElement('span');
-        nameSpan.textContent = isWorker
+        nameSpan.textContent = isRemoteAgent
             ? (nickname && nickname.startsWith('🖥') ? nickname : `🖥 ${nickname || 'agent'}`)
             : ((nickname && nickname !== 'ᚱᚢᚾᛖ') ? nickname : 'ᚱ');
         const timeSpan = document.createElement('span');
@@ -47,7 +47,7 @@ globalThis.finalizeAssistantMessage = function finalizeAssistantMessage() {
     currentAssistantDiv = null;
 };
 
-globalThis.attachMetaToLastAssistant = function attachMetaToLastAssistant(model, tokIn, tokOut, ctxTokens, ctxWindow, steps, toolCalls, thinking, durationMs, isWorker = false) {
+globalThis.attachMetaToLastAssistant = function attachMetaToLastAssistant(model, tokIn, tokOut, ctxTokens, ctxWindow, steps, toolCalls, thinking, durationMs, isRemoteAgent = false) {
     const target = currentAssistantDiv || chatMessages.querySelector('.chat-msg.assistant:last-child');
     if (!target) return;
     const sender = target.querySelector('.sender');
@@ -81,8 +81,8 @@ globalThis.attachMetaToLastAssistant = function attachMetaToLastAssistant(model,
             chatMessages.scrollTop = chatMessages.scrollHeight;
         }
     }
-    // Update context overlay (skip for local worker replies so cloud context usage isn't clobbered)
-    if (!isWorker && ctxWindow && ctxWindow > 0) updateContextOverlay(ctxTokens || 0, ctxWindow);
+    // Update context overlay (skip for remote agent replies so cloud context usage isn't clobbered)
+    if (!isRemoteAgent && ctxWindow && ctxWindow > 0) updateContextOverlay(ctxTokens || 0, ctxWindow);
 };
 
 globalThis.updateContextOverlay = function updateContextOverlay(ctxTokens, ctxWindow) {

@@ -31,7 +31,7 @@ globalThis.replayHistory = function replayHistory(messages) {
             const sender = document.createElement('div');
             sender.className = 'sender';
             const nameSpan = document.createElement('span');
-            nameSpan.textContent = m.is_worker
+            nameSpan.textContent = m.is_remote_agent
                 ? (m.nickname && m.nickname.startsWith('🖥') ? m.nickname : `🖥 ${m.nickname || 'agent'}`)
                 : ((m.nickname && m.nickname !== 'ᚱᚢᚾᛖ') ? m.nickname : 'ᚱ');
             sender.appendChild(nameSpan);
@@ -75,9 +75,9 @@ globalThis.replayHistory = function replayHistory(messages) {
     addSystemMessage('── current ──');
     chatMessages.scrollTop = chatMessages.scrollHeight;
 
-    // Restore context overlay from the last non-worker assistant message that has context_tokens (Q1)
+    // Restore context overlay from the last non-remote-agent assistant message that has context_tokens (Q1)
     const lastWithCtx = [...messages].reverse().find(
-        m => m.role === 'assistant' && !m.is_worker && m.context_tokens != null && m.model
+        m => m.role === 'assistant' && !m.is_remote_agent && m.context_tokens != null && m.model
     );
     if (lastWithCtx) {
         const modelEntry = availableModels.find(m => m.id === lastWithCtx.model);
@@ -176,22 +176,22 @@ function closeOnlineUsers() {
 }
 globalThis.closeOnlineUsers = closeOnlineUsers;
 
-function updateOnlineWorkers(workers) {
-    const list = Array.isArray(workers) ? workers : [];
-    globalThis.onlineWorkers = list;
-    const wrapper = document.getElementById('online-workers-wrapper');
+function updateOnlineAgents(agents) {
+    const list = Array.isArray(agents) ? agents : [];
+    globalThis.onlineAgents = list;
+    const wrapper = document.getElementById('online-agents-wrapper');
     const guest = typeof isGuest !== 'undefined' && isGuest;
     if (wrapper) {
         wrapper.classList.toggle('hidden', guest || list.length === 0);
     }
-    const countEl = document.getElementById('online-workers-count');
+    const countEl = document.getElementById('online-agents-count');
     if (countEl) countEl.textContent = String(list.length);
-    const popoverLabel = document.getElementById('online-workers-popover-label');
+    const popoverLabel = document.getElementById('online-agents-popover-label');
     if (popoverLabel) popoverLabel.textContent = list.length === 1 ? 'Agent' : 'Agents';
-    const popoverCount = document.getElementById('online-workers-popover-count');
+    const popoverCount = document.getElementById('online-agents-popover-count');
     if (popoverCount) popoverCount.textContent = String(list.length);
 
-    const ul = document.getElementById('online-workers-list');
+    const ul = document.getElementById('online-agents-list');
     if (!ul) return;
     ul.replaceChildren();
     if (list.length === 0) {
@@ -230,7 +230,7 @@ function updateOnlineWorkers(workers) {
                 cancelBtn.addEventListener('click', async () => {
                     if (!currentNoteId) return;
                     const res = await fetch(
-                        `/api/notes/${encodeURIComponent(currentNoteId)}/workers/${encodeURIComponent(w.name)}/queue/${encodeURIComponent(item.task_id)}`,
+                        `/api/notes/${encodeURIComponent(currentNoteId)}/agents/${encodeURIComponent(w.name)}/queue/${encodeURIComponent(item.task_id)}`,
                         { method: 'DELETE', credentials: 'same-origin' }
                     );
                     if (!res.ok) {
@@ -245,13 +245,13 @@ function updateOnlineWorkers(workers) {
         ul.appendChild(li);
     });
 }
-globalThis.updateOnlineWorkers = updateOnlineWorkers;
+globalThis.updateOnlineAgents = updateOnlineAgents;
 
-function toggleOnlineWorkers() {
-    const popover = document.getElementById('online-workers-popover');
+function toggleOnlineAgents() {
+    const popover = document.getElementById('online-agents-popover');
     if (!popover) return;
     const isHidden = popover.classList.toggle('hidden');
-    const btn = document.getElementById('btn-online-workers');
+    const btn = document.getElementById('btn-online-agents');
     if (btn) btn.setAttribute('aria-expanded', String(!isHidden));
 }
-globalThis.toggleOnlineWorkers = toggleOnlineWorkers;
+globalThis.toggleOnlineAgents = toggleOnlineAgents;

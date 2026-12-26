@@ -1,5 +1,5 @@
-// Offline mock + VM DOM check for Rune Web UI remote TUI worker integration.
-// Run with: node tests/worker_ui_check.js
+// Offline mock + VM DOM check for Rune Web UI remote agent integration.
+// Run with: node tests/remote_agent_ui_check.js
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -7,30 +7,30 @@ const vm = require('vm');
 
 const webDir = path.join(__dirname, '..', 'web', 'js');
 
-// 1. Regression guard: EventSource MUST subscribe to `workers_update`.
+// 1. Regression guard: EventSource MUST subscribe to `agents_update`.
 const sseSrc = fs.readFileSync(path.join(webDir, 'sse.js'), 'utf8');
 assert(
-    sseSrc.includes("'workers_update'"),
-    'web/js/sse.js eventTypes is missing workers_update'
+    sseSrc.includes("'agents_update'"),
+    'web/js/sse.js eventTypes is missing agents_update'
 );
 
-// 2. Verify sse-events.js dispatches workers_update and passes nickname/is_worker.
+// 2. Verify sse-events.js dispatches agents_update and passes nickname/is_remote_agent.
 const sseEventsSrc = fs.readFileSync(path.join(webDir, 'sse-events.js'), 'utf8');
-assert(sseEventsSrc.includes("case 'workers_update':"));
-assert(sseEventsSrc.includes('updateOnlineWorkers(msg.workers)'));
+assert(sseEventsSrc.includes("case 'agents_update':"));
+assert(sseEventsSrc.includes('updateOnlineAgents(msg.agents)'));
 assert(sseEventsSrc.includes('msg.nickname'));
-assert(sseEventsSrc.includes('msg.is_worker'));
+assert(sseEventsSrc.includes('msg.is_remote_agent'));
 
-// 3. Verify chat-history.js excludes is_worker from context overlay restore, prefixes 🖥, and renders AI badge.
+// 3. Verify chat-history.js excludes is_remote_agent from context overlay restore, prefixes 🖥, and renders AI badge.
 const historySrc = fs.readFileSync(path.join(webDir, 'chat-history.js'), 'utf8');
-assert(historySrc.includes('!m.is_worker'));
+assert(historySrc.includes('!m.is_remote_agent'));
 assert(historySrc.includes('my_queued_items'));
 assert(historySrc.includes('w.allow_ai'));
 assert(historySrc.includes('🖥 ${m.nickname'));
 
-// 4. Verify chat-stream.js skips context overlay when isWorker is true and prefixes 🖥.
+// 4. Verify chat-stream.js skips context overlay when isRemoteAgent is true and prefixes 🖥.
 const streamSrc = fs.readFileSync(path.join(webDir, 'chat-stream.js'), 'utf8');
-assert(streamSrc.includes('!isWorker && ctxWindow && ctxWindow > 0'));
+assert(streamSrc.includes('!isRemoteAgent && ctxWindow && ctxWindow > 0'));
 assert(streamSrc.includes('🖥 ${nickname'));
 
 // 5. Verify autocomplete.js triggers on line-start `!`.
@@ -89,11 +89,11 @@ function createMockDom() {
         }
         remove() {}
     }
-    new El('div', 'online-workers-wrapper');
-    new El('span', 'online-workers-count');
-    const popoverLabel = new El('span', 'online-workers-popover-label');
-    const popoverCount = new El('span', 'online-workers-popover-count');
-    const list = new El('ul', 'online-workers-list');
+    new El('div', 'online-agents-wrapper');
+    new El('span', 'online-agents-count');
+    const popoverLabel = new El('span', 'online-agents-popover-label');
+    const popoverCount = new El('span', 'online-agents-popover-count');
+    const list = new El('ul', 'online-agents-list');
     const chatMessages = new El('div', 'chat-messages');
 
     const ctxCalls = [];
@@ -132,14 +132,14 @@ function createMockDom() {
 const dom = createMockDom();
 
 // 7a. Singular vs plural header & row format
-dom.ctx.updateOnlineWorkers([
+dom.ctx.updateOnlineAgents([
     { name: 'weather', workspace: 'mini', status: 'idle', allow_others: false, allow_ai: true, queue_len: 0 },
 ]);
 assert.strictEqual(dom.popoverLabel.textContent, 'Agent');
 assert.strictEqual(dom.popoverCount.textContent, '1');
 assert.strictEqual(dom.list.children[0].children[0].textContent, '🟢 weather (mini) · only you · AI');
 
-dom.ctx.updateOnlineWorkers([
+dom.ctx.updateOnlineAgents([
     { name: 'weather', workspace: 'mini', status: 'busy', allow_others: true, allow_ai: true, queue_len: 2 },
     { name: 'lab', workspace: 'ops', status: 'idle', allow_others: true, allow_ai: false, queue_len: 0 },
 ]);
@@ -147,23 +147,23 @@ assert.strictEqual(dom.popoverLabel.textContent, 'Agents');
 assert.strictEqual(dom.popoverCount.textContent, '2');
 assert.strictEqual(dom.list.children[0].children[0].textContent, '🟡 weather (mini) · +2 queued · shared · AI');
 
-dom.ctx.updateOnlineWorkers([]);
+dom.ctx.updateOnlineAgents([]);
 assert.strictEqual(dom.popoverLabel.textContent, 'Agents');
 assert.strictEqual(dom.popoverCount.textContent, '0');
 assert.strictEqual(dom.list.children[0].textContent, 'No agents online');
 
 // 7b. replayHistory: 🖥 prefix, legacy (TUI), no double-prefix, and context overlay isolation
 dom.ctx.replayHistory([
-    { role: 'assistant', nickname: 'ᚱᚢᚾᛖ', content: 'cloud', model: 'm-cloud', context_tokens: 100, is_worker: false },
-    { role: 'assistant', nickname: 'weather (mini)', content: 'new', model: 'openrouter/auto', thinking: 'low', context_tokens: 999, is_worker: true },
-    { role: 'assistant', nickname: 'weather (TUI)', content: 'old', model: 'openrouter/auto', context_tokens: 888, is_worker: true },
-    { role: 'assistant', nickname: '🖥 weather (mini)', content: 'prefixed', model: 'openrouter/auto', context_tokens: 777, is_worker: true },
+    { role: 'assistant', nickname: 'ᚱᚢᚾᛖ', content: 'cloud', model: 'm-cloud', context_tokens: 100, is_remote_agent: false },
+    { role: 'assistant', nickname: 'weather (mini)', content: 'new', model: 'openrouter/auto', thinking: 'low', context_tokens: 999, is_remote_agent: true },
+    { role: 'assistant', nickname: 'weather (TUI)', content: 'old', model: 'openrouter/auto', context_tokens: 888, is_remote_agent: true },
+    { role: 'assistant', nickname: '🖥 weather (mini)', content: 'prefixed', model: 'openrouter/auto', context_tokens: 777, is_remote_agent: true },
 ]);
 const msgSenders = dom.chatMessages.children.map(d => d.querySelector('.sender').children[0].textContent);
 assert.deepStrictEqual(msgSenders, ['ᚱ', '🖥 weather (mini)', '🖥 weather (TUI)', '🖥 weather (mini)']);
-assert.deepStrictEqual(dom.ctxCalls, [{ tok: 100, win: 128000 }], 'replayHistory must restore context overlay from last non-worker message only');
+assert.deepStrictEqual(dom.ctxCalls, [{ tok: 100, win: 128000 }], 'replayHistory must restore context overlay from last non-remote-agent message only');
 
-// 7c. Live streaming: appendToLastAssistant & attachMetaToLastAssistant skip context overlay for workers
+// 7c. Live streaming: appendToLastAssistant & attachMetaToLastAssistant skip context overlay for remote agents
 dom.chatMessages.children = [];
 dom.ctx.currentAssistantEl = null;
 dom.ctx.currentAssistantDiv = null;
@@ -174,6 +174,6 @@ assert.strictEqual(
 );
 const beforeCalls = dom.ctxCalls.length;
 dom.ctx.attachMetaToLastAssistant('openrouter/auto', 10, 5, 500, 128000, 1, 0, 'low', 120, true);
-assert.strictEqual(dom.ctxCalls.length, beforeCalls, 'worker meta must not update context overlay');
+assert.strictEqual(dom.ctxCalls.length, beforeCalls, 'remote agent meta must not update context overlay');
 
-console.log('worker_ui_check: ALL PASSED');
+console.log('remote_agent_ui_check: ALL PASSED');

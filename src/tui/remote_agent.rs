@@ -1,4 +1,4 @@
-//! Remote TUI Worker client (SSE control channel + HTTP POST event reporting + isolated Agent runner).
+//! Remote Agent client (SSE control channel + HTTP POST event reporting + isolated Agent runner).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,8 +15,8 @@ use crate::cli::init_provider;
 use crate::config::RuneConfig;
 use crate::markdown_store::{NotesAuth, RuneNotesStore};
 use crate::notes_auth::CredentialsStore;
-use crate::tui::app::{AppMsg, QueuedTaskInfo, RemoteTaskInfo, WorkerConnStatus};
-use crate::workspace::{ResolvedWorkspace, WorkerConfig, WorkspaceBackendKind};
+use crate::tui::app::{AppMsg, QueuedTaskInfo, RemoteAgentConnStatus, RemoteTaskInfo};
+use crate::workspace::{RemoteAgentConfig, ResolvedWorkspace, WorkspaceBackendKind};
 
 pub const TOKEN_BATCH_INTERVAL: Duration = Duration::from_millis(60);
 pub const TOKEN_BATCH_BYTES: usize = 256;
@@ -33,13 +33,13 @@ pub fn build_remote_agent_config(base: &RuneConfig, model: &str, thinking: &str)
 }
 
 /// Format the registration notice listing effective remote allowlist rules and `work_dir` RW reminder.
-pub fn format_registration_notice(worker_name: &str, cfg: &RuneConfig) -> String {
+pub fn format_registration_notice(agent_name: &str, cfg: &RuneConfig) -> String {
     let tools = &cfg.policy.allowed_tools;
     let cmds = &cfg.policy.allowed_commands;
     if tools.is_empty() && cmds.is_empty() {
         return format!(
-            "[remote] Worker '{}' online. Policy forced to allowlist — currently Default-Deny (no tools/commands allowed).",
-            worker_name
+            "[remote] Agent '{}' online. Policy forced to allowlist — currently Default-Deny (no tools/commands allowed).",
+            agent_name
         );
     }
     let has_write = tools.iter().any(|t| t == "*" || t == "write_file");
@@ -49,8 +49,8 @@ pub fn format_registration_notice(worker_name: &str, cfg: &RuneConfig) -> String
         ""
     };
     format!(
-        "[remote] Worker '{}' online (allowlist). allowed_tools=[{}], allowed_commands=[{}].{}",
-        worker_name,
+        "[remote] Agent '{}' online (allowlist). allowed_tools=[{}], allowed_commands=[{}].{}",
+        agent_name,
         tools.join(", "),
         cmds.join(", "),
         rw_note
@@ -66,7 +66,7 @@ pub fn next_backoff_secs(current: u64) -> u64 {
     }
 }
 
-/// Whether an HTTP status from `/workers/stream` should stop automatic reconnection.
+/// Whether an HTTP status from `/agents/stream` should stop automatic reconnection.
 pub fn is_terminal_http_status(status: StatusCode) -> bool {
     matches!(
         status,
@@ -134,7 +134,7 @@ impl SseFrameParser {
 
 #[derive(Debug, Deserialize)]
 struct WireRegistered {
-    worker_id: String,
+    agent_id: String,
     #[allow(dead_code)]
     name: String,
 }
@@ -197,7 +197,7 @@ fn apply_auth(req: reqwest::RequestBuilder, auth: &NotesAuth) -> reqwest::Reques
 struct ActiveKey {
     server_url: String,
     notebook: String,
-    worker: WorkerConfig,
+    agent: RemoteAgentConfig,
 }
 
 /// Per-connection handles so an exiting old connection loop can never clobber a newer one.
@@ -208,8 +208,8 @@ struct ConnectionHandle {
     active_task_cancel: Arc<Mutex<Option<(String, CancellationToken)>>>,
 }
 
-/// Owns the background SSE worker connection and active task cancellation handle.
-pub struct WorkerManager {
+/// Owns the background SSE agent connection and active task cancellation handle.
+pub struct RemoteAgentManager {
     active_key: Option<ActiveKey>,
     conn: Option<ConnectionHandle>,
     runtime_model: Arc<std::sync::Mutex<String>>,
@@ -220,7 +220,7 @@ pub struct WorkerManager {
     http: reqwest::Client,
 }
 
-impl WorkerManager {
+impl RemoteAgentManager {
     pub fn new(
         msg_tx: mpsc::UnboundedSender<AppMsg>,
         credentials_path: std::path::PathBuf,
@@ -257,7 +257,7 @@ impl WorkerManager {
         }
     }
 
-    /// Reconcile the background worker connection against the active workspace.
+    /// Reconcile the background agent connection against the active workspace.
     pub fn reconcile(
         &mut self,
         workspace: Option<&ResolvedWorkspace>,
@@ -270,14 +270,14 @@ impl WorkerManager {
                 return None;
             }
             let notes = ws.config.notes.as_ref()?;
-            let worker = ws.config.worker.as_ref()?;
-            if !worker.enabled {
+            let agent = ws.config.remote_agent.as_ref()?;
+            if !agent.enabled {
                 return None;
             }
             Some(ActiveKey {
                 server_url: notes.url.trim_end_matches('/').to_string(),
                 notebook: notes.notebook.clone(),
-                worker: worker.clone(),
+                agent: agent.clone(),
             })
         });
 
@@ -322,21 +322,21 @@ impl WorkerManager {
                 if conn_cancel.is_cancelled() {
                     break;
                 }
-                let _ = msg_tx.send(AppMsg::WorkerStatus {
-                    status: WorkerConnStatus::Connecting,
-                    name: Some(key.worker.name.clone()),
+                let _ = msg_tx.send(AppMsg::RemoteAgentStatus {
+                    status: RemoteAgentConnStatus::Connecting,
+                    name: Some(key.agent.name.clone()),
                 });
 
                 let mut url = format!(
-                    "{}/api/notes/{}/workers/stream?name={}&allow_others={}&allow_ai={}&workspace={}",
+                    "{}/api/notes/{}/agents/stream?name={}&allow_others={}&allow_ai={}&workspace={}",
                     key.server_url,
                     pct_encode(&key.notebook),
-                    pct_encode(&key.worker.name),
-                    key.worker.allow_others,
-                    key.worker.allow_ai,
+                    pct_encode(&key.agent.name),
+                    key.agent.allow_others,
+                    key.agent.allow_ai,
                     pct_encode(&ws_name),
                 );
-                if let Some(ref desc) = key.worker.description {
+                if let Some(ref desc) = key.agent.description {
                     if !desc.trim().is_empty() {
                         url.push_str("&description=");
                         url.push_str(&pct_encode(desc));
@@ -352,9 +352,9 @@ impl WorkerManager {
                 let resp = match resp {
                     Ok(r) => r,
                     Err(e) => {
-                        let _ = msg_tx.send(AppMsg::WorkerStatus {
-                            status: WorkerConnStatus::Error(e.to_string()),
-                            name: Some(key.worker.name.clone()),
+                        let _ = msg_tx.send(AppMsg::RemoteAgentStatus {
+                            status: RemoteAgentConnStatus::Error(e.to_string()),
+                            name: Some(key.agent.name.clone()),
                         });
                         tokio::select! {
                             _ = conn_cancel.cancelled() => break,
@@ -377,15 +377,15 @@ impl WorkerManager {
                             )
                         }
                         StatusCode::CONFLICT => format!(
-                            "[remote] Worker name '{}' is already registered by another user; rename it in workspace settings.",
-                            key.worker.name
+                            "[remote] Agent name '{}' is already registered by another user; rename it in workspace settings.",
+                            key.agent.name
                         ),
-                        _ => format!("[remote] Worker stream failed ({}): {}", status.as_u16(), body),
+                        _ => format!("[remote] Agent stream failed ({}): {}", status.as_u16(), body),
                     };
-                    let _ = msg_tx.send(AppMsg::WorkerNotice(notice));
-                    let _ = msg_tx.send(AppMsg::WorkerStatus {
-                        status: WorkerConnStatus::Error(format!("HTTP {}", status.as_u16())),
-                        name: Some(key.worker.name.clone()),
+                    let _ = msg_tx.send(AppMsg::RemoteAgentNotice(notice));
+                    let _ = msg_tx.send(AppMsg::RemoteAgentStatus {
+                        status: RemoteAgentConnStatus::Error(format!("HTTP {}", status.as_u16())),
+                        name: Some(key.agent.name.clone()),
                     });
                     if is_terminal_http_status(status) {
                         break;
@@ -401,7 +401,7 @@ impl WorkerManager {
                 backoff = 1;
                 let mut stream = resp.bytes_stream();
                 let mut parser = SseFrameParser::default();
-                let mut worker_id: Option<String> = None;
+                let mut agent_id: Option<String> = None;
                 let mut replaced = false;
 
                 loop {
@@ -422,20 +422,20 @@ impl WorkerManager {
                     };
                     for frame in parser.push_bytes(&bytes) {
                         match frame.event.as_str() {
-                            "worker_registered" => {
+                            "agent_registered" => {
                                 if let Ok(reg) = serde_json::from_str::<WireRegistered>(&frame.data)
                                 {
                                     let ev_url = format!(
-                                        "{}/api/notes/{}/workers/{}/events",
+                                        "{}/api/notes/{}/agents/{}/events",
                                         key.server_url,
                                         pct_encode(&key.notebook),
-                                        pct_encode(&reg.worker_id),
+                                        pct_encode(&reg.agent_id),
                                     );
                                     *events_url_slot.lock().await = Some(ev_url);
-                                    worker_id = Some(reg.worker_id);
-                                    let _ = msg_tx.send(AppMsg::WorkerStatus {
-                                        status: WorkerConnStatus::Online,
-                                        name: Some(key.worker.name.clone()),
+                                    agent_id = Some(reg.agent_id);
+                                    let _ = msg_tx.send(AppMsg::RemoteAgentStatus {
+                                        status: RemoteAgentConnStatus::Online,
+                                        name: Some(key.agent.name.clone()),
                                     });
                                     let remote_cfg = {
                                         let cur_model = runtime_model
@@ -452,12 +452,12 @@ impl WorkerManager {
                                             &cur_thinking,
                                         )
                                     };
-                                    let _ = msg_tx.send(AppMsg::WorkerNotice(
-                                        format_registration_notice(&key.worker.name, &remote_cfg),
+                                    let _ = msg_tx.send(AppMsg::RemoteAgentNotice(
+                                        format_registration_notice(&key.agent.name, &remote_cfg),
                                     ));
                                 }
                             }
-                            "worker_queue_sync" => {
+                            "agent_queue_sync" => {
                                 if let Ok(sync) = serde_json::from_str::<WireQueueSync>(&frame.data)
                                 {
                                     let items = sync
@@ -472,22 +472,22 @@ impl WorkerManager {
                                             position: q.position,
                                         })
                                         .collect();
-                                    let _ = msg_tx.send(AppMsg::WorkerQueueSync(items));
+                                    let _ = msg_tx.send(AppMsg::RemoteAgentQueueSync(items));
                                 }
                             }
-                            "worker_replaced" => {
+                            "agent_replaced" => {
                                 replaced = true;
-                                let _ = msg_tx.send(AppMsg::WorkerNotice(format!(
-                                    "[remote] Worker '{}' was replaced by another connection with the same account; auto-reconnect stopped.",
-                                    key.worker.name
+                                let _ = msg_tx.send(AppMsg::RemoteAgentNotice(format!(
+                                    "[remote] Agent '{}' was replaced by another connection with the same account; auto-reconnect stopped.",
+                                    key.agent.name
                                 )));
-                                let _ = msg_tx.send(AppMsg::WorkerStatus {
-                                    status: WorkerConnStatus::Offline,
+                                let _ = msg_tx.send(AppMsg::RemoteAgentStatus {
+                                    status: RemoteAgentConnStatus::Offline,
                                     name: None,
                                 });
                                 break;
                             }
-                            "worker_cancel" => {
+                            "agent_cancel" => {
                                 if let Ok(c) = serde_json::from_str::<WireCancel>(&frame.data) {
                                     let mut guard = active_task_cancel.lock().await;
                                     if guard.as_ref().is_some_and(|(id, _)| id == &c.task_id) {
@@ -497,24 +497,24 @@ impl WorkerManager {
                                     }
                                 }
                             }
-                            "worker_task" => {
+                            "agent_task" => {
                                 if let Ok(task) = serde_json::from_str::<WireTask>(&frame.data) {
-                                    if let Some(ref wid) = worker_id {
+                                    if let Some(ref wid) = agent_id {
                                         let ev_url = format!(
-                                            "{}/api/notes/{}/workers/{}/events",
+                                            "{}/api/notes/{}/agents/{}/events",
                                             key.server_url,
                                             pct_encode(&key.notebook),
                                             pct_encode(wid),
                                         );
                                         if active_task_cancel.lock().await.is_some() {
-                                            let _ = post_worker_event(
+                                            let _ = post_agent_event(
                                                 &http,
                                                 &ev_url,
                                                 &auth,
                                                 serde_json::json!({
                                                     "type": "error",
                                                     "task_id": task.task_id,
-                                                    "message": "Worker busy"
+                                                    "message": "Agent busy"
                                                 }),
                                             )
                                             .await;
@@ -540,7 +540,7 @@ impl WorkerManager {
                                         let work_dir_t = work_dir.clone();
                                         let server_url_t = key.server_url.clone();
                                         let notebook_t = key.notebook.clone();
-                                        let wname_t = key.worker.name.clone();
+                                        let wname_t = key.agent.name.clone();
 
                                         tokio::spawn(async move {
                                             run_remote_task(
@@ -576,9 +576,9 @@ impl WorkerManager {
                 if replaced || conn_cancel.is_cancelled() {
                     break;
                 }
-                let _ = msg_tx.send(AppMsg::WorkerStatus {
-                    status: WorkerConnStatus::Offline,
-                    name: Some(key.worker.name.clone()),
+                let _ = msg_tx.send(AppMsg::RemoteAgentStatus {
+                    status: RemoteAgentConnStatus::Offline,
+                    name: Some(key.agent.name.clone()),
                 });
                 tokio::select! {
                     _ = conn_cancel.cancelled() => break,
@@ -609,7 +609,7 @@ impl WorkerManager {
             }
             if let Some(url) = events_url.lock().await.clone() {
                 let auth_val = auth.lock().await.clone();
-                let _ = post_worker_event(
+                let _ = post_agent_event(
                     &http,
                     &url,
                     &auth_val,
@@ -634,7 +634,7 @@ impl WorkerManager {
         tokio::spawn(async move {
             if let Some(url) = events_url.lock().await.clone() {
                 let auth_val = auth.lock().await.clone();
-                let _ = post_worker_event(
+                let _ = post_agent_event(
                     &http,
                     &url,
                     &auth_val,
@@ -654,15 +654,15 @@ impl WorkerManager {
             conn.conn_cancel.cancel();
         }
         self.active_key = None;
-        let _ = self.msg_tx.send(AppMsg::WorkerQueueSync(Vec::new()));
-        let _ = self.msg_tx.send(AppMsg::WorkerStatus {
-            status: WorkerConnStatus::Offline,
+        let _ = self.msg_tx.send(AppMsg::RemoteAgentQueueSync(Vec::new()));
+        let _ = self.msg_tx.send(AppMsg::RemoteAgentStatus {
+            status: RemoteAgentConnStatus::Offline,
             name: None,
         });
     }
 }
 
-async fn post_worker_event(
+async fn post_agent_event(
     http: &reqwest::Client,
     events_url: &str,
     auth: &NotesAuth,
@@ -691,7 +691,7 @@ async fn run_remote_task(
     work_dir: std::path::PathBuf,
     server_url: String,
     notebook: String,
-    worker_name: String,
+    agent_name: String,
     task: WireTask,
 ) {
     let started = Instant::now();
@@ -699,15 +699,15 @@ async fn run_remote_task(
     let prefix = if is_ai_delegate {
         format!(
             "[remote:ai] {}'s AI → !{}: {}",
-            task.caller, worker_name, task.prompt
+            task.caller, agent_name, task.prompt
         )
     } else {
         format!(
             "[remote] {} → !{}: {}",
-            task.caller, worker_name, task.prompt
+            task.caller, agent_name, task.prompt
         )
     };
-    let _ = msg_tx.send(AppMsg::WorkerTaskStarted(RemoteTaskInfo {
+    let _ = msg_tx.send(AppMsg::RemoteAgentTaskStarted(RemoteTaskInfo {
         task_id: task.task_id.clone(),
         session_id: task.session_id.clone(),
         caller: task.caller.clone(),
@@ -715,7 +715,7 @@ async fn run_remote_task(
         prompt: task.prompt.clone(),
         started_at: started,
     }));
-    let _ = msg_tx.send(AppMsg::WorkerNotice(prefix));
+    let _ = msg_tx.send(AppMsg::RemoteAgentNotice(prefix));
 
     let remote_cfg = build_remote_agent_config(&base_config, &model, &thinking);
     let provider = init_provider(&remote_cfg);
@@ -747,7 +747,7 @@ async fn run_remote_task(
             let tid_c = tid_tool.clone();
             let _ = ev_tx.send((false, String::new()));
             tokio::spawn(async move {
-                let _ = post_worker_event(
+                let _ = post_agent_event(
                     &http_c,
                     &url_c,
                     &auth_c,
@@ -780,7 +780,7 @@ async fn run_remote_task(
                             buf.push_str(&chunk);
                             if buf.len() >= TOKEN_BATCH_BYTES {
                                 let payload = std::mem::take(&mut buf);
-                                let _ = post_worker_event(
+                                let _ = post_agent_event(
                                     &http_up,
                                     &url_up,
                                     &auth_up,
@@ -795,7 +795,7 @@ async fn run_remote_task(
                         Some((false, _)) => {
                             if !buf.is_empty() {
                                 let payload = std::mem::take(&mut buf);
-                                let _ = post_worker_event(
+                                let _ = post_agent_event(
                                     &http_up,
                                     &url_up,
                                     &auth_up,
@@ -810,7 +810,7 @@ async fn run_remote_task(
                         None => {
                             if !buf.is_empty() {
                                 let payload = std::mem::take(&mut buf);
-                                let _ = post_worker_event(
+                                let _ = post_agent_event(
                                     &http_up,
                                     &url_up,
                                     &auth_up,
@@ -828,7 +828,7 @@ async fn run_remote_task(
                 _ = tick.tick() => {
                     if !buf.is_empty() {
                         let payload = std::mem::take(&mut buf);
-                        let _ = post_worker_event(
+                        let _ = post_agent_event(
                             &http_up,
                             &url_up,
                             &auth_up,
@@ -864,11 +864,11 @@ async fn run_remote_task(
 
     match outcome {
         None => {
-            let _ = msg_tx.send(AppMsg::WorkerNotice(format!("{} cancelled", tag)));
+            let _ = msg_tx.send(AppMsg::RemoteAgentNotice(format!("{} cancelled", tag)));
         }
         Some(stop) => {
             if !is_ai_delegate {
-                let _ = post_worker_event(
+                let _ = post_agent_event(
                     &http,
                     &events_url,
                     &auth,
@@ -890,7 +890,7 @@ async fn run_remote_task(
             }
             match stop {
                 StopReason::FinalAnswer(ans) => {
-                    let _ = post_worker_event(
+                    let _ = post_agent_event(
                         &http,
                         &events_url,
                         &auth,
@@ -901,13 +901,13 @@ async fn run_remote_task(
                         }),
                     )
                     .await;
-                    let _ = msg_tx.send(AppMsg::WorkerNotice(format!(
+                    let _ = msg_tx.send(AppMsg::RemoteAgentNotice(format!(
                         "{} done ({:.1}s)",
                         tag, elapsed_s
                     )));
                 }
                 StopReason::Error(err) => {
-                    let _ = post_worker_event(
+                    let _ = post_agent_event(
                         &http,
                         &events_url,
                         &auth,
@@ -918,11 +918,12 @@ async fn run_remote_task(
                         }),
                     )
                     .await;
-                    let _ = msg_tx.send(AppMsg::WorkerNotice(format!("{} error: {}", tag, err)));
+                    let _ =
+                        msg_tx.send(AppMsg::RemoteAgentNotice(format!("{} error: {}", tag, err)));
                 }
                 other => {
                     let msg = format!("{:?}", other);
-                    let _ = post_worker_event(
+                    let _ = post_agent_event(
                         &http,
                         &events_url,
                         &auth,
@@ -933,7 +934,10 @@ async fn run_remote_task(
                         }),
                     )
                     .await;
-                    let _ = msg_tx.send(AppMsg::WorkerNotice(format!("{} stopped: {}", tag, msg)));
+                    let _ = msg_tx.send(AppMsg::RemoteAgentNotice(format!(
+                        "{} stopped: {}",
+                        tag, msg
+                    )));
                 }
             }
         }
@@ -945,7 +949,7 @@ async fn run_remote_task(
             guard.take();
         }
     }
-    let _ = msg_tx.send(AppMsg::WorkerTaskEnded(task.task_id));
+    let _ = msg_tx.send(AppMsg::RemoteAgentTaskEnded(task.task_id));
 }
 
 #[cfg(test)]
@@ -967,24 +971,24 @@ mod tests {
     }
 
     #[test]
-    fn test_sse_frame_parser_worker_events() {
+    fn test_sse_frame_parser_agent_events() {
         let mut parser = SseFrameParser::default();
         assert!(parser.push_chunk(": keep-alive\n\n").is_empty());
 
-        let frames1 = parser.push_chunk("event: worker_registered\r\ndata: {\"worker_id\":\"abc\"");
+        let frames1 = parser.push_chunk("event: agent_registered\r\ndata: {\"agent_id\":\"abc\"");
         assert!(frames1.is_empty());
         let frames2 = parser.push_chunk(",\"name\":\"dev\"}\r\n\r\n");
         assert_eq!(frames2.len(), 1);
-        assert_eq!(frames2[0].event, "worker_registered");
-        assert_eq!(frames2[0].data, r#"{"worker_id":"abc","name":"dev"}"#);
+        assert_eq!(frames2[0].event, "agent_registered");
+        assert_eq!(frames2[0].data, r#"{"agent_id":"abc","name":"dev"}"#);
 
         let frames3 = parser.push_chunk(
-            "event: worker_replaced\ndata: {\"type\":\"worker_replaced\"}\n\n\
-             event: worker_cancel\ndata: {\"task_id\":\"t1\"}\n\n",
+            "event: agent_replaced\ndata: {\"type\":\"agent_replaced\"}\n\n\
+             event: agent_cancel\ndata: {\"task_id\":\"t1\"}\n\n",
         );
         assert_eq!(frames3.len(), 2);
-        assert_eq!(frames3[0].event, "worker_replaced");
-        assert_eq!(frames3[1].event, "worker_cancel");
+        assert_eq!(frames3[0].event, "agent_replaced");
+        assert_eq!(frames3[1].event, "agent_cancel");
     }
 
     #[test]
@@ -1025,7 +1029,7 @@ mod tests {
 
     #[test]
     fn test_sse_frame_parser_handles_split_utf8_bytes() {
-        let raw = "event: worker_task\r\ndata: {\"prompt\":\"你好世界🚀\"}\r\n\r\n";
+        let raw = "event: agent_task\r\ndata: {\"prompt\":\"你好世界🚀\"}\r\n\r\n";
         let bytes = raw.as_bytes();
         // Split right inside multi-byte UTF-8 sequence of '你' (3 bytes) and '🚀' (4 bytes)
         let mid_cjk = raw.find('你').unwrap() + 1;
@@ -1036,7 +1040,7 @@ mod tests {
         assert!(parser.push_bytes(&bytes[mid_cjk..mid_emoji]).is_empty());
         let frames = parser.push_bytes(&bytes[mid_emoji..]);
         assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].event, "worker_task");
+        assert_eq!(frames[0].event, "agent_task");
         assert_eq!(frames[0].data, "{\"prompt\":\"你好世界🚀\"}");
     }
 
@@ -1044,7 +1048,7 @@ mod tests {
     fn test_sync_model_thinking_updates_without_reconnect() {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let (tx, _rx) = mpsc::unbounded_channel();
-        let mgr = WorkerManager::new(
+        let mgr = RemoteAgentManager::new(
             tx,
             std::path::PathBuf::from("/tmp/unused-creds.json"),
             RuneConfig::default(),

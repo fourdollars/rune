@@ -49,9 +49,9 @@ pub struct ChatRecord {
     /// Archive filename if this record was found in archives (search only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archive_file: Option<String>,
-    /// True when this message was produced by a remote TUI worker (`!name` command).
+    /// True when this message was produced by a remote agent (`!name` command).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub is_worker: bool,
+    pub is_remote_agent: bool,
 }
 
 fn default_session_id() -> String {
@@ -146,7 +146,7 @@ fn init_schema(conn: &Connection) -> anyhow::Result<()> {
             thinking       TEXT,
             context_tokens INTEGER,
             duration_ms    INTEGER,
-            is_worker      INTEGER NOT NULL DEFAULT 0
+            is_remote_agent      INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_messages_session
             ON messages(note_id, id);
@@ -225,7 +225,8 @@ fn init_schema(conn: &Connection) -> anyhow::Result<()> {
         "ALTER TABLE messages ADD COLUMN thinking TEXT",
         "ALTER TABLE messages ADD COLUMN context_tokens INTEGER",
         "ALTER TABLE messages ADD COLUMN duration_ms INTEGER",
-        "ALTER TABLE messages ADD COLUMN is_worker INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE messages RENAME COLUMN is_remote_agent TO is_remote_agent",
+        "ALTER TABLE messages ADD COLUMN is_remote_agent INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE sessions ADD COLUMN public INTEGER DEFAULT 0",
         "ALTER TABLE sessions ADD COLUMN model_override TEXT",
         "ALTER TABLE sessions ADD COLUMN icon TEXT",
@@ -361,8 +362,8 @@ impl ChatDb {
         )
     }
 
-    /// Insert a remote TUI worker message (`is_worker = 1`) with optional metadata.
-    pub fn insert_worker_session_with_meta(
+    /// Insert a remote agent message (`is_remote_agent = 1`) with optional metadata.
+    pub fn insert_remote_agent_session_with_meta(
         &self,
         note_id: &str,
         session_id: &str,
@@ -412,7 +413,7 @@ impl ChatDb {
         thinking: Option<&str>,
         context_tokens: Option<i32>,
         duration_ms: Option<u64>,
-        is_worker: bool,
+        is_remote_agent: bool,
     ) -> anyhow::Result<i64> {
         let conn = self.conn.lock().unwrap();
         let ts = std::time::SystemTime::now()
@@ -425,7 +426,7 @@ impl ChatDb {
             session_id
         };
         conn.execute(
-            "INSERT INTO messages (note_id, session_id, role, nickname, content, created_at, model, tokens_in, tokens_out, steps, tool_calls, thinking, context_tokens, duration_ms, is_worker)
+            "INSERT INTO messages (note_id, session_id, role, nickname, content, created_at, model, tokens_in, tokens_out, steps, tool_calls, thinking, context_tokens, duration_ms, is_remote_agent)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
             params![
                 note_id,
@@ -442,7 +443,7 @@ impl ChatDb {
                 thinking,
                 context_tokens,
                 duration_ms.map(|d| d as i64),
-                i32::from(is_worker),
+                i32::from(is_remote_agent),
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -506,7 +507,7 @@ impl ChatDb {
             session_id
         };
         let mut stmt = conn.prepare(
-            "SELECT id, note_id, session_id, role, nickname, content, created_at, model, tokens_in, tokens_out, steps, tool_calls, thinking, context_tokens, duration_ms, is_worker
+            "SELECT id, note_id, session_id, role, nickname, content, created_at, model, tokens_in, tokens_out, steps, tool_calls, thinking, context_tokens, duration_ms, is_remote_agent
              FROM messages
              WHERE note_id = ?1 AND session_id = ?2
              ORDER BY id DESC
@@ -535,7 +536,7 @@ impl ChatDb {
                         .flatten()
                         .map(|v| v as u64),
                     archive_file: None,
-                    is_worker: row.get::<_, i32>(15).unwrap_or(0) != 0,
+                    is_remote_agent: row.get::<_, i32>(15).unwrap_or(0) != 0,
                 })
             })?
             .filter_map(|r| r.ok())
@@ -774,9 +775,9 @@ impl ChatDb {
         .ok();
     }
 
-    /// Async wrapper for insert_worker_session_with_meta (`is_worker = 1`).
+    /// Async wrapper for insert_remote_agent_session_with_meta (`is_remote_agent = 1`).
     #[allow(clippy::too_many_arguments)]
-    pub async fn insert_worker_session_with_meta_async(
+    pub async fn insert_remote_agent_session_with_meta_async(
         &self,
         note_id: String,
         session_id: String,
@@ -794,7 +795,7 @@ impl ChatDb {
     ) {
         let db = self.clone();
         tokio::task::spawn_blocking(move || {
-            if let Err(e) = db.insert_worker_session_with_meta(
+            if let Err(e) = db.insert_remote_agent_session_with_meta(
                 &note_id,
                 &session_id,
                 &role,
@@ -809,7 +810,7 @@ impl ChatDb {
                 context_tokens,
                 duration_ms,
             ) {
-                warn!("Failed to persist worker chat message: {}", e);
+                warn!("Failed to persist remote agent chat message: {}", e);
             }
         })
         .await
@@ -1602,7 +1603,7 @@ impl ChatDb {
         };
         // Load all messages for this session
         let mut stmt = conn.prepare(
-            "SELECT id, note_id, session_id, role, nickname, content, created_at, model, tokens_in, tokens_out, steps, tool_calls, thinking, context_tokens, duration_ms, is_worker
+            "SELECT id, note_id, session_id, role, nickname, content, created_at, model, tokens_in, tokens_out, steps, tool_calls, thinking, context_tokens, duration_ms, is_remote_agent
              FROM messages WHERE note_id = ?1 AND session_id = ?2 ORDER BY id ASC",
         )?;
         let records: Vec<ChatRecord> = stmt
@@ -1628,7 +1629,7 @@ impl ChatDb {
                         .flatten()
                         .map(|v| v as u64),
                     archive_file: None,
-                    is_worker: row.get::<_, i32>(15).unwrap_or(0) != 0,
+                    is_remote_agent: row.get::<_, i32>(15).unwrap_or(0) != 0,
                 })
             })?
             .filter_map(|r| r.ok())
@@ -1719,7 +1720,7 @@ impl ChatDb {
         // 2. Search live DB
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, note_id, session_id, role, nickname, content, created_at, model, tokens_in, tokens_out, steps, tool_calls, thinking, context_tokens, duration_ms, is_worker
+            "SELECT id, note_id, session_id, role, nickname, content, created_at, model, tokens_in, tokens_out, steps, tool_calls, thinking, context_tokens, duration_ms, is_remote_agent
              FROM messages WHERE note_id = ?1 ORDER BY id ASC",
         )?;
         let live: Vec<ChatRecord> = stmt
@@ -1745,7 +1746,7 @@ impl ChatDb {
                         .flatten()
                         .map(|v| v as u64),
                     archive_file: None,
-                    is_worker: row.get::<_, i32>(15).unwrap_or(0) != 0,
+                    is_remote_agent: row.get::<_, i32>(15).unwrap_or(0) != 0,
                 })
             })?
             .filter_map(|r| r.ok())
@@ -1809,7 +1810,7 @@ impl ChatDb {
 
         for r in &records {
             tx.execute(
-                "INSERT INTO messages (note_id, session_id, role, nickname, content, created_at, model, tokens_in, tokens_out, steps, tool_calls, thinking, context_tokens, duration_ms, is_worker)
+                "INSERT INTO messages (note_id, session_id, role, nickname, content, created_at, model, tokens_in, tokens_out, steps, tool_calls, thinking, context_tokens, duration_ms, is_remote_agent)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     r.note_id,
@@ -1826,7 +1827,7 @@ impl ChatDb {
                     r.thinking,
                     r.context_tokens,
                     r.duration_ms.map(|d| d as i64),
-                    i32::from(r.is_worker),
+                    i32::from(r.is_remote_agent),
                 ],
             )?;
         }
@@ -2106,7 +2107,7 @@ mod tests {
             context_tokens: None,
             duration_ms: None,
             archive_file: None,
-            is_worker: false,
+            is_remote_agent: false,
         };
         let mut f = std::fs::File::create(&arc_path).unwrap();
         writeln!(f, "{}", serde_json::to_string(&old_rec).unwrap()).unwrap();
@@ -2893,7 +2894,7 @@ mod tests {
     }
 
     #[test]
-    fn test_is_worker_column_migration_and_default() {
+    fn test_is_remote_agent_column_migration_and_default() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("legacy.db");
         {
@@ -2925,16 +2926,16 @@ mod tests {
         let db = ChatDb::open(&db_path).unwrap();
         let rows = db.load_recent_session("Rune", "main", 10).unwrap();
         assert_eq!(rows.len(), 1);
-        assert!(!rows[0].is_worker);
+        assert!(!rows[0].is_remote_agent);
         let json = serde_json::to_string(&rows[0]).unwrap();
-        assert!(!json.contains("is_worker"));
+        assert!(!json.contains("is_remote_agent"));
     }
 
     #[tokio::test]
-    async fn test_insert_worker_session_persists_is_worker_true() {
+    async fn test_insert_remote_agent_session_persists_is_remote_agent_true() {
         let dir = tempfile::tempdir().unwrap();
-        let db = ChatDb::open(&dir.path().join("worker.db")).unwrap();
-        db.insert_worker_session_with_meta_async(
+        let db = ChatDb::open(&dir.path().join("remote_agent.db")).unwrap();
+        db.insert_remote_agent_session_with_meta_async(
             "Rune".to_string(),
             "main".to_string(),
             "assistant".to_string(),
@@ -2953,10 +2954,10 @@ mod tests {
 
         let rows = db.load_recent_session("Rune", "main", 10).unwrap();
         assert_eq!(rows.len(), 1);
-        assert!(rows[0].is_worker);
+        assert!(rows[0].is_remote_agent);
         assert_eq!(rows[0].nickname, "workbox (TUI)");
         let json = serde_json::to_string(&rows[0]).unwrap();
-        assert!(json.contains("\"is_worker\":true"));
+        assert!(json.contains("\"is_remote_agent\":true"));
     }
 }
 

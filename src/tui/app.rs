@@ -18,9 +18,9 @@ use crate::tui::history::{
 use crate::tui::keymap::SLASH_COMMANDS;
 use crate::workspace::{
     default_global_notes_dir, default_global_work_dir, default_global_workspaces_path,
-    expand_tilde, load_global_workspaces, remove_global_workspace, sanitize_worker_name,
-    save_project_workspace, upsert_global_workspace, validate_worker_description,
-    validate_worker_name, LocalBinding, NotesBinding, ResolvedWorkspace, WorkerConfig,
+    expand_tilde, load_global_workspaces, remove_global_workspace, sanitize_remote_agent_name,
+    save_project_workspace, upsert_global_workspace, validate_remote_agent_description,
+    validate_remote_agent_name, LocalBinding, NotesBinding, RemoteAgentConfig, ResolvedWorkspace,
     WorkspaceBackendKind, WorkspaceConfig, WorkspaceSource,
 };
 
@@ -72,9 +72,9 @@ pub struct WorkspaceListEntry {
     pub source: WorkspaceSource,
 }
 
-/// Live status of the optional remote worker SSE connection.
+/// Live status of the optional remote agent SSE connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WorkerConnStatus {
+pub enum RemoteAgentConnStatus {
     Offline,
     Connecting,
     Online,
@@ -82,7 +82,7 @@ pub enum WorkerConnStatus {
     Error(String),
 }
 
-/// Active remote task currently running on the local worker.
+/// Active remote task currently running on the local agent.
 #[derive(Debug, Clone)]
 pub struct RemoteTaskInfo {
     pub task_id: String,
@@ -104,19 +104,19 @@ pub struct QueuedTaskInfo {
     pub position: usize,
 }
 
-/// Runtime state of the TUI's optional remote worker.
+/// Runtime state of the TUI's optional remote agent.
 #[derive(Debug, Clone)]
-pub struct WorkerUiState {
-    pub status: WorkerConnStatus,
+pub struct RemoteAgentUiState {
+    pub status: RemoteAgentConnStatus,
     pub active_name: Option<String>,
     pub active_task: Option<RemoteTaskInfo>,
     pub queued_tasks: Vec<QueuedTaskInfo>,
 }
 
-impl Default for WorkerUiState {
+impl Default for RemoteAgentUiState {
     fn default() -> Self {
         Self {
-            status: WorkerConnStatus::Offline,
+            status: RemoteAgentConnStatus::Offline,
             active_name: None,
             active_task: None,
             queued_tasks: Vec::new(),
@@ -124,7 +124,7 @@ impl Default for WorkerUiState {
     }
 }
 
-impl WorkerUiState {
+impl RemoteAgentUiState {
     pub fn has_active_or_queued(&self) -> bool {
         self.active_task.is_some() || !self.queued_tasks.is_empty()
     }
@@ -138,7 +138,7 @@ pub enum WsModalMode {
         name: String,
         source: WorkspaceSource,
     },
-    ConfirmWorkerReload,
+    ConfirmAgentReload,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,49 +155,49 @@ pub enum CreateField {
     NotesUrl,
     Notebook,
     LocalPath,
-    WorkerEnabled,
-    WorkerName,
-    WorkerDescription,
-    WorkerAllowOthers,
-    WorkerAllowAi,
+    AgentEnabled,
+    AgentName,
+    AgentDescription,
+    AgentAllowOthers,
+    AgentAllowAi,
     SaveTarget,
 }
 
 impl CreateField {
-    pub fn next(self, backend: WorkspaceBackendKind, worker_enabled: bool) -> Self {
-        match (self, backend, worker_enabled) {
+    pub fn next(self, backend: WorkspaceBackendKind, agent_enabled: bool) -> Self {
+        match (self, backend, agent_enabled) {
             (Self::Name, _, _) => Self::WorkDir,
             (Self::WorkDir, _, _) => Self::Backend,
             (Self::Backend, WorkspaceBackendKind::Notes, _) => Self::NotesUrl,
             (Self::Backend, WorkspaceBackendKind::Local, _) => Self::LocalPath,
             (Self::NotesUrl, _, _) => Self::Notebook,
-            (Self::Notebook, _, _) => Self::WorkerEnabled,
+            (Self::Notebook, _, _) => Self::AgentEnabled,
             (Self::LocalPath, _, _) => Self::SaveTarget,
-            (Self::WorkerEnabled, _, true) => Self::WorkerName,
-            (Self::WorkerEnabled, _, false) => Self::SaveTarget,
-            (Self::WorkerName, _, _) => Self::WorkerDescription,
-            (Self::WorkerDescription, _, _) => Self::WorkerAllowOthers,
-            (Self::WorkerAllowOthers, _, _) => Self::WorkerAllowAi,
-            (Self::WorkerAllowAi, _, _) => Self::SaveTarget,
+            (Self::AgentEnabled, _, true) => Self::AgentName,
+            (Self::AgentEnabled, _, false) => Self::SaveTarget,
+            (Self::AgentName, _, _) => Self::AgentDescription,
+            (Self::AgentDescription, _, _) => Self::AgentAllowOthers,
+            (Self::AgentAllowOthers, _, _) => Self::AgentAllowAi,
+            (Self::AgentAllowAi, _, _) => Self::SaveTarget,
             (Self::SaveTarget, _, _) => Self::Name,
         }
     }
 
-    pub fn prev(self, backend: WorkspaceBackendKind, worker_enabled: bool) -> Self {
-        match (self, backend, worker_enabled) {
+    pub fn prev(self, backend: WorkspaceBackendKind, agent_enabled: bool) -> Self {
+        match (self, backend, agent_enabled) {
             (Self::Name, _, _) => Self::SaveTarget,
             (Self::WorkDir, _, _) => Self::Name,
             (Self::Backend, _, _) => Self::WorkDir,
             (Self::NotesUrl, _, _) => Self::Backend,
             (Self::LocalPath, _, _) => Self::Backend,
             (Self::Notebook, _, _) => Self::NotesUrl,
-            (Self::WorkerEnabled, _, _) => Self::Notebook,
-            (Self::WorkerName, _, _) => Self::WorkerEnabled,
-            (Self::WorkerDescription, _, _) => Self::WorkerName,
-            (Self::WorkerAllowOthers, _, _) => Self::WorkerDescription,
-            (Self::WorkerAllowAi, _, _) => Self::WorkerAllowOthers,
-            (Self::SaveTarget, WorkspaceBackendKind::Notes, true) => Self::WorkerAllowAi,
-            (Self::SaveTarget, WorkspaceBackendKind::Notes, false) => Self::WorkerEnabled,
+            (Self::AgentEnabled, _, _) => Self::Notebook,
+            (Self::AgentName, _, _) => Self::AgentEnabled,
+            (Self::AgentDescription, _, _) => Self::AgentName,
+            (Self::AgentAllowOthers, _, _) => Self::AgentDescription,
+            (Self::AgentAllowAi, _, _) => Self::AgentAllowOthers,
+            (Self::SaveTarget, WorkspaceBackendKind::Notes, true) => Self::AgentAllowAi,
+            (Self::SaveTarget, WorkspaceBackendKind::Notes, false) => Self::AgentEnabled,
             (Self::SaveTarget, WorkspaceBackendKind::Local, _) => Self::LocalPath,
         }
     }
@@ -217,11 +217,11 @@ pub struct WorkspaceModalState {
     pub notes_url: String,
     pub notebook: String,
     pub local_path: String,
-    pub worker_enabled: bool,
-    pub worker_name: String,
-    pub worker_description: String,
-    pub worker_allow_others: bool,
-    pub worker_allow_ai: bool,
+    pub agent_enabled: bool,
+    pub agent_name: String,
+    pub agent_description: String,
+    pub agent_allow_others: bool,
+    pub agent_allow_ai: bool,
     pub save_target: SaveTarget,
     /// Set when editing an existing workspace entry (`(original_name, original_source)`).
     pub editing_original: Option<(String, WorkspaceSource)>,
@@ -278,11 +278,11 @@ impl WorkspaceModalState {
             notes_url: "http://localhost:9527".to_string(),
             notebook: "Rune".to_string(),
             local_path: ".rune/notes".to_string(),
-            worker_enabled: false,
-            worker_name: String::new(),
-            worker_description: String::new(),
-            worker_allow_others: false,
-            worker_allow_ai: false,
+            agent_enabled: false,
+            agent_name: String::new(),
+            agent_description: String::new(),
+            agent_allow_others: false,
+            agent_allow_ai: false,
             save_target: SaveTarget::Project,
             editing_original: None,
             error: None,
@@ -303,11 +303,11 @@ impl WorkspaceModalState {
         self.notes_url = "http://localhost:9527".to_string();
         self.notebook = "Rune".to_string();
         self.local_path = ".rune/notes".to_string();
-        self.worker_enabled = false;
-        self.worker_name.clear();
-        self.worker_description.clear();
-        self.worker_allow_others = false;
-        self.worker_allow_ai = false;
+        self.agent_enabled = false;
+        self.agent_name.clear();
+        self.agent_description.clear();
+        self.agent_allow_others = false;
+        self.agent_allow_ai = false;
         self.save_target = SaveTarget::Project;
         self.error = None;
         self.reset_cursor_to_end();
@@ -342,18 +342,18 @@ impl WorkspaceModalState {
         } else {
             self.local_path = ".rune/notes".to_string();
         }
-        if let Some(ref w) = entry.config.worker {
-            self.worker_enabled = w.enabled;
-            self.worker_name = w.name.clone();
-            self.worker_description = w.description.clone().unwrap_or_default();
-            self.worker_allow_others = w.allow_others;
-            self.worker_allow_ai = w.allow_ai;
+        if let Some(ref w) = entry.config.remote_agent {
+            self.agent_enabled = w.enabled;
+            self.agent_name = w.name.clone();
+            self.agent_description = w.description.clone().unwrap_or_default();
+            self.agent_allow_others = w.allow_others;
+            self.agent_allow_ai = w.allow_ai;
         } else {
-            self.worker_enabled = false;
-            self.worker_name.clear();
-            self.worker_description.clear();
-            self.worker_allow_others = false;
-            self.worker_allow_ai = false;
+            self.agent_enabled = false;
+            self.agent_name.clear();
+            self.agent_description.clear();
+            self.agent_allow_others = false;
+            self.agent_allow_ai = false;
         }
         self.save_target = match entry.source {
             WorkspaceSource::ProjectFile(_) => SaveTarget::Project,
@@ -370,12 +370,12 @@ impl WorkspaceModalState {
             CreateField::NotesUrl => Some(&self.notes_url),
             CreateField::Notebook => Some(&self.notebook),
             CreateField::LocalPath => Some(&self.local_path),
-            CreateField::WorkerName => Some(&self.worker_name),
-            CreateField::WorkerDescription => Some(&self.worker_description),
+            CreateField::AgentName => Some(&self.agent_name),
+            CreateField::AgentDescription => Some(&self.agent_description),
             CreateField::Backend
-            | CreateField::WorkerEnabled
-            | CreateField::WorkerAllowOthers
-            | CreateField::WorkerAllowAi
+            | CreateField::AgentEnabled
+            | CreateField::AgentAllowOthers
+            | CreateField::AgentAllowAi
             | CreateField::SaveTarget => None,
         }
     }
@@ -387,12 +387,12 @@ impl WorkspaceModalState {
             CreateField::NotesUrl => Some(&mut self.notes_url),
             CreateField::Notebook => Some(&mut self.notebook),
             CreateField::LocalPath => Some(&mut self.local_path),
-            CreateField::WorkerName => Some(&mut self.worker_name),
-            CreateField::WorkerDescription => Some(&mut self.worker_description),
+            CreateField::AgentName => Some(&mut self.agent_name),
+            CreateField::AgentDescription => Some(&mut self.agent_description),
             CreateField::Backend
-            | CreateField::WorkerEnabled
-            | CreateField::WorkerAllowOthers
-            | CreateField::WorkerAllowAi
+            | CreateField::AgentEnabled
+            | CreateField::AgentAllowOthers
+            | CreateField::AgentAllowAi
             | CreateField::SaveTarget => None,
         }
     }
@@ -414,18 +414,18 @@ impl WorkspaceModalState {
 
     /// Row offset (0-based inside modal inner area) matching `draw_workspace_modal`.
     pub fn active_row_index(&self) -> usize {
-        match (self.active_field, self.backend, self.worker_enabled) {
+        match (self.active_field, self.backend, self.agent_enabled) {
             (CreateField::Name, _, _) => 0,
             (CreateField::WorkDir, _, _) => 1,
             (CreateField::Backend, _, _) => 2,
             (CreateField::NotesUrl, _, _) => 3,
             (CreateField::Notebook, _, _) => 4,
             (CreateField::LocalPath, _, _) => 3,
-            (CreateField::WorkerEnabled, _, _) => 5,
-            (CreateField::WorkerName, _, _) => 6,
-            (CreateField::WorkerDescription, _, _) => 7,
-            (CreateField::WorkerAllowOthers, _, _) => 8,
-            (CreateField::WorkerAllowAi, _, _) => 9,
+            (CreateField::AgentEnabled, _, _) => 5,
+            (CreateField::AgentName, _, _) => 6,
+            (CreateField::AgentDescription, _, _) => 7,
+            (CreateField::AgentAllowOthers, _, _) => 8,
+            (CreateField::AgentAllowAi, _, _) => 9,
             (CreateField::SaveTarget, WorkspaceBackendKind::Notes, true) => 10,
             (CreateField::SaveTarget, WorkspaceBackendKind::Notes, false) => 6,
             (CreateField::SaveTarget, WorkspaceBackendKind::Local, _) => 4,
@@ -553,7 +553,7 @@ pub enum Modal {
     Files(FilesModalState),
     ModelPicker(ModelPickerState),
     ThinkingPicker(ThinkingPickerState),
-    WorkerQueue { selected: usize },
+    AgentQueue { selected: usize },
     Help(u16),
 }
 
@@ -609,19 +609,19 @@ pub enum AppMsg {
     },
     AgentFinished,
     SystemNotice(String),
-    WorkerStatus {
-        status: WorkerConnStatus,
+    RemoteAgentStatus {
+        status: RemoteAgentConnStatus,
         name: Option<String>,
     },
-    WorkerQueueSync(Vec<QueuedTaskInfo>),
-    WorkerTaskStarted(RemoteTaskInfo),
-    WorkerTaskEnded(String),
-    WorkerNotice(String),
+    RemoteAgentQueueSync(Vec<QueuedTaskInfo>),
+    RemoteAgentTaskStarted(RemoteTaskInfo),
+    RemoteAgentTaskEnded(String),
+    RemoteAgentNotice(String),
 }
 
-/// Worker cancel request queued by `handle_key` for `WorkerManager` in `run_event_loop`.
+/// Remote agent cancel request queued by `handle_key` for `RemoteAgentManager` in `run_event_loop`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PendingWorkerCancel {
+pub enum PendingAgentCancel {
     Active(String),
     Queued(String),
 }
@@ -669,9 +669,9 @@ pub struct App {
     pub cmd_tx: mpsc::UnboundedSender<ActorCmd>,
     pub msg_tx: mpsc::UnboundedSender<AppMsg>,
     pub cancel_tx: Option<tokio::sync::watch::Sender<u64>>,
-    pub worker_state: WorkerUiState,
-    pub pending_worker_reconcile: bool,
-    pub pending_worker_cancels: Vec<PendingWorkerCancel>,
+    pub remote_agent_state: RemoteAgentUiState,
+    pub pending_agent_reconcile: bool,
+    pub pending_agent_cancels: Vec<PendingAgentCancel>,
 }
 
 impl App {
@@ -726,9 +726,9 @@ impl App {
             cmd_tx,
             msg_tx,
             cancel_tx: None,
-            worker_state: WorkerUiState::default(),
-            pending_worker_reconcile: false,
-            pending_worker_cancels: Vec::new(),
+            remote_agent_state: RemoteAgentUiState::default(),
+            pending_agent_reconcile: false,
+            pending_agent_cancels: Vec::new(),
         }
     }
 
@@ -1007,7 +1007,7 @@ impl App {
 
         self.local_files = scan_local_files(&ws.work_dir);
         self.workspace = Some(ws.clone());
-        self.pending_worker_reconcile = true;
+        self.pending_agent_reconcile = true;
         match ws.config.backend {
             WorkspaceBackendKind::Local => {
                 let notes_dir = ws
@@ -1403,15 +1403,15 @@ impl App {
             AppMsg::SystemNotice(text) => {
                 self.entries.push(ChatEntry::System(text));
             }
-            AppMsg::WorkerStatus { status, name } => {
-                self.worker_state.status = status;
-                self.worker_state.active_name = name;
+            AppMsg::RemoteAgentStatus { status, name } => {
+                self.remote_agent_state.status = status;
+                self.remote_agent_state.active_name = name;
             }
-            AppMsg::WorkerQueueSync(items) => {
-                self.worker_state.queued_tasks = items;
-                if let Modal::WorkerQueue { ref mut selected } = self.modal {
-                    let total = usize::from(self.worker_state.active_task.is_some())
-                        + self.worker_state.queued_tasks.len();
+            AppMsg::RemoteAgentQueueSync(items) => {
+                self.remote_agent_state.queued_tasks = items;
+                if let Modal::AgentQueue { ref mut selected } = self.modal {
+                    let total = usize::from(self.remote_agent_state.active_task.is_some())
+                        + self.remote_agent_state.queued_tasks.len();
                     if total == 0 {
                         *selected = 0;
                     } else if *selected >= total {
@@ -1419,24 +1419,27 @@ impl App {
                     }
                 }
             }
-            AppMsg::WorkerTaskStarted(info) => {
-                self.worker_state.status = WorkerConnStatus::Running;
-                self.worker_state.active_task = Some(info);
+            AppMsg::RemoteAgentTaskStarted(info) => {
+                self.remote_agent_state.status = RemoteAgentConnStatus::Running;
+                self.remote_agent_state.active_task = Some(info);
             }
-            AppMsg::WorkerTaskEnded(task_id) => {
+            AppMsg::RemoteAgentTaskEnded(task_id) => {
                 if self
-                    .worker_state
+                    .remote_agent_state
                     .active_task
                     .as_ref()
                     .is_some_and(|t| t.task_id == task_id)
                 {
-                    self.worker_state.active_task = None;
+                    self.remote_agent_state.active_task = None;
                 }
-                if matches!(self.worker_state.status, WorkerConnStatus::Running) {
-                    self.worker_state.status = WorkerConnStatus::Online;
+                if matches!(
+                    self.remote_agent_state.status,
+                    RemoteAgentConnStatus::Running
+                ) {
+                    self.remote_agent_state.status = RemoteAgentConnStatus::Online;
                 }
             }
-            AppMsg::WorkerNotice(msg) => {
+            AppMsg::RemoteAgentNotice(msg) => {
                 self.entries.push(ChatEntry::System(msg));
             }
         }
@@ -1481,7 +1484,7 @@ impl App {
                     return UiAction::None;
                 }
                 KeyCode::Char('q') => {
-                    self.modal = Modal::WorkerQueue { selected: 0 };
+                    self.modal = Modal::AgentQueue { selected: 0 };
                     return UiAction::None;
                 }
                 KeyCode::Char('a') => {
@@ -1785,9 +1788,9 @@ impl App {
     fn handle_modal_key(&mut self, key: KeyEvent) -> UiAction {
         let modal = std::mem::replace(&mut self.modal, Modal::None);
         match modal {
-            Modal::WorkerQueue { mut selected } => {
-                let total = usize::from(self.worker_state.active_task.is_some())
-                    + self.worker_state.queued_tasks.len();
+            Modal::AgentQueue { mut selected } => {
+                let total = usize::from(self.remote_agent_state.active_task.is_some())
+                    + self.remote_agent_state.queued_tasks.len();
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('q') => {
                         self.modal = Modal::None;
@@ -1796,18 +1799,18 @@ impl App {
                         if total > 0 {
                             selected = (selected + 1).min(total - 1);
                         }
-                        self.modal = Modal::WorkerQueue { selected };
+                        self.modal = Modal::AgentQueue { selected };
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
                         selected = selected.saturating_sub(1);
-                        self.modal = Modal::WorkerQueue { selected };
+                        self.modal = Modal::AgentQueue { selected };
                     }
                     KeyCode::Delete => {
-                        let has_active = self.worker_state.active_task.is_some();
+                        let has_active = self.remote_agent_state.active_task.is_some();
                         if has_active && selected == 0 {
-                            if let Some(active) = self.worker_state.active_task.take() {
-                                self.pending_worker_cancels
-                                    .push(PendingWorkerCancel::Active(active.task_id));
+                            if let Some(active) = self.remote_agent_state.active_task.take() {
+                                self.pending_agent_cancels
+                                    .push(PendingAgentCancel::Active(active.task_id));
                                 self.entries.push(ChatEntry::System(format!(
                                     "[remote] Cancelling active task from {} ({})...",
                                     active.caller, active.origin
@@ -1815,27 +1818,27 @@ impl App {
                             }
                         } else {
                             let q_idx = selected - usize::from(has_active);
-                            if q_idx < self.worker_state.queued_tasks.len() {
-                                let removed = self.worker_state.queued_tasks.remove(q_idx);
-                                self.pending_worker_cancels
-                                    .push(PendingWorkerCancel::Queued(removed.task_id));
+                            if q_idx < self.remote_agent_state.queued_tasks.len() {
+                                let removed = self.remote_agent_state.queued_tasks.remove(q_idx);
+                                self.pending_agent_cancels
+                                    .push(PendingAgentCancel::Queued(removed.task_id));
                                 self.entries.push(ChatEntry::System(format!(
                                     "[remote] Cancelled queued task from {} ({}).",
                                     removed.caller, removed.origin
                                 )));
                             }
                         }
-                        let new_total = usize::from(self.worker_state.active_task.is_some())
-                            + self.worker_state.queued_tasks.len();
+                        let new_total = usize::from(self.remote_agent_state.active_task.is_some())
+                            + self.remote_agent_state.queued_tasks.len();
                         let clamped = if new_total == 0 {
                             0
                         } else {
                             selected.min(new_total - 1)
                         };
-                        self.modal = Modal::WorkerQueue { selected: clamped };
+                        self.modal = Modal::AgentQueue { selected: clamped };
                     }
                     _ => {
-                        self.modal = Modal::WorkerQueue { selected };
+                        self.modal = Modal::AgentQueue { selected };
                     }
                 }
             }
@@ -2145,12 +2148,12 @@ impl App {
                         }
                     }
                     KeyCode::Tab | KeyCode::Down => {
-                        wm.active_field = wm.active_field.next(wm.backend, wm.worker_enabled);
+                        wm.active_field = wm.active_field.next(wm.backend, wm.agent_enabled);
                         wm.reset_cursor_to_end();
                         self.modal = Modal::WorkspaceManager(wm);
                     }
                     KeyCode::BackTab | KeyCode::Up => {
-                        wm.active_field = wm.active_field.prev(wm.backend, wm.worker_enabled);
+                        wm.active_field = wm.active_field.prev(wm.backend, wm.agent_enabled);
                         wm.reset_cursor_to_end();
                         self.modal = Modal::WorkspaceManager(wm);
                     }
@@ -2186,9 +2189,9 @@ impl App {
                         if matches!(
                             wm.active_field,
                             CreateField::Backend
-                                | CreateField::WorkerEnabled
-                                | CreateField::WorkerAllowOthers
-                                | CreateField::WorkerAllowAi
+                                | CreateField::AgentEnabled
+                                | CreateField::AgentAllowOthers
+                                | CreateField::AgentAllowAi
                                 | CreateField::SaveTarget
                         ) =>
                     {
@@ -2199,17 +2202,17 @@ impl App {
                                     WorkspaceBackendKind::Local => WorkspaceBackendKind::Notes,
                                 };
                             }
-                            CreateField::WorkerEnabled => {
-                                wm.worker_enabled = !wm.worker_enabled;
-                                if wm.worker_enabled && wm.worker_name.trim().is_empty() {
-                                    wm.worker_name = sanitize_worker_name(&wm.name);
+                            CreateField::AgentEnabled => {
+                                wm.agent_enabled = !wm.agent_enabled;
+                                if wm.agent_enabled && wm.agent_name.trim().is_empty() {
+                                    wm.agent_name = sanitize_remote_agent_name(&wm.name);
                                 }
                             }
-                            CreateField::WorkerAllowOthers => {
-                                wm.worker_allow_others = !wm.worker_allow_others;
+                            CreateField::AgentAllowOthers => {
+                                wm.agent_allow_others = !wm.agent_allow_others;
                             }
-                            CreateField::WorkerAllowAi => {
-                                wm.worker_allow_ai = !wm.worker_allow_ai;
+                            CreateField::AgentAllowAi => {
+                                wm.agent_allow_ai = !wm.agent_allow_ai;
                             }
                             CreateField::SaveTarget => {
                                 wm.save_target = match wm.save_target {
@@ -2221,26 +2224,26 @@ impl App {
                         }
                         self.modal = Modal::WorkspaceManager(wm);
                     }
-                    KeyCode::Enter => match self.build_worker_config_from_modal(&wm) {
+                    KeyCode::Enter => match self.build_remote_agent_config_from_modal(&wm) {
                         Err(err) => {
                             wm.error = Some(err);
                             self.modal = Modal::WorkspaceManager(wm);
                         }
-                        Ok(new_worker) => {
+                        Ok(new_agent) => {
                             let editing_active = wm
                                 .editing_original
                                 .as_ref()
                                 .zip(self.workspace.as_ref())
                                 .is_some_and(|((_, orig_src), active)| orig_src == &active.source);
-                            let old_worker = self
+                            let old_agent = self
                                 .workspace
                                 .as_ref()
-                                .and_then(|w| w.config.worker.as_ref());
+                                .and_then(|w| w.config.remote_agent.as_ref());
                             if editing_active
-                                && Self::worker_config_changed(old_worker, new_worker.as_ref())
-                                && self.worker_state.has_active_or_queued()
+                                && Self::remote_agent_config_changed(old_agent, new_agent.as_ref())
+                                && self.remote_agent_state.has_active_or_queued()
                             {
-                                wm.mode = WsModalMode::ConfirmWorkerReload;
+                                wm.mode = WsModalMode::ConfirmAgentReload;
                                 wm.error = None;
                                 self.modal = Modal::WorkspaceManager(wm);
                             } else if let Err(err) = self.commit_new_workspace(&wm) {
@@ -2274,7 +2277,7 @@ impl App {
                         self.modal = Modal::WorkspaceManager(wm);
                     }
                 },
-                WsModalMode::ConfirmWorkerReload => match key.code {
+                WsModalMode::ConfirmAgentReload => match key.code {
                     KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
                         wm.mode = WsModalMode::Create;
                         wm.error = None;
@@ -2286,15 +2289,15 @@ impl App {
                             wm.error = Some(err);
                             self.modal = Modal::WorkspaceManager(wm);
                         } else {
-                            self.pending_worker_reconcile = true;
+                            self.pending_agent_reconcile = true;
                             self.entries.push(ChatEntry::System(
-                                "Worker settings updated; active/queued remote tasks will be aborted."
+                                "Remote agent settings updated; active/queued remote tasks will be aborted."
                                     .to_string(),
                             ));
                         }
                     }
                     _ => {
-                        wm.mode = WsModalMode::ConfirmWorkerReload;
+                        wm.mode = WsModalMode::ConfirmAgentReload;
                         self.modal = Modal::WorkspaceManager(wm);
                     }
                 },
@@ -2343,7 +2346,7 @@ impl App {
             self.store_label = "none".to_string();
             self.connection = ConnectionState::Unconfigured;
             self.markdown_files.clear();
-            self.pending_worker_reconcile = true;
+            self.pending_agent_reconcile = true;
         }
         wm.workspaces =
             WorkspaceModalState::collect_entries(&self.global_workspaces_path, &self.cwd);
@@ -2359,41 +2362,44 @@ impl App {
         self.modal = Modal::WorkspaceManager(wm);
     }
 
-    pub fn worker_config_changed(old: Option<&WorkerConfig>, new: Option<&WorkerConfig>) -> bool {
+    pub fn remote_agent_config_changed(
+        old: Option<&RemoteAgentConfig>,
+        new: Option<&RemoteAgentConfig>,
+    ) -> bool {
         old != new
     }
 
-    pub fn build_worker_config_from_modal(
+    pub fn build_remote_agent_config_from_modal(
         &self,
         wm: &WorkspaceModalState,
-    ) -> Result<Option<WorkerConfig>, String> {
+    ) -> Result<Option<RemoteAgentConfig>, String> {
         if wm.backend != WorkspaceBackendKind::Notes {
             return Ok(None);
         }
-        if !wm.worker_enabled {
-            if wm.worker_name.trim().is_empty()
-                && wm.worker_description.trim().is_empty()
-                && !wm.worker_allow_others
-                && !wm.worker_allow_ai
+        if !wm.agent_enabled {
+            if wm.agent_name.trim().is_empty()
+                && wm.agent_description.trim().is_empty()
+                && !wm.agent_allow_others
+                && !wm.agent_allow_ai
             {
                 return Ok(None);
             }
-            let description = validate_worker_description(Some(&wm.worker_description))?;
-            return Ok(Some(WorkerConfig {
+            let description = validate_remote_agent_description(Some(&wm.agent_description))?;
+            return Ok(Some(RemoteAgentConfig {
                 enabled: false,
-                name: wm.worker_name.trim().to_string(),
-                allow_others: wm.worker_allow_others,
-                allow_ai: wm.worker_allow_ai,
+                name: wm.agent_name.trim().to_string(),
+                allow_others: wm.agent_allow_others,
+                allow_ai: wm.agent_allow_ai,
                 description,
             }));
         }
-        let name = validate_worker_name(&wm.worker_name)?;
-        let description = validate_worker_description(Some(&wm.worker_description))?;
-        Ok(Some(WorkerConfig {
+        let name = validate_remote_agent_name(&wm.agent_name)?;
+        let description = validate_remote_agent_description(Some(&wm.agent_description))?;
+        Ok(Some(RemoteAgentConfig {
             enabled: true,
             name,
-            allow_others: wm.worker_allow_others,
-            allow_ai: wm.worker_allow_ai,
+            allow_others: wm.agent_allow_others,
+            allow_ai: wm.agent_allow_ai,
             description,
         }))
     }
@@ -2403,11 +2409,11 @@ impl App {
         if name.is_empty() {
             return Err("Workspace name is required".to_string());
         }
-        let worker = self.build_worker_config_from_modal(wm)?;
-        let old_worker = self
+        let remote_agent = self.build_remote_agent_config_from_modal(wm)?;
+        let old_agent = self
             .workspace
             .as_ref()
-            .and_then(|w| w.config.worker.clone());
+            .and_then(|w| w.config.remote_agent.clone());
         let work_dir_path = if wm.work_dir.trim().is_empty() {
             self.cwd.clone()
         } else {
@@ -2447,7 +2453,7 @@ impl App {
                     backend: wm.backend,
                     notes,
                     local,
-                    worker: worker.clone(),
+                    remote_agent: remote_agent.clone(),
                 };
                 let p = save_project_workspace(&work_dir_path, &project_cfg)?;
                 (project_cfg, WorkspaceSource::ProjectFile(p))
@@ -2459,7 +2465,7 @@ impl App {
                     backend: wm.backend,
                     notes,
                     local,
-                    worker: worker.clone(),
+                    remote_agent: remote_agent.clone(),
                 };
                 upsert_global_workspace(&self.global_workspaces_path, global_cfg.clone(), true)?;
                 (
@@ -2494,8 +2500,11 @@ impl App {
             work_dir: work_dir_path,
             local_notes_dir,
         };
-        if Self::worker_config_changed(old_worker.as_ref(), resolved.config.worker.as_ref()) {
-            self.pending_worker_reconcile = true;
+        if Self::remote_agent_config_changed(
+            old_agent.as_ref(),
+            resolved.config.remote_agent.as_ref(),
+        ) {
+            self.pending_agent_reconcile = true;
         }
         self.activate_workspace(resolved);
         Ok(())
@@ -2591,7 +2600,7 @@ impl App {
                     }
                     let _ = self.cmd_tx.send(ActorCmd::ClearHistory);
                 }
-                "/queue" => self.modal = Modal::WorkerQueue { selected: 0 },
+                "/queue" => self.modal = Modal::AgentQueue { selected: 0 },
                 "/help" => self.modal = Modal::Help(0),
                 "/quit" | "/exit" => {
                     self.should_quit = true;
@@ -3038,7 +3047,7 @@ mod tests {
             local: Some(LocalBinding {
                 path: ".rune/notes".to_string(),
             }),
-            worker: None,
+            remote_agent: None,
         };
         let proj_file = save_project_workspace(tmp.path(), &proj_cfg).unwrap();
         let global_cfg = WorkspaceConfig {
@@ -3049,7 +3058,7 @@ mod tests {
             local: Some(LocalBinding {
                 path: ".rune/notes".to_string(),
             }),
-            worker: None,
+            remote_agent: None,
         };
         upsert_global_workspace(&app.global_workspaces_path, global_cfg, true).unwrap();
         app.workspace = Some(ResolvedWorkspace {
@@ -3119,7 +3128,7 @@ mod tests {
             local: Some(LocalBinding {
                 path: ".rune/notes".to_string(),
             }),
-            worker: None,
+            remote_agent: None,
         };
         let proj_file = save_project_workspace(tmp.path(), &proj_cfg).unwrap();
 
@@ -3178,7 +3187,7 @@ mod tests {
             local: Some(LocalBinding {
                 path: ".rune/notes".to_string(),
             }),
-            worker: None,
+            remote_agent: None,
         };
         let proj_file = save_project_workspace(tmp.path(), &cfg).unwrap();
         let ws = ResolvedWorkspace {
@@ -3795,8 +3804,8 @@ mod tests {
     }
 
     #[test]
-    fn test_create_field_cycle_skips_worker_for_local_and_disabled() {
-        // Local skips all worker fields
+    fn test_create_field_cycle_skips_remote_agent_for_local_and_disabled() {
+        // Local skips all remote agent fields
         assert_eq!(
             CreateField::LocalPath.next(WorkspaceBackendKind::Local, true),
             CreateField::SaveTarget
@@ -3810,49 +3819,49 @@ mod tests {
             CreateField::LocalPath
         );
 
-        // Notes with worker disabled visits only WorkerEnabled then SaveTarget
+        // Notes with remote agent disabled visits only AgentEnabled then SaveTarget
         assert_eq!(
             CreateField::Notebook.next(WorkspaceBackendKind::Notes, false),
-            CreateField::WorkerEnabled
+            CreateField::AgentEnabled
         );
         assert_eq!(
-            CreateField::WorkerEnabled.next(WorkspaceBackendKind::Notes, false),
+            CreateField::AgentEnabled.next(WorkspaceBackendKind::Notes, false),
             CreateField::SaveTarget
         );
         assert_eq!(
             CreateField::SaveTarget.prev(WorkspaceBackendKind::Notes, false),
-            CreateField::WorkerEnabled
+            CreateField::AgentEnabled
         );
 
-        // Notes with worker enabled visits all 5 fields in order
+        // Notes with remote agent enabled visits all 5 fields in order
         assert_eq!(
-            CreateField::WorkerEnabled.next(WorkspaceBackendKind::Notes, true),
-            CreateField::WorkerName
+            CreateField::AgentEnabled.next(WorkspaceBackendKind::Notes, true),
+            CreateField::AgentName
         );
         assert_eq!(
-            CreateField::WorkerName.next(WorkspaceBackendKind::Notes, true),
-            CreateField::WorkerDescription
+            CreateField::AgentName.next(WorkspaceBackendKind::Notes, true),
+            CreateField::AgentDescription
         );
         assert_eq!(
-            CreateField::WorkerDescription.next(WorkspaceBackendKind::Notes, true),
-            CreateField::WorkerAllowOthers
+            CreateField::AgentDescription.next(WorkspaceBackendKind::Notes, true),
+            CreateField::AgentAllowOthers
         );
         assert_eq!(
-            CreateField::WorkerAllowOthers.next(WorkspaceBackendKind::Notes, true),
-            CreateField::WorkerAllowAi
+            CreateField::AgentAllowOthers.next(WorkspaceBackendKind::Notes, true),
+            CreateField::AgentAllowAi
         );
         assert_eq!(
-            CreateField::WorkerAllowAi.next(WorkspaceBackendKind::Notes, true),
+            CreateField::AgentAllowAi.next(WorkspaceBackendKind::Notes, true),
             CreateField::SaveTarget
         );
         assert_eq!(
             CreateField::SaveTarget.prev(WorkspaceBackendKind::Notes, true),
-            CreateField::WorkerAllowAi
+            CreateField::AgentAllowAi
         );
     }
 
     #[tokio::test]
-    async fn test_worker_edit_roundtrip_and_validation_errors() {
+    async fn test_remote_agent_edit_roundtrip_and_validation_errors() {
         let (mut app, tmp, _cmd_rx, _msg_rx) = make_test_app();
         let cfg = WorkspaceConfig {
             name: "ops prod".to_string(),
@@ -3863,7 +3872,7 @@ mod tests {
                 notebook: "Ops".to_string(),
             }),
             local: None,
-            worker: Some(WorkerConfig {
+            remote_agent: Some(RemoteAgentConfig {
                 enabled: true,
                 name: "workbox".to_string(),
                 allow_others: true,
@@ -3876,18 +3885,18 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
         app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
         if let Modal::WorkspaceManager(ref wm) = app.modal {
-            assert!(wm.worker_enabled);
-            assert_eq!(wm.worker_name, "workbox");
-            assert_eq!(wm.worker_description, "Prod log reader");
-            assert!(wm.worker_allow_others);
-            assert!(!wm.worker_allow_ai);
+            assert!(wm.agent_enabled);
+            assert_eq!(wm.agent_name, "workbox");
+            assert_eq!(wm.agent_description, "Prod log reader");
+            assert!(wm.agent_allow_others);
+            assert!(!wm.agent_allow_ai);
         } else {
             panic!("expected workspace edit modal");
         }
 
-        // Invalid worker name blocks save
+        // Invalid remote agent name blocks save
         if let Modal::WorkspaceManager(ref mut wm) = app.modal {
-            wm.worker_name = "bad name!".to_string();
+            wm.agent_name = "bad name!".to_string();
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(
@@ -3897,8 +3906,8 @@ mod tests {
 
         // 81-char CJK description blocks save
         if let Modal::WorkspaceManager(ref mut wm) = app.modal {
-            wm.worker_name = "workbox".to_string();
-            wm.worker_description = "字".repeat(81);
+            wm.agent_name = "workbox".to_string();
+            wm.agent_description = "字".repeat(81);
             wm.error = None;
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -3907,25 +3916,25 @@ mod tests {
             Modal::WorkspaceManager(WorkspaceModalState { error: Some(_), .. })
         ));
 
-        // Toggling WorkerEnabled on with empty worker_name pre-fills sanitized workspace name
+        // Toggling AgentEnabled on with empty agent_name pre-fills sanitized workspace name
         if let Modal::WorkspaceManager(ref mut wm) = app.modal {
-            wm.worker_enabled = false;
-            wm.worker_name.clear();
-            wm.worker_description.clear();
-            wm.active_field = CreateField::WorkerEnabled;
+            wm.agent_enabled = false;
+            wm.agent_name.clear();
+            wm.agent_description.clear();
+            wm.active_field = CreateField::AgentEnabled;
             wm.error = None;
         }
         app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
         if let Modal::WorkspaceManager(ref wm) = app.modal {
-            assert!(wm.worker_enabled);
-            assert_eq!(wm.worker_name, "ops-prod");
+            assert!(wm.agent_enabled);
+            assert_eq!(wm.agent_name, "ops-prod");
         } else {
             panic!("expected workspace edit modal");
         }
     }
 
     #[tokio::test]
-    async fn test_save_active_workspace_worker_change_requires_confirm_when_busy() {
+    async fn test_save_active_workspace_remote_agent_change_requires_confirm_when_busy() {
         let (mut app, tmp, _cmd_rx, _msg_rx) = make_test_app();
         let cfg = WorkspaceConfig {
             name: "ops".to_string(),
@@ -3936,7 +3945,7 @@ mod tests {
                 notebook: "Ops".to_string(),
             }),
             local: None,
-            worker: Some(WorkerConfig {
+            remote_agent: Some(RemoteAgentConfig {
                 enabled: true,
                 name: "workbox".to_string(),
                 allow_others: false,
@@ -3951,7 +3960,7 @@ mod tests {
             work_dir: tmp.path().to_path_buf(),
             local_notes_dir: None,
         });
-        app.worker_state.active_task = Some(RemoteTaskInfo {
+        app.remote_agent_state.active_task = Some(RemoteTaskInfo {
             task_id: "t-1".to_string(),
             session_id: "main".to_string(),
             caller: "alice".to_string(),
@@ -3960,17 +3969,17 @@ mod tests {
             started_at: std::time::Instant::now(),
         });
 
-        // Open edit, change description -> press Enter -> must show ConfirmWorkerReload
+        // Open edit, change description -> press Enter -> must show ConfirmAgentReload
         app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
         app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
         if let Modal::WorkspaceManager(ref mut wm) = app.modal {
-            wm.worker_description = "updated desc".to_string();
+            wm.agent_description = "updated desc".to_string();
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(
             app.modal,
             Modal::WorkspaceManager(WorkspaceModalState {
-                mode: WsModalMode::ConfirmWorkerReload,
+                mode: WsModalMode::ConfirmAgentReload,
                 ..
             })
         ));
@@ -3985,25 +3994,25 @@ mod tests {
             })
         ));
         let disk_before = crate::workspace::load_workspace_file(&pf).unwrap();
-        assert_eq!(disk_before.worker.unwrap().description, None);
+        assert_eq!(disk_before.remote_agent.unwrap().description, None);
 
-        // Pressing Enter then 'y' commits and sets pending_worker_reconcile
+        // Pressing Enter then 'y' commits and sets pending_agent_reconcile
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
         let disk_after = crate::workspace::load_workspace_file(&pf).unwrap();
         assert_eq!(
-            disk_after.worker.unwrap().description.as_deref(),
+            disk_after.remote_agent.unwrap().description.as_deref(),
             Some("updated desc")
         );
-        assert!(app.pending_worker_reconcile);
+        assert!(app.pending_agent_reconcile);
     }
 
     #[tokio::test]
-    async fn test_worker_queue_modal_delete_active_and_queued() {
+    async fn test_remote_agent_queue_modal_delete_active_and_queued() {
         let (mut app, _tmp, _cmd_rx, _msg_rx) = make_test_app();
-        app.worker_state.status = WorkerConnStatus::Running;
-        app.worker_state.active_name = Some("workbox".to_string());
-        app.worker_state.active_task = Some(RemoteTaskInfo {
+        app.remote_agent_state.status = RemoteAgentConnStatus::Running;
+        app.remote_agent_state.active_name = Some("workbox".to_string());
+        app.remote_agent_state.active_task = Some(RemoteTaskInfo {
             task_id: "t-ai".to_string(),
             session_id: "main".to_string(),
             caller: "bob".to_string(),
@@ -4011,7 +4020,7 @@ mod tests {
             prompt: "ai delegated".to_string(),
             started_at: std::time::Instant::now(),
         });
-        app.worker_state.queued_tasks = vec![
+        app.remote_agent_state.queued_tasks = vec![
             QueuedTaskInfo {
                 task_id: "t-q1".to_string(),
                 session_id: "main".to_string(),
@@ -4030,31 +4039,31 @@ mod tests {
             },
         ];
 
-        // Ctrl+Q opens WorkerQueue modal
+        // Ctrl+Q opens AgentQueue modal
         app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
-        assert!(matches!(app.modal, Modal::WorkerQueue { selected: 0 }));
+        assert!(matches!(app.modal, Modal::AgentQueue { selected: 0 }));
 
         // Move down to first queued item (index 1) and press Delete
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
         assert_eq!(
-            app.pending_worker_cancels,
-            vec![PendingWorkerCancel::Queued("t-q1".to_string())]
+            app.pending_agent_cancels,
+            vec![PendingAgentCancel::Queued("t-q1".to_string())]
         );
-        assert_eq!(app.worker_state.queued_tasks.len(), 1);
-        assert_eq!(app.worker_state.queued_tasks[0].task_id, "t-q2");
+        assert_eq!(app.remote_agent_state.queued_tasks.len(), 1);
+        assert_eq!(app.remote_agent_state.queued_tasks[0].task_id, "t-q2");
 
         // Move up to active AI task (index 0) and press Delete -> TUI can cancel AI tasks too (Q11)
         app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
         assert_eq!(
-            app.pending_worker_cancels,
+            app.pending_agent_cancels,
             vec![
-                PendingWorkerCancel::Queued("t-q1".to_string()),
-                PendingWorkerCancel::Active("t-ai".to_string()),
+                PendingAgentCancel::Queued("t-q1".to_string()),
+                PendingAgentCancel::Active("t-ai".to_string()),
             ]
         );
-        assert!(app.worker_state.active_task.is_none());
+        assert!(app.remote_agent_state.active_task.is_none());
 
         // Close with Esc, reopen with /queue
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -4065,11 +4074,11 @@ mod tests {
         // First Enter accepts slash autocomplete; second Enter submits `/queue`.
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(matches!(app.modal, Modal::WorkerQueue { selected: 0 }));
+        assert!(matches!(app.modal, Modal::AgentQueue { selected: 0 }));
     }
 
     #[tokio::test]
-    async fn test_delete_active_workspace_requests_worker_reconcile() {
+    async fn test_delete_active_workspace_requests_remote_agent_reconcile() {
         let (mut app, tmp, _cmd_rx, _msg_rx) = make_test_app();
         let cfg = WorkspaceConfig {
             name: "del-ws".to_string(),
@@ -4080,7 +4089,7 @@ mod tests {
                 notebook: "Ops".to_string(),
             }),
             local: None,
-            worker: Some(WorkerConfig {
+            remote_agent: Some(RemoteAgentConfig {
                 enabled: true,
                 name: "devbox".to_string(),
                 allow_others: false,
@@ -4095,13 +4104,13 @@ mod tests {
             work_dir: tmp.path().to_path_buf(),
             local_notes_dir: None,
         });
-        app.pending_worker_reconcile = false;
+        app.pending_agent_reconcile = false;
 
         app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
 
         assert!(app.workspace.is_none());
-        assert!(app.pending_worker_reconcile);
+        assert!(app.pending_agent_reconcile);
     }
 }

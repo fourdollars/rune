@@ -2,8 +2,8 @@ pub mod app;
 pub mod bang_history;
 pub mod history;
 pub mod keymap;
+pub mod remote_agent;
 pub mod ui;
-pub mod worker;
 
 use std::io;
 use std::path::PathBuf;
@@ -634,17 +634,20 @@ async fn run_tui(args: TuiCliArgs) -> Result<(), String> {
     let mut terminal =
         Terminal::new(backend).map_err(|e| format!("failed to initialize terminal: {}", e))?;
 
-    let mut worker_mgr =
-        worker::WorkerManager::new(app.msg_tx.clone(), app.credentials_path.clone(), base_cfg);
-    worker_mgr.reconcile(
+    let mut agent_mgr = remote_agent::RemoteAgentManager::new(
+        app.msg_tx.clone(),
+        app.credentials_path.clone(),
+        base_cfg,
+    );
+    agent_mgr.reconcile(
         app.workspace.as_ref(),
         &app.active_model,
         &app.thinking_level,
     );
 
-    let result = run_event_loop(&mut terminal, &mut app, &mut msg_rx, &mut worker_mgr).await;
+    let result = run_event_loop(&mut terminal, &mut app, &mut msg_rx, &mut agent_mgr).await;
 
-    worker_mgr.stop();
+    agent_mgr.stop();
     app.persist_history();
     restore_terminal();
     #[cfg(unix)]
@@ -656,30 +659,30 @@ async fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
     msg_rx: &mut mpsc::UnboundedReceiver<AppMsg>,
-    worker_mgr: &mut worker::WorkerManager,
+    agent_mgr: &mut remote_agent::RemoteAgentManager,
 ) -> Result<(), String> {
     loop {
         while let Ok(msg) = msg_rx.try_recv() {
             app.handle_msg(msg);
         }
 
-        if app.pending_worker_reconcile {
-            app.pending_worker_reconcile = false;
-            worker_mgr.reconcile(
+        if app.pending_agent_reconcile {
+            app.pending_agent_reconcile = false;
+            agent_mgr.reconcile(
                 app.workspace.as_ref(),
                 &app.active_model,
                 &app.thinking_level,
             );
         } else {
-            worker_mgr.sync_model_thinking(&app.active_model, &app.thinking_level);
+            agent_mgr.sync_model_thinking(&app.active_model, &app.thinking_level);
         }
 
-        if !app.pending_worker_cancels.is_empty() {
-            let cancels = std::mem::take(&mut app.pending_worker_cancels);
+        if !app.pending_agent_cancels.is_empty() {
+            let cancels = std::mem::take(&mut app.pending_agent_cancels);
             for c in cancels {
                 match c {
-                    app::PendingWorkerCancel::Active(tid) => worker_mgr.cancel_active(tid),
-                    app::PendingWorkerCancel::Queued(tid) => worker_mgr.cancel_queued(tid),
+                    app::PendingAgentCancel::Active(tid) => agent_mgr.cancel_active(tid),
+                    app::PendingAgentCancel::Queued(tid) => agent_mgr.cancel_queued(tid),
                 }
             }
         }

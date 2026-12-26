@@ -619,7 +619,7 @@ async fn execute_line_agent_and_reply(
             content: token.to_string(),
             session_id: Some(sess_id_token.clone()),
             nickname: None,
-            is_worker: false,
+            is_remote_agent: false,
         };
         broadcast_to_room(&room_for_token, &msg);
         // Accumulate for clients that reconnect mid-stream
@@ -765,7 +765,7 @@ async fn execute_line_agent_and_reply(
         usage,
         session_id: Some(session_id.clone()),
         nickname: None,
-        is_worker: false,
+        is_remote_agent: false,
     };
     broadcast_to_room(&room, &meta);
 

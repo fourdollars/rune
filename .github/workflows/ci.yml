@@ -95,10 +95,10 @@ jobs:
           cargo build --release --features notes
           cp target/release/rune target/release/rune-notes
 
-      - name: Worker UI & E2E tests
+      - name: Remote Agent UI & E2E tests
         run: |
-          node tests/worker_ui_check.js
-          python3 -u tests/worker_e2e.py --bin ./target/release/rune-notes
+          node tests/remote_agent_ui_check.js
+          python3 -u tests/remote_agent_e2e.py --bin ./target/release/rune-notes
 
       - name: Build release (notes,line features)
         run: |
