@@ -155,8 +155,8 @@ required = false
 | `list_markdown` | `rune notes`, `rune tui` | List markdown files in the active notebook/workspace |
 | `read_markdown` | `rune notes`, `rune tui` | Read a markdown file |
 | `write_markdown` | `rune notes`, `rune tui` | Write or patch a markdown file |
-| `delete_markdown` | `rune tui` | Delete a markdown file from the workspace |
-| `search_markdown` | `rune tui` | Full-text search across workspace markdown files |
+| `delete_markdown` | `rune notes`, `rune tui` | Delete a markdown file from the notebook/workspace |
+| `search_markdown` | `rune notes`, `rune tui` | Full-text search across workspace markdown files |
 
 ## Skills
 

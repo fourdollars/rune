@@ -33,8 +33,8 @@ When changing entry-point behavior, inspect `src/main.rs` first — `clap` never
 Defined in `src/tools/mod.rs`:
 
 - **Always available (5):** `read_file` (32KB cap), `write_file`, `list_dir`, `execute_cmd`, `fetch_url` (native in-process HTTP, HTML-to-Markdown, `save_to`, SSRF & domain guard).
-- **Serve mode (`rune notes`, +4):** `search_chat`, `list_markdown`, `read_markdown`, `write_markdown`.
-- **TUI workspace mode (`rune tui`, 5 markdown tools, no `search_chat`):** `list_markdown`, `read_markdown`, `write_markdown`, `delete_markdown`, `search_markdown`.
+- **Shared markdown tools (`rune notes` and `rune tui`, 5):** `list_markdown`, `read_markdown`, `write_markdown`, `delete_markdown`, `search_markdown` (`delete_markdown` broadcasts `file_deleted` SSE via `file_deleted_callback` and clears SQLite visibility metadata in serve mode).
+- **Serve-mode only (`rune notes`, +1):** `search_chat`.
 
 Path-based auto-allow: `read_file`/`read_markdown` skip confirmation under `allowed_paths_ro ∪ allowed_paths_rw`; `write_file`/`write_markdown` skip under `allowed_paths_rw`. CWD is implicitly added to `allowed_paths_ro` at startup.
 

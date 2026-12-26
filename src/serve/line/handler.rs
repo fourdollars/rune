@@ -697,6 +697,19 @@ async fn execute_line_agent_and_reply(
         });
     }));
 
+    // Broadcast file deletions to all users in the room (real-time sync)
+    let state_for_deleted = state.clone();
+    let note_id_for_deleted = note_id.clone();
+    agent.file_deleted_callback = Some(Arc::new(move |filename: String| {
+        let s = state_for_deleted.clone();
+        let n = note_id_for_deleted.clone();
+        tokio::spawn(async move {
+            let room = s.get_or_create_room(&n).await;
+            let del = SseMsg::FileDeleted { filename };
+            broadcast_to_room(&room, &del);
+        });
+    }));
+
     // Set system prompt: per-note override + optional persona files > global config > default
     let (system_prompt, _loaded_personas) =
         build_effective_note_system_prompt(&state, &note_id).await;

@@ -169,6 +169,9 @@ pub struct Agent {
     /// Callback fired after a markdown file content is changed (for serve mode).
     /// Broadcasts file_content SSE event so other users see the update in real-time.
     pub file_content_callback: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
+    /// Callback fired after a markdown file is deleted (for serve mode).
+    /// Broadcasts file_deleted SSE event so open clients drop the deleted file in real-time.
+    pub file_deleted_callback: Option<Arc<dyn Fn(String) + Send + Sync>>,
     /// Callback fired when a tool execution starts/ends (for serve mode status indicator).
     /// Called with (tool_name, "start"|"end").
     pub tool_status_callback: Option<Arc<dyn Fn(&str, &str) + Send + Sync>>,
@@ -303,6 +306,7 @@ impl Agent {
             user_name: None,
             file_list_callback: None,
             file_content_callback: None,
+            file_deleted_callback: None,
             tool_status_callback: None,
             worktree_path: None,
         }
@@ -1688,15 +1692,18 @@ impl Agent {
     }
 
     /// Handle markdown tools (`list_markdown`, `read_markdown`, `write_markdown`,
-    /// and in workspace mode `delete_markdown`, `search_markdown`).
+    /// `delete_markdown`, `search_markdown`) in serve mode and TUI workspace mode.
     /// Returns Some(output) if handled, None if not a markdown tool or no store is attached.
     async fn handle_markdown_tool(&self, name: &str, args: &serde_json::Value) -> Option<String> {
-        let is_extended = matches!(name, "delete_markdown" | "search_markdown");
         let is_core = matches!(name, "list_markdown" | "read_markdown" | "write_markdown");
+        let is_extended = matches!(name, "delete_markdown" | "search_markdown");
         if !is_core && !is_extended {
             return None;
         }
-        if is_extended && self.markdown_store.is_none() && !self.tools.is_markdown_workspace_mode()
+        if is_extended
+            && self.markdown_store.is_none()
+            && !self.tools.is_markdown_workspace_mode()
+            && !self.tools.is_serve_mode()
         {
             return None;
         }
@@ -1850,6 +1857,13 @@ impl Agent {
             }
             "delete_markdown" => match store.delete(&fname).await {
                 Ok(()) => {
+                    #[cfg(feature = "notes")]
+                    if let (Some(db), Some(note_id)) = (&self.chat_db, &self.chat_note_id) {
+                        let _ = db.remove_file_visibility(note_id, &fname);
+                    }
+                    if let Some(cb) = &self.file_deleted_callback {
+                        cb(fname.clone());
+                    }
                     if let Some(cb) = &self.file_list_callback {
                         cb();
                     }
@@ -5372,6 +5386,53 @@ read(3, "root:x:0:0:...", 4096) = 1234"#;
             recorded,
             vec!["start:delete_markdown", "end:delete_markdown:false"]
         );
+    }
+
+    #[tokio::test]
+    async fn test_serve_mode_search_and_delete_markdown() {
+        use std::sync::{Arc, Mutex};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let md_dir = tmp.path().join("notes");
+        std::fs::create_dir_all(&md_dir).unwrap();
+        std::fs::write(md_dir.join("alpha.md"), "# Alpha\nNeedle in haystack\n").unwrap();
+
+        // Default serve mode aligns with workspace mode: both search_markdown and delete_markdown work.
+        let mut cfg = RuneConfig::default();
+        cfg.policy.mode = "allowlist".to_string();
+        cfg.policy.allowed_tools = vec![];
+        let mut agent = Agent::new(cfg, ProviderRegistry::new(), true, None);
+        agent.set_serve_mode(true);
+        agent.markdown_dir = Some(md_dir.clone());
+
+        let deleted_events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let deleted_events_cb = deleted_events.clone();
+        agent.file_deleted_callback = Some(Arc::new(move |fname: String| {
+            deleted_events_cb.lock().unwrap().push(fname);
+        }));
+        let list_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let list_count_cb = list_count.clone();
+        agent.file_list_callback = Some(Arc::new(move || {
+            list_count_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+
+        let search_res = agent
+            .handle_markdown_tool("search_markdown", &serde_json::json!({"query": "needle"}))
+            .await
+            .unwrap();
+        assert!(search_res.contains("alpha.md:2:"));
+
+        let delete_ok = agent
+            .handle_markdown_tool(
+                "delete_markdown",
+                &serde_json::json!({"filename": "alpha.md"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(delete_ok, "alpha.md deleted");
+        assert!(!md_dir.join("alpha.md").exists());
+        assert_eq!(*deleted_events.lock().unwrap(), vec!["alpha.md"]);
+        assert_eq!(list_count.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

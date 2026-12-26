@@ -509,6 +509,18 @@ async fn execute_cron_job_inner(
         });
     }));
 
+    let state_for_del = state.clone();
+    let note_id_for_del = note_id.clone();
+    agent.file_deleted_callback = Some(Arc::new(move |filename: String| {
+        let s = state_for_del.clone();
+        let n = note_id_for_del.clone();
+        tokio::spawn(async move {
+            let room = s.get_or_create_room(&n).await;
+            let del = SseMsg::FileDeleted { filename };
+            broadcast_to_room(&room, &del);
+        });
+    }));
+
     // Build system prompt (loads 7 persona files if enabled)
     let (system_prompt, _) = build_effective_note_system_prompt(state, &note_id).await;
     agent.set_system_prompt(&system_prompt);

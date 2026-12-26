@@ -5,7 +5,7 @@ A high-performance, zero-trust AI agent written in Rust. One single binary, mult
 ## Key Features
 
 - **5-layer zero-trust sandbox** — Best-effort cgroups v2, network namespace / net-guard, Seccomp BPF, Landlock filesystem restriction, and domain allowlist.
-- **11 built-in tools** — 5 core sandboxed tools (`read_file`, `write_file`, `list_dir`, `execute_cmd`, `fetch_url`), 4 `rune notes` tools (`search_chat`, `list_markdown`, `read_markdown`, `write_markdown`), and 2 extended TUI markdown tools (`delete_markdown`, `search_markdown`).
+- **11 built-in tools** — 5 core sandboxed tools (`read_file`, `write_file`, `list_dir`, `execute_cmd`, `fetch_url`), 5 shared markdown tools in `rune notes` and `rune tui` (`list_markdown`, `read_markdown`, `write_markdown`, `delete_markdown`, `search_markdown`), and `search_chat` (`rune notes` only).
 - **Policy modes** — `allowlist` (default), `confirm` (interactive prompts + strace-assisted allowlist expansion), and `unrestricted` (`--unrestricted`).
 - **Multi-provider LLM support** — GitHub Copilot (auto token refresh), OpenRouter (with optional ZDR filtering), Google Gemini (native API), OpenAI, Ollama, Anthropic, and OpenAI-compatible endpoints.
 - **Skills & MCP** — `+skill_name` prompt bundles (plus `--skills` preloading and optional semantic matching), stdio MCP client (`[[mcp]]`), and built-in Streamable HTTP MCP server (`POST/GET/DELETE /mcp`) in `rune notes`.

@@ -26,7 +26,7 @@ flowchart LR
 ## Key Features
 
 - **First-run Setup Wizard & Admin Settings** — When `rune.toml` is missing on startup, `rune notes` guards non-setup routes and walks through a browser-based wizard (with a one-time console setup token for non-localhost/proxied requests, provider verification, Copilot device flow, and model detection). Admins can later edit settings in the Web UI with live hot-reload.
-- **Multi-notebook workspaces** — Plain `.md` files, public/private visibility toggles, per-note model override, move-file-across-notes with collision confirmation, and full-text Markdown search with preview highlights.
+- **Multi-notebook workspaces** — Plain `.md` files, public/private visibility toggles, per-note model override, move-file-across-notes with collision confirmation, and full-text Markdown search with preview highlights. Built-in AI exposes the same 5 markdown tools as `rune tui` (`list_markdown`, `read_markdown`, `write_markdown`, `delete_markdown`, `search_markdown`) plus `search_chat`; deletions broadcast `file_deleted` and clean SQLite visibility metadata.
 - **Rich Markdown rendering** — Marked, KaTeX math (`$...$` / `$$...$$`), Mermaid diagrams (lazy-loaded), highlight.js syntax highlighting, raw inline SVG, and CodeMirror editing.
 - **Persona files & scheduled jobs** — Opt-in `[notes].persona_files` (`AGENTS.md`, `SOUL.md`, `IDENTITY.md`, `USER.md`, `TOOLS.md`, `BOOTSTRAP.md`, `HEARTBEAT.md`) and `[notes].cron_jobs` with execution logs.
 - **Real-time SSE & multi-session chat** — Multiple named chat sessions per note, streaming AI responses, user presence, tool approval prompts, archive/restore, and `/loop` & `/goal` events.

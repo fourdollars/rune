@@ -179,9 +179,8 @@ impl ToolRegistry {
         }
         if self.serve_mode {
             match name {
-                "search_chat" | "list_markdown" | "read_markdown" | "write_markdown" => {
-                    return true
-                }
+                "search_chat" | "list_markdown" | "read_markdown" | "write_markdown"
+                | "delete_markdown" | "search_markdown" => return true,
                 _ => {}
             }
         }
@@ -691,24 +690,6 @@ stderr: {}",
                     }
                 }
             }));
-        }
-
-        // Extended workspace markdown tools (TUI workspace mode)
-        if self.markdown_workspace_mode {
-            tools.push(serde_json::json!({
-                "type": "function",
-                "function": {
-                    "name": "delete_markdown",
-                    "description": "Delete a markdown file from the current workspace/notebook. Requires a bare .md filename.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "filename": { "type": "string", "description": "Bare .md filename to delete (e.g. 'old-draft.md'). No paths or subdirectories." }
-                        },
-                        "required": ["filename"]
-                    }
-                }
-            }));
             tools.push(serde_json::json!({
                 "type": "function",
                 "function": {
@@ -721,6 +702,20 @@ stderr: {}",
                             "limit": { "type": "integer", "description": "Optional maximum number of matching lines to return (default: 50, max: 200)." }
                         },
                         "required": ["query"]
+                    }
+                }
+            }));
+            tools.push(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "delete_markdown",
+                    "description": "Delete a markdown file from the current workspace/notebook. Requires a bare .md filename.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "filename": { "type": "string", "description": "Bare .md filename to delete (e.g. 'old-draft.md'). No paths or subdirectories." }
+                        },
+                        "required": ["filename"]
                     }
                 }
             }));
@@ -2651,6 +2646,16 @@ mod tests {
             schema.contains("list_markdown"),
             "serve mode should keep list_markdown"
         );
+        assert!(
+            schema.contains("search_markdown"),
+            "serve mode should expose search_markdown by default"
+        );
+        assert!(
+            schema.contains("delete_markdown"),
+            "serve mode should expose delete_markdown by default"
+        );
+        assert!(registry.is_tool_allowed("search_markdown"));
+        assert!(registry.is_tool_allowed("delete_markdown"));
     }
 
     #[test]
