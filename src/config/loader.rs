@@ -132,7 +132,7 @@ pub(crate) struct CliArgs {
     )]
     pub(crate) skills: Vec<String>,
 
-    /// Custom system prompt (replaces default, AGENTS.md still appended)
+    /// Custom system prompt (replaces default; ./AGENTS.md loaded from CWD unless --no-agents-md)
     #[arg(long, env = "RUNE_SYSTEM_PROMPT", help_heading = "Advanced")]
     pub(crate) system_prompt: Option<String>,
 

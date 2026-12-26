@@ -400,7 +400,7 @@ pub struct RuneConfig {
     #[serde(default)]
     pub thinking: Option<String>,
     /// Custom system prompt. When set, replaces the default hardcoded prompt.
-    /// AGENTS.md is still appended if present.
+    /// ./AGENTS.md is still loaded by the CLI from CWD unless no_agents_md / --no-agents-md is set.
     #[serde(default)]
     pub system_prompt: Option<String>,
     /// Optional monthly spending budget/limit in USD (e.g. 50.0).

@@ -2,9 +2,10 @@
 // build.js — assemble dist/chrome/ and dist/firefox/ from the shared src/,
 // vendor/, icons/ plus the browser-specific manifest.
 //
-// Also concatenates vendor/marked.min.js + vendor/highlight.min.js into
-// dist/<target>/src/vendor-bundle.js so sidepanel.html can load them as a
-// single same-directory <script> without any path-resolution ambiguity.
+// Also concatenates the vendor libraries listed in VENDOR_BUNDLE (browser-polyfill,
+// marked, highlight.js, katex, mermaid) into dist/<target>/src/vendor-bundle.js
+// so sidepanel.html can load them as a single same-directory <script> without any
+// path-resolution ambiguity.
 //
 // Usage:
 //   node build.js chrome

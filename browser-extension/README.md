@@ -1,77 +1,57 @@
 # Rune Chat Browser Extension
 
-Chat with your own self-hosted Rune Notes server about the page you're
-currently browsing — right from a Chrome or Firefox side panel.
+Side-panel extension for Chrome and Firefox that lets you chat with your self-hosted **Rune Notes** server about the webpage you are currently viewing.
 
-## Directory layout
+## Directory Layout
 
-```
+```text
 browser-extension/
 ├─ manifest.chrome.json     Chrome (MV3) manifest
 ├─ manifest.firefox.json    Firefox (MV3 / WebExtensions) manifest
-├─ build.js                 Assembles dist/chrome/ and dist/firefox/
-├─ vendor/
-│   └─ browser-polyfill.min.js   webextension-polyfill (gives Chrome the browser.* API)
-├─ icons/                   16/48/128 px toolbar icon (ᚱ rune, shared by both browsers)
+├─ build.js                 Builds dist/chrome/ and dist/firefox/ (+ vendor-bundle.js)
+├─ vendor/                  browser-polyfill, marked, highlight.js, katex, mermaid
+├─ icons/                   16/48/128 px toolbar icons (shared)
 └─ src/
-    ├─ common.js            Shared helpers: storage (sync + local), URL normalization,
-    │                       authenticated fetch wrapper
-    ├─ oauth-pkce.js         OAuth 2.1 Authorization Code + PKCE helpers (code_verifier /
-    │                       code_challenge generation, dynamic client registration,
-    │                       authorize URL, token exchange)
-    ├─ background.js         Service worker (Chrome) / event page (Firefox): owns the
-    │                       OAuth login/logout flow, token storage, context menu,
-    │                       side-panel-click behavior, and message relay between the
-    │                       content script, side panel, and the Rune Notes server
-    ├─ content-script.js     Extracts the current page's title/URL/selected-or-full text
-    │                       so the AI can answer questions about the page being viewed
-    ├─ options.html/.js      Settings page: server URL entry, dynamic host permission
-    │                       request, OAuth login/logout
-    └─ sidepanel.html/.js/.css   Chat side panel UI (fetch()-based SSE client, message
-                            rendering, page-context-aware prompt composition)
+    ├─ common.js            Storage (sync + local), URL normalization, auth fetch wrapper
+    ├─ oauth-pkce.js        OAuth 2.1 Authorization Code + PKCE helpers
+    ├─ background.js        Service worker / event page: OAuth flow, token storage,
+    │                       context menu, side-panel trigger, message relay
+    ├─ content-script.js    Extracts active page title, URL, and selected/full text
+    ├─ options.html/.js     Settings: server URL, dynamic host permission, login/logout
+    └─ sidepanel.html/.js/.css  Side-panel chat UI, SSE streaming, sessions, model/thinking pickers
 ```
 
 ## Installation
 
 ### Chrome Web Store (Recommended)
 
-Install directly from the official [Chrome Web Store: ᚱᚢᚾᛖ Chat](https://chromewebstore.google.com/detail/%E1%9A%B1%E1%9A%A2%E1%9A%BE%E1%9B%96-chat/hpfpllfbdjkhpoefeepmbcoieooinioc).
+Install from [Chrome Web Store: ᚱᚢᚾᛖ Chat](https://chromewebstore.google.com/detail/%E1%9A%B1%E1%9A%A2%E1%9A%BE%E1%9B%96-chat/hpfpllfbdjkhpoefeepmbcoieooinioc).
 
 ### Development / Unpacked Build
 
-#### Chrome
-1. `node build.js chrome` to produce `dist/chrome/`
-2. Open `chrome://extensions`
-3. Click "Load unpacked" and select `dist/chrome/`
+```bash
+node build.js           # builds both dist/chrome/ and dist/firefox/
+node build.js chrome    # Chrome only
+node build.js firefox   # Firefox only
+```
 
-#### Firefox
-1. `node build.js firefox` to produce `dist/firefox/`
-2. Open `about:debugging#/runtime/this-firefox`
-3. Click "Load Temporary Add-on…" and select `dist/firefox/manifest.json`
+- **Chrome:** open `chrome://extensions` → **Load unpacked** → select `dist/chrome/`.
+- **Firefox:** open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** → select `dist/firefox/manifest.json`.
 
-After loading, open the extension's settings page and enter your Rune Notes
-server URL, then click "Save & Log In".
+Then open the extension settings page, enter your Rune Notes server URL, and click **Save & Log In**.
 
-## Design notes
+## Features & Build Details
 
-- The server URL has **no default** — the extension is unusable until the
-  user enters one on the settings page. Only a single server is supported
-  (no multi-profile switching).
-- `storage.sync` holds the server URL and other cross-device settings;
-  `storage.local` holds the OAuth access token (each device logs in
-  independently — tokens are not synced).
-- Host access uses `optional_host_permissions` plus a runtime
-  `permissions.request()` call when the user saves a URL — never a blanket
-  `<all_urls>` permission.
-- Authentication is OAuth 2.1 Authorization Code + PKCE via
-  `browser.identity.launchWebAuthFlow()`, using the server's dynamic client
-  registration, authorize, and token endpoints. The current token response
-  carries no refresh token, so an expired session requires logging in again.
-- Chat streaming uses a hand-rolled `fetch()`-based SSE reader rather than
-  `EventSource`, because `EventSource` cannot send a custom `Authorization`
-  header and the SSE endpoint needs the bearer token when no cookie session
-  is available.
-- Users can switch between available notebooks directly from the side
-  panel header dropdown; the active selection is remembered in local storage.
-- All user-facing strings are English-only for now; internationalization is
-  a deliberately deferred follow-up.
+- **Multi-session chat** — Switch between notebooks in the header and create, search, or switch chat sessions within each notebook.
+- **Model & thinking controls** — Searchable model picker modal and inline thinking-level switcher synced with the server.
+- **Rich Markdown rendering** — `build.js` bundles `browser-polyfill.min.js`, `marked.min.js`, `highlight.min.js`, `katex.min.js`, and `mermaid.min.js` into `src/vendor-bundle.js` so MV3 CSP (`script-src 'self'`) allows all libraries cleanly.
+- **Build metadata** — Chrome builds automatically inject `version_name` (`0.1.0 (<gitHash> <buildDate>)`) into `dist/chrome/manifest.json`.
+
+## Design Notes
+
+- **No default server URL** — The extension supports a single user-configured server (no multi-profile switching).
+- **Storage split** — `storage.sync` holds the server URL and cross-device preferences; `storage.local` holds the OAuth access token (never synced across devices) and local UI state.
+- **Minimal host permissions** — Uses `optional_host_permissions` plus runtime `permissions.request()` when saving a server URL rather than `<all_urls>`.
+- **OAuth 2.1 PKCE** — Uses `browser.identity.launchWebAuthFlow()` against the server's dynamic client registration, authorize, and token endpoints. Token responses do not include a `refresh_token`, so expired sessions require logging in again.
+- **Custom SSE reader** — Uses `fetch()` streaming instead of `EventSource` so the extension can attach the `Authorization: Bearer` header when no cookie session exists.
+- **English-only UI** — Localization is intentionally deferred.
