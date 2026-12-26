@@ -40,6 +40,7 @@ jobs:
         run: |
           cargo clippy --all-targets -- -D warnings
           cargo clippy --all-targets --features notes,tui -- -D warnings
+          cargo clippy --all-targets --features notes,line,tui,vim -- -D warnings
 
       - name: Enable unprivileged user namespaces (for sandbox tests)
         run: |
@@ -49,7 +50,7 @@ jobs:
           unshare --user -- true && echo "unshare --user: OK" || echo "unshare --user: FAILED"
 
       - name: Unit tests with coverage
-        run: cargo llvm-cov --all --no-fail-fast --lcov --output-path lcov.info
+        run: cargo llvm-cov --all --features notes,line,tui,vim --no-fail-fast --lcov --output-path lcov.info
 
       - name: Coverage summary
         run: cargo llvm-cov report --summary-only
@@ -93,6 +94,11 @@ jobs:
         run: |
           cargo build --release --features notes
           cp target/release/rune target/release/rune-notes
+
+      - name: Worker UI & E2E tests
+        run: |
+          node tests/worker_ui_check.js
+          python3 -u tests/worker_e2e.py --bin ./target/release/rune-notes
 
       - name: Build release (notes,line features)
         run: |
