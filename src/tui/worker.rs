@@ -212,6 +212,8 @@ struct ConnectionHandle {
 pub struct WorkerManager {
     active_key: Option<ActiveKey>,
     conn: Option<ConnectionHandle>,
+    runtime_model: Arc<std::sync::Mutex<String>>,
+    runtime_thinking: Arc<std::sync::Mutex<String>>,
     msg_tx: mpsc::UnboundedSender<AppMsg>,
     credentials_path: std::path::PathBuf,
     base_config: RuneConfig,
@@ -224,13 +226,34 @@ impl WorkerManager {
         credentials_path: std::path::PathBuf,
         base_config: RuneConfig,
     ) -> Self {
+        let initial_model = base_config.model.clone();
+        let initial_thinking = base_config
+            .thinking
+            .clone()
+            .unwrap_or_else(|| "off".to_string());
         Self {
             active_key: None,
             conn: None,
+            runtime_model: Arc::new(std::sync::Mutex::new(initial_model)),
+            runtime_thinking: Arc::new(std::sync::Mutex::new(initial_thinking)),
             msg_tx,
             credentials_path,
             base_config,
             http: reqwest::Client::new(),
+        }
+    }
+
+    /// Update the live model & thinking level used by subsequent remote tasks without reconnecting.
+    pub fn sync_model_thinking(&self, model: &str, thinking: &str) {
+        if let Ok(mut m) = self.runtime_model.lock() {
+            if *m != model {
+                *m = model.to_string();
+            }
+        }
+        if let Ok(mut t) = self.runtime_thinking.lock() {
+            if *t != thinking {
+                *t = thinking.to_string();
+            }
         }
     }
 
@@ -241,6 +264,7 @@ impl WorkerManager {
         model: &str,
         thinking: &str,
     ) {
+        self.sync_model_thinking(model, thinking);
         let next_key = workspace.and_then(|ws| {
             if ws.config.backend != WorkspaceBackendKind::Notes {
                 return None;
@@ -286,8 +310,8 @@ impl WorkerManager {
         let http = self.http.clone();
         let base_config = self.base_config.clone();
         let work_dir = ws.work_dir.clone();
-        let model = model.to_string();
-        let thinking = thinking.to_string();
+        let runtime_model = Arc::clone(&self.runtime_model);
+        let runtime_thinking = Arc::clone(&self.runtime_thinking);
         let ws_name = ws.config.name.clone();
 
         tokio::spawn(async move {
@@ -413,8 +437,21 @@ impl WorkerManager {
                                         status: WorkerConnStatus::Online,
                                         name: Some(key.worker.name.clone()),
                                     });
-                                    let remote_cfg =
-                                        build_remote_agent_config(&base_config, &model, &thinking);
+                                    let remote_cfg = {
+                                        let cur_model = runtime_model
+                                            .lock()
+                                            .map(|s| s.clone())
+                                            .unwrap_or_else(|_| base_config.model.clone());
+                                        let cur_thinking = runtime_thinking
+                                            .lock()
+                                            .map(|s| s.clone())
+                                            .unwrap_or_else(|_| "off".to_string());
+                                        build_remote_agent_config(
+                                            &base_config,
+                                            &cur_model,
+                                            &cur_thinking,
+                                        )
+                                    };
                                     let _ = msg_tx.send(AppMsg::WorkerNotice(
                                         format_registration_notice(&key.worker.name, &remote_cfg),
                                     ));
@@ -492,8 +529,14 @@ impl WorkerManager {
                                         let msg_tx_t = msg_tx.clone();
                                         let active_slot_t = Arc::clone(&active_task_cancel);
                                         let base_cfg_t = base_config.clone();
-                                        let model_t = model.clone();
-                                        let thinking_t = thinking.clone();
+                                        let model_t = runtime_model
+                                            .lock()
+                                            .map(|s| s.clone())
+                                            .unwrap_or_else(|_| base_config.model.clone());
+                                        let thinking_t = runtime_thinking
+                                            .lock()
+                                            .map(|s| s.clone())
+                                            .unwrap_or_else(|_| "off".to_string());
                                         let work_dir_t = work_dir.clone();
                                         let server_url_t = key.server_url.clone();
                                         let notebook_t = key.notebook.clone();
@@ -995,5 +1038,26 @@ mod tests {
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].event, "worker_task");
         assert_eq!(frames[0].data, "{\"prompt\":\"你好世界🚀\"}");
+    }
+
+    #[test]
+    fn test_sync_model_thinking_updates_without_reconnect() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mgr = WorkerManager::new(
+            tx,
+            std::path::PathBuf::from("/tmp/unused-creds.json"),
+            RuneConfig::default(),
+        );
+        mgr.sync_model_thinking("openrouter/auto", "medium");
+        assert_eq!(
+            mgr.runtime_model.lock().unwrap().as_str(),
+            "openrouter/auto"
+        );
+        assert_eq!(mgr.runtime_thinking.lock().unwrap().as_str(), "medium");
+
+        mgr.sync_model_thinking("gemini-2.5-pro", "high");
+        assert_eq!(mgr.runtime_model.lock().unwrap().as_str(), "gemini-2.5-pro");
+        assert_eq!(mgr.runtime_thinking.lock().unwrap().as_str(), "high");
     }
 }

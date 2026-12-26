@@ -670,6 +670,8 @@ async fn run_event_loop(
                 &app.active_model,
                 &app.thinking_level,
             );
+        } else {
+            worker_mgr.sync_model_thinking(&app.active_model, &app.thinking_level);
         }
 
         if !app.pending_worker_cancels.is_empty() {
