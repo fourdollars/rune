@@ -18,10 +18,10 @@ use crate::tui::history::{
 use crate::tui::keymap::SLASH_COMMANDS;
 use crate::workspace::{
     default_global_notes_dir, default_global_work_dir, default_global_workspaces_path,
-    expand_tilde, load_global_workspaces, remove_global_workspace, sanitize_remote_agent_name,
-    save_project_workspace, upsert_global_workspace, validate_remote_agent_description,
-    validate_remote_agent_name, LocalBinding, NotesBinding, RemoteAgentConfig, ResolvedWorkspace,
-    WorkspaceBackendKind, WorkspaceConfig, WorkspaceSource,
+    expand_tilde, load_global_workspaces, parse_remote_agent_task_timeout, remove_global_workspace,
+    sanitize_remote_agent_name, save_project_workspace, upsert_global_workspace,
+    validate_remote_agent_description, validate_remote_agent_name, LocalBinding, NotesBinding,
+    RemoteAgentConfig, ResolvedWorkspace, WorkspaceBackendKind, WorkspaceConfig, WorkspaceSource,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,6 +160,7 @@ pub enum CreateField {
     AgentDescription,
     AgentAllowOthers,
     AgentAllowAi,
+    AgentTaskTimeout,
     SaveTarget,
 }
 
@@ -178,7 +179,8 @@ impl CreateField {
             (Self::AgentName, _, _) => Self::AgentDescription,
             (Self::AgentDescription, _, _) => Self::AgentAllowOthers,
             (Self::AgentAllowOthers, _, _) => Self::AgentAllowAi,
-            (Self::AgentAllowAi, _, _) => Self::SaveTarget,
+            (Self::AgentAllowAi, _, _) => Self::AgentTaskTimeout,
+            (Self::AgentTaskTimeout, _, _) => Self::SaveTarget,
             (Self::SaveTarget, _, _) => Self::Name,
         }
     }
@@ -196,7 +198,8 @@ impl CreateField {
             (Self::AgentDescription, _, _) => Self::AgentName,
             (Self::AgentAllowOthers, _, _) => Self::AgentDescription,
             (Self::AgentAllowAi, _, _) => Self::AgentAllowOthers,
-            (Self::SaveTarget, WorkspaceBackendKind::Notes, true) => Self::AgentAllowAi,
+            (Self::AgentTaskTimeout, _, _) => Self::AgentAllowAi,
+            (Self::SaveTarget, WorkspaceBackendKind::Notes, true) => Self::AgentTaskTimeout,
             (Self::SaveTarget, WorkspaceBackendKind::Notes, false) => Self::AgentEnabled,
             (Self::SaveTarget, WorkspaceBackendKind::Local, _) => Self::LocalPath,
         }
@@ -222,6 +225,7 @@ pub struct WorkspaceModalState {
     pub agent_description: String,
     pub agent_allow_others: bool,
     pub agent_allow_ai: bool,
+    pub agent_task_timeout: String,
     pub save_target: SaveTarget,
     /// Set when editing an existing workspace entry (`(original_name, original_source)`).
     pub editing_original: Option<(String, WorkspaceSource)>,
@@ -283,6 +287,7 @@ impl WorkspaceModalState {
             agent_description: String::new(),
             agent_allow_others: false,
             agent_allow_ai: false,
+            agent_task_timeout: String::new(),
             save_target: SaveTarget::Project,
             editing_original: None,
             error: None,
@@ -308,6 +313,7 @@ impl WorkspaceModalState {
         self.agent_description.clear();
         self.agent_allow_others = false;
         self.agent_allow_ai = false;
+        self.agent_task_timeout.clear();
         self.save_target = SaveTarget::Project;
         self.error = None;
         self.reset_cursor_to_end();
@@ -348,12 +354,17 @@ impl WorkspaceModalState {
             self.agent_description = w.description.clone().unwrap_or_default();
             self.agent_allow_others = w.allow_others;
             self.agent_allow_ai = w.allow_ai;
+            self.agent_task_timeout = w
+                .task_timeout_secs
+                .map(|v| v.to_string())
+                .unwrap_or_default();
         } else {
             self.agent_enabled = false;
             self.agent_name.clear();
             self.agent_description.clear();
             self.agent_allow_others = false;
             self.agent_allow_ai = false;
+            self.agent_task_timeout.clear();
         }
         self.save_target = match entry.source {
             WorkspaceSource::ProjectFile(_) => SaveTarget::Project,
@@ -372,6 +383,7 @@ impl WorkspaceModalState {
             CreateField::LocalPath => Some(&self.local_path),
             CreateField::AgentName => Some(&self.agent_name),
             CreateField::AgentDescription => Some(&self.agent_description),
+            CreateField::AgentTaskTimeout => Some(&self.agent_task_timeout),
             CreateField::Backend
             | CreateField::AgentEnabled
             | CreateField::AgentAllowOthers
@@ -389,6 +401,7 @@ impl WorkspaceModalState {
             CreateField::LocalPath => Some(&mut self.local_path),
             CreateField::AgentName => Some(&mut self.agent_name),
             CreateField::AgentDescription => Some(&mut self.agent_description),
+            CreateField::AgentTaskTimeout => Some(&mut self.agent_task_timeout),
             CreateField::Backend
             | CreateField::AgentEnabled
             | CreateField::AgentAllowOthers
@@ -426,7 +439,8 @@ impl WorkspaceModalState {
             (CreateField::AgentDescription, _, _) => 7,
             (CreateField::AgentAllowOthers, _, _) => 8,
             (CreateField::AgentAllowAi, _, _) => 9,
-            (CreateField::SaveTarget, WorkspaceBackendKind::Notes, true) => 10,
+            (CreateField::AgentTaskTimeout, _, _) => 10,
+            (CreateField::SaveTarget, WorkspaceBackendKind::Notes, true) => 11,
             (CreateField::SaveTarget, WorkspaceBackendKind::Notes, false) => 6,
             (CreateField::SaveTarget, WorkspaceBackendKind::Local, _) => 4,
         }
@@ -2381,26 +2395,31 @@ impl App {
                 && wm.agent_description.trim().is_empty()
                 && !wm.agent_allow_others
                 && !wm.agent_allow_ai
+                && wm.agent_task_timeout.trim().is_empty()
             {
                 return Ok(None);
             }
             let description = validate_remote_agent_description(Some(&wm.agent_description))?;
+            let task_timeout_secs = parse_remote_agent_task_timeout(&wm.agent_task_timeout)?;
             return Ok(Some(RemoteAgentConfig {
                 enabled: false,
                 name: wm.agent_name.trim().to_string(),
                 allow_others: wm.agent_allow_others,
                 allow_ai: wm.agent_allow_ai,
                 description,
+                task_timeout_secs,
             }));
         }
         let name = validate_remote_agent_name(&wm.agent_name)?;
         let description = validate_remote_agent_description(Some(&wm.agent_description))?;
+        let task_timeout_secs = parse_remote_agent_task_timeout(&wm.agent_task_timeout)?;
         Ok(Some(RemoteAgentConfig {
             enabled: true,
             name,
             allow_others: wm.agent_allow_others,
             allow_ai: wm.agent_allow_ai,
             description,
+            task_timeout_secs,
         }))
     }
 
@@ -3852,10 +3871,18 @@ mod tests {
         );
         assert_eq!(
             CreateField::AgentAllowAi.next(WorkspaceBackendKind::Notes, true),
+            CreateField::AgentTaskTimeout
+        );
+        assert_eq!(
+            CreateField::AgentTaskTimeout.next(WorkspaceBackendKind::Notes, true),
             CreateField::SaveTarget
         );
         assert_eq!(
             CreateField::SaveTarget.prev(WorkspaceBackendKind::Notes, true),
+            CreateField::AgentTaskTimeout
+        );
+        assert_eq!(
+            CreateField::AgentTaskTimeout.prev(WorkspaceBackendKind::Notes, true),
             CreateField::AgentAllowAi
         );
     }
@@ -3878,6 +3905,7 @@ mod tests {
                 allow_others: true,
                 allow_ai: false,
                 description: Some("Prod log reader".to_string()),
+                task_timeout_secs: Some(0),
             }),
         };
         save_project_workspace(tmp.path(), &cfg).unwrap();
@@ -3890,6 +3918,7 @@ mod tests {
             assert_eq!(wm.agent_description, "Prod log reader");
             assert!(wm.agent_allow_others);
             assert!(!wm.agent_allow_ai);
+            assert_eq!(wm.agent_task_timeout, "0");
         } else {
             panic!("expected workspace edit modal");
         }
@@ -3908,6 +3937,18 @@ mod tests {
         if let Modal::WorkspaceManager(ref mut wm) = app.modal {
             wm.agent_name = "workbox".to_string();
             wm.agent_description = "字".repeat(81);
+            wm.error = None;
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            app.modal,
+            Modal::WorkspaceManager(WorkspaceModalState { error: Some(_), .. })
+        ));
+
+        // Invalid task timeout blocks save
+        if let Modal::WorkspaceManager(ref mut wm) = app.modal {
+            wm.agent_description = "Prod log reader".to_string();
+            wm.agent_task_timeout = "-1".to_string();
             wm.error = None;
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -3951,6 +3992,7 @@ mod tests {
                 allow_others: false,
                 allow_ai: false,
                 description: None,
+                task_timeout_secs: None,
             }),
         };
         let pf = save_project_workspace(tmp.path(), &cfg).unwrap();
@@ -4095,6 +4137,7 @@ mod tests {
                 allow_others: false,
                 allow_ai: false,
                 description: None,
+                task_timeout_secs: None,
             }),
         };
         let pf = save_project_workspace(tmp.path(), &cfg).unwrap();

@@ -41,6 +41,10 @@ pub struct RemoteAgentConfig {
     /// Optional short label shown in Web UI tooltip/autocomplete (max 80 Unicode scalar values).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Optional task execution timeout in seconds for both `!agent <prompt>` and `delegate_to_agent`.
+    /// Unset defaults to 120s on the server; `0` means unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_timeout_secs: Option<u64>,
 }
 
 /// Validate a remote agent identifier: trimmed, 1..=32 ASCII chars matching `[a-zA-Z0-9._-]`.
@@ -74,6 +78,18 @@ pub fn validate_remote_agent_description(desc: Option<&str>) -> Result<Option<St
         return Err("Agent description must be at most 80 characters".to_string());
     }
     Ok(Some(trimmed.to_string()))
+}
+
+/// Parse optional remote agent task timeout (seconds): blank -> `None`, non-negative integer -> `Some(n)`.
+pub fn parse_remote_agent_task_timeout(raw: &str) -> Result<Option<u64>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed.parse::<u64>().map(Some).map_err(|_| {
+        "Timeout must be a non-negative integer (seconds), 0 for unlimited, or blank for 120s"
+            .to_string()
+    })
 }
 
 /// Derive a valid default remote agent name from a workspace name.
@@ -907,5 +923,49 @@ description = "Prod log viewer"
         let long = sanitize_remote_agent_name(&"x".repeat(45));
         assert_eq!(long.len(), 32);
         assert!(validate_remote_agent_name(&long).is_ok());
+    }
+
+    #[test]
+    fn test_parse_remote_agent_task_timeout_and_serde() {
+        assert_eq!(parse_remote_agent_task_timeout("").unwrap(), None);
+        assert_eq!(parse_remote_agent_task_timeout("   ").unwrap(), None);
+        assert_eq!(parse_remote_agent_task_timeout("0").unwrap(), Some(0));
+        assert_eq!(parse_remote_agent_task_timeout(" 300 ").unwrap(), Some(300));
+        assert!(parse_remote_agent_task_timeout("-5").is_err());
+        assert!(parse_remote_agent_task_timeout("abc").is_err());
+        assert!(parse_remote_agent_task_timeout("12.5").is_err());
+
+        let none_cfg = RemoteAgentConfig {
+            enabled: true,
+            name: "devbox".to_string(),
+            task_timeout_secs: None,
+            ..Default::default()
+        };
+        let none_toml = toml::to_string(&none_cfg).unwrap();
+        assert!(!none_toml.contains("task_timeout_secs"));
+        let decoded_none: RemoteAgentConfig = toml::from_str(&none_toml).unwrap();
+        assert_eq!(decoded_none.task_timeout_secs, None);
+
+        let zero_cfg = RemoteAgentConfig {
+            enabled: true,
+            name: "devbox".to_string(),
+            task_timeout_secs: Some(0),
+            ..Default::default()
+        };
+        let zero_toml = toml::to_string(&zero_cfg).unwrap();
+        assert!(zero_toml.contains("task_timeout_secs = 0"));
+        let decoded_zero: RemoteAgentConfig = toml::from_str(&zero_toml).unwrap();
+        assert_eq!(decoded_zero.task_timeout_secs, Some(0));
+
+        let custom_cfg = RemoteAgentConfig {
+            enabled: true,
+            name: "devbox".to_string(),
+            task_timeout_secs: Some(600),
+            ..Default::default()
+        };
+        let custom_toml = toml::to_string(&custom_cfg).unwrap();
+        assert!(custom_toml.contains("task_timeout_secs = 600"));
+        let decoded_custom: RemoteAgentConfig = toml::from_str(&custom_toml).unwrap();
+        assert_eq!(decoded_custom.task_timeout_secs, Some(600));
     }
 }

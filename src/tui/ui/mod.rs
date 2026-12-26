@@ -1175,6 +1175,23 @@ fn draw_workspace_modal(frame: &mut Frame, wm: &WorkspaceModalState, area: Rect)
                             ai_label,
                             CreateField::AgentAllowAi,
                         ));
+                        let timeout_field = make_text_field(
+                            "Timeout (s):",
+                            &wm.agent_task_timeout,
+                            CreateField::AgentTaskTimeout,
+                        );
+                        if wm.agent_task_timeout.is_empty()
+                            && wm.active_field != CreateField::AgentTaskTimeout
+                        {
+                            let mut spans = timeout_field.spans;
+                            spans.push(Span::styled(
+                                "(blank=120, 0=unlimited)",
+                                Style::default().fg(Color::DarkGray),
+                            ));
+                            lines.push(Line::from(spans));
+                        } else {
+                            lines.push(timeout_field);
+                        }
                     }
                 }
                 WorkspaceBackendKind::Local => {

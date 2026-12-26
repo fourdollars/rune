@@ -200,6 +200,29 @@ struct ActiveKey {
     agent: RemoteAgentConfig,
 }
 
+fn build_agent_stream_url(key: &ActiveKey, ws_name: &str) -> String {
+    let mut url = format!(
+        "{}/api/notes/{}/agents/stream?name={}&allow_others={}&allow_ai={}&workspace={}",
+        key.server_url,
+        pct_encode(&key.notebook),
+        pct_encode(&key.agent.name),
+        key.agent.allow_others,
+        key.agent.allow_ai,
+        pct_encode(ws_name),
+    );
+    if let Some(ref desc) = key.agent.description {
+        if !desc.trim().is_empty() {
+            url.push_str("&description=");
+            url.push_str(&pct_encode(desc));
+        }
+    }
+    if let Some(secs) = key.agent.task_timeout_secs {
+        url.push_str("&task_timeout_secs=");
+        url.push_str(&secs.to_string());
+    }
+    url
+}
+
 /// Per-connection handles so an exiting old connection loop can never clobber a newer one.
 struct ConnectionHandle {
     conn_cancel: CancellationToken,
@@ -327,21 +350,7 @@ impl RemoteAgentManager {
                     name: Some(key.agent.name.clone()),
                 });
 
-                let mut url = format!(
-                    "{}/api/notes/{}/agents/stream?name={}&allow_others={}&allow_ai={}&workspace={}",
-                    key.server_url,
-                    pct_encode(&key.notebook),
-                    pct_encode(&key.agent.name),
-                    key.agent.allow_others,
-                    key.agent.allow_ai,
-                    pct_encode(&ws_name),
-                );
-                if let Some(ref desc) = key.agent.description {
-                    if !desc.trim().is_empty() {
-                        url.push_str("&description=");
-                        url.push_str(&pct_encode(desc));
-                    }
-                }
+                let url = build_agent_stream_url(&key, &ws_name);
 
                 let req = apply_auth(http.get(&url), &auth);
                 let resp = tokio::select! {
@@ -1063,5 +1072,30 @@ mod tests {
         mgr.sync_model_thinking("gemini-2.5-pro", "high");
         assert_eq!(mgr.runtime_model.lock().unwrap().as_str(), "gemini-2.5-pro");
         assert_eq!(mgr.runtime_thinking.lock().unwrap().as_str(), "high");
+    }
+
+    #[test]
+    fn test_build_agent_stream_url_task_timeout_param() {
+        let mk = |secs: Option<u64>| ActiveKey {
+            server_url: "https://notes.example.com".to_string(),
+            notebook: "Rune".to_string(),
+            agent: RemoteAgentConfig {
+                enabled: true,
+                name: "devbox".to_string(),
+                allow_others: false,
+                allow_ai: true,
+                description: None,
+                task_timeout_secs: secs,
+            },
+        };
+
+        let url_none = build_agent_stream_url(&mk(None), "ws");
+        assert!(!url_none.contains("task_timeout_secs"));
+
+        let url_zero = build_agent_stream_url(&mk(Some(0)), "ws");
+        assert!(url_zero.ends_with("&task_timeout_secs=0"));
+
+        let url_custom = build_agent_stream_url(&mk(Some(300)), "ws");
+        assert!(url_custom.ends_with("&task_timeout_secs=300"));
     }
 }

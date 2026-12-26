@@ -39,8 +39,123 @@ pub const MAX_REMOTE_AGENT_QUEUE_LEN: usize = 20;
 /// Maximum `delegate_to_agent` calls allowed per cloud AI turn (Phase 2).
 pub const MAX_DELEGATIONS_PER_TURN: usize = 3;
 
-/// Default timeout for a single `delegate_to_agent` call (Phase 2).
+/// Default timeout for a single remote agent task (`!agent` or `delegate_to_agent`).
 pub const DELEGATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Resolve the effective task timeout advertised by a remote agent.
+/// `None` (omitted) -> `Some(DELEGATE_TIMEOUT)` (120s).
+/// `Some(0)` -> `None` (unlimited).
+/// `Some(n)` -> `Some(Duration::from_secs(n))`.
+pub fn resolve_task_timeout(secs: Option<u64>) -> Option<std::time::Duration> {
+    match secs {
+        None => Some(DELEGATE_TIMEOUT),
+        Some(0) => None,
+        Some(n) => Some(std::time::Duration::from_secs(n)),
+    }
+}
+
+/// Filter out durations that would overflow `Instant::now() + d` (treating them as unlimited).
+fn guard_timeout_duration(timeout: Option<std::time::Duration>) -> Option<std::time::Duration> {
+    timeout.filter(|d| std::time::Instant::now().checked_add(*d).is_some())
+}
+
+/// RAII guard that aborts a spawned timeout watchdog when dropped (unless disarmed).
+pub struct TimeoutAbortGuard(Option<tokio::task::AbortHandle>);
+
+impl TimeoutAbortGuard {
+    pub fn new(handle: tokio::task::AbortHandle) -> Self {
+        Self(Some(handle))
+    }
+
+    pub fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    #[cfg(test)]
+    pub fn abort_handle(&self) -> Option<tokio::task::AbortHandle> {
+        self.0.clone()
+    }
+}
+
+impl Drop for TimeoutAbortGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Spawn a per-task timeout watchdog for a `TaskOrigin::Human` (`!agent <prompt>`) task.
+/// Returns `None` when timeout is unlimited (`None`) or would overflow `Instant`.
+fn spawn_human_task_timeout(
+    room: Arc<NoteRoom>,
+    agent_name: String,
+    agent_id: String,
+    task_id: String,
+    timeout: Option<std::time::Duration>,
+) -> Option<TimeoutAbortGuard> {
+    let duration = guard_timeout_duration(timeout)?;
+    let handle = tokio::spawn(async move {
+        tokio::time::sleep(duration).await;
+        let (sess, tx, tid) = {
+            let mut remote_agents = room.remote_agents.write().await;
+            let Some(w) = remote_agents.get_mut(&agent_name) else {
+                return;
+            };
+            if w.agent_id != agent_id {
+                return;
+            }
+            let matches = w
+                .active_task
+                .as_ref()
+                .map(|t| t.task_id == task_id && t.origin == TaskOrigin::Human)
+                .unwrap_or(false);
+            if !matches {
+                return;
+            }
+            let mut active = w.active_task.take().expect("checked above");
+            // Disarm our own handle so dropping `active` cannot abort cleanup mid-way.
+            if let Some(mut guard) = active.timeout_handle.take() {
+                guard.disarm();
+            }
+            (
+                active.session_id.clone(),
+                w.tx.clone(),
+                active.task_id.clone(),
+            )
+        };
+        let _ = tx.try_send(RemoteAgentCmd::Cancel { task_id: tid });
+        room.set_session_status(&sess, "idle").await;
+        room.clear_streaming_tokens(&sess).await;
+        broadcast_to_room(
+            &room,
+            &SseMsg::System {
+                content: format!(
+                    "Agent '{}' timed out after {}s",
+                    agent_name,
+                    duration.as_secs()
+                ),
+                session_id: Some(sess.clone()),
+            },
+        );
+        broadcast_to_room(
+            &room,
+            &SseMsg::ChatDone {
+                session_id: Some(sess.clone()),
+            },
+        );
+        broadcast_to_room(
+            &room,
+            &SseMsg::Status {
+                state: "idle".to_string(),
+                session_id: Some(sess),
+            },
+        );
+        broadcast_agents_update(&room).await;
+        dispatch_eligible_remote_agent_tasks(&room).await;
+    });
+    Some(TimeoutAbortGuard::new(handle.abort_handle()))
+}
 
 /// Summary of an online agent eligible for cloud AI delegation on a specific caller's turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,8 +292,8 @@ async fn cleanup_ai_delegate_task(
     }
 }
 
-/// Execute a single `delegate_to_agent` call with atomic RBAC/busy checks, per-turn cap,
-/// timeout cleanup, and early-drop cancellation guard (Phase 2).
+/// Execute a single `delegate_to_agent` call using the target agent's advertised
+/// `task_timeout_secs` (default 120s; `0` = unlimited).
 pub async fn execute_delegate_to_agent(
     room: Arc<NoteRoom>,
     session_id: String,
@@ -186,7 +301,29 @@ pub async fn execute_delegate_to_agent(
     agent_name: String,
     prompt: String,
     counter: Arc<std::sync::atomic::AtomicUsize>,
-    timeout: std::time::Duration,
+) -> Result<String, String> {
+    execute_delegate_to_agent_with_override(
+        room,
+        session_id,
+        caller_login,
+        agent_name,
+        prompt,
+        counter,
+        None,
+    )
+    .await
+}
+
+/// Internal `delegate_to_agent` implementation supporting an explicit timeout override for tests.
+/// `timeout_override = None` reads the agent's advertised `task_timeout_secs` under the write lock.
+async fn execute_delegate_to_agent_with_override(
+    room: Arc<NoteRoom>,
+    session_id: String,
+    caller_login: String,
+    agent_name: String,
+    prompt: String,
+    counter: Arc<std::sync::atomic::AtomicUsize>,
+    timeout_override: Option<Option<std::time::Duration>>,
 ) -> Result<String, String> {
     let count = counter.fetch_add(1, Ordering::Relaxed);
     if count >= MAX_DELEGATIONS_PER_TURN {
@@ -198,7 +335,7 @@ pub async fn execute_delegate_to_agent(
 
     let task_id = crate::serve::oauth::generate_session_id();
     let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-    let agent_tx = {
+    let (agent_tx, effective_timeout) = {
         let mut remote_agents = room.remote_agents.write().await;
         let Some(w) = remote_agents.get_mut(&agent_name) else {
             return Err(format!("Agent '{}' is offline or unavailable", agent_name));
@@ -213,6 +350,9 @@ pub async fn execute_delegate_to_agent(
             return Err(format!("Agent '{}' is busy; try again later", agent_name));
         }
         let tx = w.tx.clone();
+        let timeout = guard_timeout_duration(
+            timeout_override.unwrap_or_else(|| resolve_task_timeout(w.task_timeout_secs)),
+        );
         w.active_task = Some(ActiveRemoteAgentTask {
             task_id: task_id.clone(),
             session_id: session_id.clone(),
@@ -221,8 +361,9 @@ pub async fn execute_delegate_to_agent(
             started_at: std::time::Instant::now(),
             result_tx: Some(res_tx),
             last_meta: None,
+            timeout_handle: None,
         });
-        tx
+        (tx, timeout)
     };
 
     // Construct guard immediately after inserting `active_task` so early drop before/during
@@ -258,24 +399,36 @@ pub async fn execute_delegate_to_agent(
         },
     );
 
-    let outcome = match tokio::time::timeout(timeout, res_rx).await {
-        Ok(Ok(res)) => {
-            guard.completed = true;
-            res
-        }
-        Ok(Err(_)) => {
-            guard.completed = true;
-            Err(format!("Agent '{}' dropped the task", agent_name))
-        }
-        Err(_) => {
-            cleanup_ai_delegate_task(&room, &agent_name, &task_id, &session_id).await;
-            guard.completed = true;
-            return Err(format!(
-                "Delegation to agent '{}' timed out after {}s",
-                agent_name,
-                timeout.as_secs()
-            ));
-        }
+    let outcome = match effective_timeout {
+        Some(timeout) => match tokio::time::timeout(timeout, res_rx).await {
+            Ok(Ok(res)) => {
+                guard.completed = true;
+                res
+            }
+            Ok(Err(_)) => {
+                guard.completed = true;
+                Err(format!("Agent '{}' dropped the task", agent_name))
+            }
+            Err(_) => {
+                cleanup_ai_delegate_task(&room, &agent_name, &task_id, &session_id).await;
+                guard.completed = true;
+                return Err(format!(
+                    "Delegation to agent '{}' timed out after {}s",
+                    agent_name,
+                    timeout.as_secs()
+                ));
+            }
+        },
+        None => match res_rx.await {
+            Ok(res) => {
+                guard.completed = true;
+                res
+            }
+            Err(_) => {
+                guard.completed = true;
+                Err(format!("Agent '{}' dropped the task", agent_name))
+            }
+        },
     };
 
     broadcast_to_room(
@@ -482,6 +635,8 @@ pub struct ActiveRemoteAgentTask {
     pub started_at: std::time::Instant,
     pub result_tx: Option<tokio::sync::oneshot::Sender<Result<String, String>>>,
     pub last_meta: Option<RemoteAgentTaskMeta>,
+    /// Abort handle guard for a `TaskOrigin::Human` timeout watchdog (aborted automatically on drop).
+    pub timeout_handle: Option<TimeoutAbortGuard>,
 }
 
 /// Connected remote TUI agent registered in a `NoteRoom`.
@@ -493,6 +648,7 @@ pub struct RegisteredRemoteAgent {
     pub allow_ai: bool,
     pub workspace: String,
     pub description: Option<String>,
+    pub task_timeout_secs: Option<u64>,
     pub tx: mpsc::Sender<RemoteAgentCmd>,
     pub active_task: Option<ActiveRemoteAgentTask>,
     pub queued_tasks: VecDeque<QueuedRemoteAgentTask>,
@@ -1785,6 +1941,8 @@ pub struct RemoteAgentStreamQuery {
     pub workspace: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
+    pub task_timeout_secs: Option<u64>,
 }
 
 async fn resolve_authenticated_user(
@@ -1834,6 +1992,7 @@ async fn register_remote_agent_in_room(
     allow_ai: bool,
     workspace: &str,
     description: Option<String>,
+    task_timeout_secs: Option<u64>,
     tx: mpsc::Sender<RemoteAgentCmd>,
 ) -> Result<(String, Vec<RemoteAgentQueueItemWire>), StatusCode> {
     let agent_id = crate::serve::oauth::generate_session_id();
@@ -1857,6 +2016,7 @@ async fn register_remote_agent_in_room(
                 allow_ai,
                 workspace: workspace.to_string(),
                 description,
+                task_timeout_secs,
                 tx,
                 active_task: None,
                 queued_tasks,
@@ -1889,10 +2049,23 @@ pub async fn register_remote_agent_for_test(
         allow_ai,
         workspace,
         description,
+        None,
         tx,
     )
     .await
     .map(|(id, _)| id)
+}
+
+#[cfg(test)]
+pub async fn set_remote_agent_task_timeout_for_test(
+    room: &Arc<NoteRoom>,
+    name: &str,
+    task_timeout_secs: Option<u64>,
+) {
+    let mut remote_agents = room.remote_agents.write().await;
+    if let Some(w) = remote_agents.get_mut(name) {
+        w.task_timeout_secs = task_timeout_secs;
+    }
 }
 
 /// Dispatch eligible queued tasks across ALL remote_agents in a room (Q8 (a)).
@@ -1943,6 +2116,17 @@ pub async fn dispatch_eligible_remote_agent_tasks(room: &Arc<NoteRoom>) {
             let cmd_sync = RemoteAgentCmd::QueueSync {
                 queued_tasks: build_queue_wire(&w.queued_tasks),
             };
+            let timeout_handle = if task.origin == TaskOrigin::Human {
+                spawn_human_task_timeout(
+                    Arc::clone(room),
+                    w.name.clone(),
+                    w.agent_id.clone(),
+                    task.task_id.clone(),
+                    resolve_task_timeout(w.task_timeout_secs),
+                )
+            } else {
+                None
+            };
             w.active_task = Some(ActiveRemoteAgentTask {
                 task_id: task.task_id,
                 session_id: sess.clone(),
@@ -1951,6 +2135,7 @@ pub async fn dispatch_eligible_remote_agent_tasks(room: &Arc<NoteRoom>) {
                 started_at: std::time::Instant::now(),
                 result_tx: None,
                 last_meta: None,
+                timeout_handle,
             });
             to_notify.push((w.tx.clone(), vec![cmd_task, cmd_sync], sess));
         }
@@ -2017,6 +2202,7 @@ pub async fn remote_agent_stream_handler(
         query.allow_ai,
         &workspace,
         description,
+        query.task_timeout_secs,
         tx,
     )
     .await
@@ -3053,6 +3239,13 @@ async fn route_remote_agent_prompt(
                     }
                 }
             } else {
+                let timeout_handle = spawn_human_task_timeout(
+                    Arc::clone(room),
+                    w.name.clone(),
+                    w.agent_id.clone(),
+                    task_id.clone(),
+                    resolve_task_timeout(w.task_timeout_secs),
+                );
                 w.active_task = Some(ActiveRemoteAgentTask {
                     task_id: task_id.clone(),
                     session_id: session_id.to_string(),
@@ -3061,6 +3254,7 @@ async fn route_remote_agent_prompt(
                     started_at: std::time::Instant::now(),
                     result_tx: None,
                     last_meta: None,
+                    timeout_handle,
                 });
                 let cmd = RemoteAgentCmd::Task {
                     task_id,
@@ -6552,16 +6746,7 @@ async fn handle_chat_message(
                 let caller = delegate_caller.clone();
                 let counter = Arc::clone(&delegate_counter);
                 Box::pin(async move {
-                    execute_delegate_to_agent(
-                        room,
-                        sess,
-                        caller,
-                        agent_name,
-                        prompt,
-                        counter,
-                        DELEGATE_TIMEOUT,
-                    )
-                    .await
+                    execute_delegate_to_agent(room, sess, caller, agent_name, prompt, counter).await
                 })
             }));
     }
@@ -11920,6 +12105,7 @@ mod isolation_tests {
             allow_ai: false,
             workspace: Some("ops".to_string()),
             description: None,
+            task_timeout_secs: None,
         };
         let resp = crate::serve::api::remote_agent_stream_handler(
             State(state.clone()),
@@ -11943,6 +12129,7 @@ mod isolation_tests {
             allow_ai: false,
             workspace: Some("ops".to_string()),
             description: Some("中".repeat(60)),
+            task_timeout_secs: None,
         };
         let resp_ok = crate::serve::api::remote_agent_stream_handler(
             State(state.clone()),
@@ -11962,6 +12149,7 @@ mod isolation_tests {
             allow_ai: false,
             workspace: None,
             description: Some("字".repeat(81)),
+            task_timeout_secs: None,
         };
         let resp_bad = crate::serve::api::remote_agent_stream_handler(
             State(state),
@@ -12014,6 +12202,7 @@ mod isolation_tests {
                 allow_ai: false,
                 workspace: Some("other".to_string()),
                 description: None,
+                task_timeout_secs: None,
             }),
             headers,
             bob,
@@ -12194,6 +12383,7 @@ mod isolation_tests {
                 started_at: std::time::Instant::now(),
                 result_tx: None,
                 last_meta: None,
+                timeout_handle: None,
             });
             w.queued_tasks
                 .push_back(crate::serve::api::QueuedRemoteAgentTask {
@@ -12628,6 +12818,7 @@ mod isolation_tests {
                     started_at: std::time::Instant::now(),
                     result_tx: None,
                     last_meta: None,
+                    timeout_handle: None,
                 });
         }
         room.set_session_status("main", "typing").await;
@@ -12771,6 +12962,7 @@ mod isolation_tests {
                     started_at: std::time::Instant::now(),
                     result_tx: Some(rtx),
                     last_meta: None,
+                    timeout_handle: None,
                 });
             remote_agents
                 .get_mut("beta")
@@ -12824,6 +13016,7 @@ mod isolation_tests {
                     started_at: std::time::Instant::now(),
                     result_tx: None,
                     last_meta: None,
+                    timeout_handle: None,
                 });
             remote_agents
                 .get_mut("gamma")
@@ -12897,6 +13090,7 @@ mod isolation_tests {
                     started_at: std::time::Instant::now(),
                     result_tx: None,
                     last_meta: None,
+                    timeout_handle: None,
                 });
         }
         let alice = Some(axum::extract::Extension(crate::serve::AuthenticatedUser {
@@ -13438,27 +13632,27 @@ mod isolation_tests {
         let counter = Arc::new(AtomicUsize::new(0));
 
         // 1. allow_ai = false rejected
-        let r_noai = crate::serve::api::execute_delegate_to_agent(
+        let r_noai = crate::serve::api::execute_delegate_to_agent_with_override(
             Arc::clone(&room),
             "main".to_string(),
             "alice".to_string(),
             "noai".to_string(),
             "hi".to_string(),
             Arc::clone(&counter),
-            Duration::from_secs(1),
+            Some(Some(Duration::from_secs(1))),
         )
         .await;
         assert!(r_noai.is_err());
 
         // 2. Non-owner calling private allow_ai agent rejected
-        let r_priv = crate::serve::api::execute_delegate_to_agent(
+        let r_priv = crate::serve::api::execute_delegate_to_agent_with_override(
             Arc::clone(&room),
             "main".to_string(),
             "bob".to_string(),
             "aibox".to_string(),
             "hi".to_string(),
             Arc::clone(&counter),
-            Duration::from_secs(1),
+            Some(Some(Duration::from_secs(1))),
         )
         .await;
         assert!(r_priv.is_err());
@@ -13480,14 +13674,14 @@ mod isolation_tests {
                     enqueued_at: std::time::Instant::now(),
                 });
         }
-        let r_to = crate::serve::api::execute_delegate_to_agent(
+        let r_to = crate::serve::api::execute_delegate_to_agent_with_override(
             Arc::clone(&room),
             "main".to_string(),
             "alice".to_string(),
             "aibox".to_string(),
             "slow".to_string(),
             counter_t,
-            Duration::from_millis(50),
+            Some(Some(Duration::from_millis(50))),
         )
         .await;
         assert!(r_to.unwrap_err().to_lowercase().contains("timed out"));
@@ -13506,14 +13700,14 @@ mod isolation_tests {
         assert!(saw_wait, "timeout must wake waiting queued task");
 
         // 4. Busy agent fails fast without enqueuing (Q9)
-        let r_busy = crate::serve::api::execute_delegate_to_agent(
+        let r_busy = crate::serve::api::execute_delegate_to_agent_with_override(
             Arc::clone(&room),
             "main".to_string(),
             "alice".to_string(),
             "aibox".to_string(),
             "second".to_string(),
             Arc::new(AtomicUsize::new(0)),
-            Duration::from_secs(1),
+            Some(Some(Duration::from_secs(1))),
         )
         .await;
         assert!(r_busy.unwrap_err().to_lowercase().contains("busy"));
@@ -13523,14 +13717,14 @@ mod isolation_tests {
 
         // 5. Per-turn delegation cap (3)
         let cap_counter = Arc::new(AtomicUsize::new(3));
-        let r_cap = crate::serve::api::execute_delegate_to_agent(
+        let r_cap = crate::serve::api::execute_delegate_to_agent_with_override(
             Arc::clone(&room),
             "main".to_string(),
             "alice".to_string(),
             "aibox".to_string(),
             "fourth".to_string(),
             cap_counter,
-            Duration::from_secs(1),
+            Some(Some(Duration::from_secs(1))),
         )
         .await;
         assert!(r_cap.unwrap_err().contains("limit"));
@@ -13549,14 +13743,14 @@ mod isolation_tests {
         .await
         .unwrap();
 
-        let fut = crate::serve::api::execute_delegate_to_agent(
+        let fut = crate::serve::api::execute_delegate_to_agent_with_override(
             Arc::clone(&room),
             "main".to_string(),
             "alice".to_string(),
             "dropbox".to_string(),
             "abort me".to_string(),
             Arc::new(AtomicUsize::new(0)),
-            Duration::from_secs(10),
+            Some(Some(Duration::from_secs(10))),
         );
         // Abort future mid-flight (simulating Stop / Cancel & Replace).
         let _ = tokio::time::timeout(Duration::from_millis(30), fut).await;
@@ -13595,14 +13789,14 @@ mod isolation_tests {
         let delegate_fut = tokio::spawn({
             let room = Arc::clone(&room);
             async move {
-                crate::serve::api::execute_delegate_to_agent(
+                crate::serve::api::execute_delegate_to_agent_with_override(
                     room,
                     "main".to_string(),
                     "alice".to_string(),
                     "devbox".to_string(),
                     "dump big".to_string(),
                     Arc::new(AtomicUsize::new(0)),
-                    Duration::from_secs(5),
+                    Some(Some(Duration::from_secs(5))),
                 )
                 .await
             }
@@ -13706,6 +13900,7 @@ mod isolation_tests {
                     started_at: std::time::Instant::now(),
                     result_tx: Some(rtx),
                     last_meta: None,
+                    timeout_handle: None,
                 });
         }
         room.set_session_status("main", "thinking").await;
@@ -13727,5 +13922,226 @@ mod isolation_tests {
             rx.try_recv(),
             Ok(crate::serve::api::RemoteAgentCmd::Cancel { task_id }) if task_id == "t-del-stop"
         ));
+    }
+
+    #[test]
+    fn test_resolve_task_timeout_and_overflow_guard() {
+        use std::time::Duration;
+        assert_eq!(
+            crate::serve::api::resolve_task_timeout(None),
+            Some(crate::serve::api::DELEGATE_TIMEOUT)
+        );
+        assert_eq!(crate::serve::api::resolve_task_timeout(Some(0)), None);
+        assert_eq!(
+            crate::serve::api::resolve_task_timeout(Some(45)),
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(
+            crate::serve::api::guard_timeout_duration(Some(Duration::from_secs(u64::MAX))),
+            None
+        );
+        assert_eq!(
+            crate::serve::api::guard_timeout_duration(Some(Duration::from_secs(30))),
+            Some(Duration::from_secs(30))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_execute_delegate_to_agent_unlimited_and_overflow_timeout() {
+        use axum::extract::{Path, State};
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+        let (state, _tmp) = make_state();
+        let note_id = "note-ai-unlimited";
+        let room = state.get_or_create_room(note_id).await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let wid = crate::serve::api::register_remote_agent_for_test(
+            &room, "slowbox", "alice", false, true, "ops", None, tx,
+        )
+        .await
+        .unwrap();
+
+        for timeout_setting in [Some(0), Some(u64::MAX)] {
+            crate::serve::api::set_remote_agent_task_timeout_for_test(
+                &room,
+                "slowbox",
+                timeout_setting,
+            )
+            .await;
+
+            let fut = tokio::spawn({
+                let room = Arc::clone(&room);
+                async move {
+                    crate::serve::api::execute_delegate_to_agent(
+                        room,
+                        "main".to_string(),
+                        "alice".to_string(),
+                        "slowbox".to_string(),
+                        "run".to_string(),
+                        Arc::new(AtomicUsize::new(0)),
+                    )
+                    .await
+                }
+            });
+
+            let task_id = match tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                crate::serve::api::RemoteAgentCmd::Task { task_id, .. } => task_id,
+                other => panic!("expected Task, got {:?}", other),
+            };
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            let alice = Some(axum::extract::Extension(crate::serve::AuthenticatedUser {
+                login: "alice".to_string(),
+                role: crate::serve::oauth::Role::User,
+            }));
+            let _ = crate::serve::api::remote_agent_events_handler(
+                State(state.clone()),
+                Path((note_id.to_string(), wid.clone())),
+                axum::http::HeaderMap::new(),
+                alice,
+                axum::Json(crate::serve::api::RemoteAgentEvent::Done {
+                    task_id,
+                    final_text: "ok".to_string(),
+                }),
+            )
+            .await;
+            assert_eq!(fut.await.unwrap().unwrap(), "ok");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_human_remote_agent_timeout_cancels_wakes_queue_and_aborts_on_drop() {
+        use std::time::Duration;
+        let (state, _tmp) = make_state();
+        let room = state.get_or_create_room("note-human-timeout").await;
+        let mut rx_room = room.broadcast_tx.subscribe();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let wid = crate::serve::api::register_remote_agent_for_test(
+            &room, "humbox", "alice", false, false, "ops", None, tx,
+        )
+        .await
+        .unwrap();
+
+        // Unlimited / overflow do not spawn a watchdog.
+        assert!(crate::serve::api::spawn_human_task_timeout(
+            Arc::clone(&room),
+            "humbox".to_string(),
+            wid.clone(),
+            "t-none".to_string(),
+            None,
+        )
+        .is_none());
+        assert!(crate::serve::api::spawn_human_task_timeout(
+            Arc::clone(&room),
+            "humbox".to_string(),
+            wid.clone(),
+            "t-huge".to_string(),
+            Some(Duration::from_secs(u64::MAX)),
+        )
+        .is_none());
+
+        // Active human task times out, cancels remote agent, emits System notice, and wakes queue.
+        let handle = crate::serve::api::spawn_human_task_timeout(
+            Arc::clone(&room),
+            "humbox".to_string(),
+            wid.clone(),
+            "t-timeout".to_string(),
+            Some(Duration::from_millis(40)),
+        );
+        assert!(handle.is_some());
+        {
+            let mut remote_agents = room.remote_agents.write().await;
+            let w = remote_agents.get_mut("humbox").unwrap();
+            w.active_task = Some(crate::serve::api::ActiveRemoteAgentTask {
+                task_id: "t-timeout".to_string(),
+                session_id: "s-human".to_string(),
+                caller: "alice".to_string(),
+                origin: crate::serve::api::TaskOrigin::Human,
+                started_at: std::time::Instant::now(),
+                result_tx: None,
+                last_meta: None,
+                timeout_handle: handle,
+            });
+            w.queued_tasks
+                .push_back(crate::serve::api::QueuedRemoteAgentTask {
+                    task_id: "t-next".to_string(),
+                    session_id: "s-other".to_string(),
+                    caller: "alice".to_string(),
+                    origin: crate::serve::api::TaskOrigin::Human,
+                    prompt: "next queued".to_string(),
+                    enqueued_at: std::time::Instant::now(),
+                });
+        }
+        room.set_session_status("s-human", "thinking").await;
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let mut saw_cancel = false;
+        let mut saw_next = false;
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                crate::serve::api::RemoteAgentCmd::Cancel { task_id } if task_id == "t-timeout" => {
+                    saw_cancel = true;
+                }
+                crate::serve::api::RemoteAgentCmd::Task { task_id, .. } if task_id == "t-next" => {
+                    saw_next = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_cancel, "human task timeout must send Cancel");
+        assert!(
+            saw_next,
+            "human task timeout must dispatch next queued task"
+        );
+        assert_eq!(
+            room.active_statuses
+                .read()
+                .await
+                .get("s-human")
+                .map(String::as_str),
+            None
+        );
+        let mut saw_timeout_msg = false;
+        while let Ok(ev) = rx_room.try_recv() {
+            if ev.contains("timed out") {
+                saw_timeout_msg = true;
+            }
+        }
+        assert!(saw_timeout_msg, "human task timeout must broadcast notice");
+
+        // Dropping active_task before timer fires must abort the watchdog handle.
+        let handle2 = crate::serve::api::spawn_human_task_timeout(
+            Arc::clone(&room),
+            "humbox".to_string(),
+            wid,
+            "t-early".to_string(),
+            Some(Duration::from_millis(60)),
+        )
+        .unwrap();
+        let abort_check = handle2.abort_handle().unwrap();
+        {
+            let task = crate::serve::api::ActiveRemoteAgentTask {
+                task_id: "t-early".to_string(),
+                session_id: "s-early".to_string(),
+                caller: "alice".to_string(),
+                origin: crate::serve::api::TaskOrigin::Human,
+                started_at: std::time::Instant::now(),
+                result_tx: None,
+                last_meta: None,
+                timeout_handle: Some(handle2),
+            };
+            drop(task);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            abort_check.is_finished(),
+            "dropping ActiveRemoteAgentTask must abort timeout watchdog"
+        );
     }
 }
