@@ -89,9 +89,9 @@ export function updateAutocomplete(inputEl = null, autocompleteEl = null) {
     const queryLower = range.query.toLowerCase();
 
     if (activeTrigger === '/') {
-        const commands = [
-            { name: 'swarm', description: 'Start an orchestrated Agent Swarm run' },
-        ];
+        const commands = globalThis.swarmEnabled === false
+            ? []
+            : [{ name: 'swarm', description: 'Start an orchestrated Agent Swarm run' }];
         filteredItems = commands
             .filter(c => c.name.toLowerCase().includes(queryLower))
             .map(c => ({

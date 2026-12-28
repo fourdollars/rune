@@ -57,6 +57,7 @@ globalThis.getSessionId = function getSessionId() {
             }
             personaFilesEnabled = !!data.persona_files_enabled;
             cronJobsEnabled = !!data.cron_jobs_enabled;
+            swarmEnabled = data.swarm_enabled !== false;
             // If URL contains a specific note/file, use it as the initial target
             let initialTargetNote = _pendingNoteId;
             let initialTargetFile = _pendingFile ? (_pendingFile.endsWith('.md') ? _pendingFile : _pendingFile + '.md') : null;

@@ -38,6 +38,7 @@ const initial = {
     providerUsage: null,
     personaFilesEnabled: false,
     cronJobsEnabled: false,
+    swarmEnabled: true,
     runningCronJobIds: new Set(),
     currentSessionId: 'main',
     sessions: ['main'],

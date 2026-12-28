@@ -4850,6 +4850,9 @@ pub async fn chat_handler(
     // Intercept whitelisted `/` slash commands (non-whitelisted `/` paths pass through untouched).
     let (active_swarm_id, effective_content) = match parse_slash_command(&req.content) {
         Some(SlashCommand::Invalid { usage }) => {
+            if !state.config_snapshot().notes.swarm.enabled {
+                return Json(ApiResponse::err("Swarm mode is disabled in [notes.swarm]"));
+            }
             broadcast_to_room(
                 &room,
                 &SseMsg::System {
@@ -8428,6 +8431,7 @@ pub async fn me_handler(
             "avatar_url": s.avatar_url,
             "persona_files_enabled": state.config_snapshot().notes.persona_files,
             "cron_jobs_enabled": state.config_snapshot().notes.cron_jobs,
+            "swarm_enabled": state.config_snapshot().notes.swarm.enabled,
         }))
         .into_response();
     }
@@ -8446,6 +8450,7 @@ pub async fn me_handler(
                 "avatar_url": "",
                 "persona_files_enabled": state.config_snapshot().notes.persona_files,
                 "cron_jobs_enabled": state.config_snapshot().notes.cron_jobs,
+                "swarm_enabled": state.config_snapshot().notes.swarm.enabled,
             }))
             .into_response();
         }

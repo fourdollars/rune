@@ -49,11 +49,11 @@ globalThis.updateSwarmHeaderButton = function updateSwarmHeaderButton() {
     const list = Array.isArray(swarms) ? swarms : [];
     const activeCount = list.filter(s => s.status === 'running').length;
     countEl.textContent = String(activeCount);
-    wrapper.classList.toggle('hidden', list.length === 0);
+    wrapper.classList.toggle('hidden', swarmEnabled === false || list.length === 0);
 };
 
 globalThis.fetchSwarms = async function fetchSwarms(noteId = currentNoteId) {
-    if (!noteId) return;
+    if (!noteId || swarmEnabled === false) return;
     try {
         const res = await api(`notes/${encodeURIComponent(noteId)}/swarms`, undefined, 'GET');
         if (res && res.ok && Array.isArray(res.swarms)) {
