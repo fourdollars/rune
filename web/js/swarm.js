@@ -72,6 +72,12 @@ globalThis.updateSwarmHeaderButton = function updateSwarmHeaderButton() {
     wrapper.classList.toggle('hidden', swarmEnabled === false || list.length === 0);
 };
 
+function isSwarmVisibleInChat(swarm) {
+    if (!swarm || !swarm.id) return false;
+    if (swarm.session_id && swarm.session_id !== currentSessionId) return false;
+    return !swarm.archived || swarm.status === 'running';
+}
+
 globalThis.fetchSwarms = async function fetchSwarms(noteId = currentNoteId) {
     if (!noteId || swarmEnabled === false) return;
     try {
@@ -79,9 +85,21 @@ globalThis.fetchSwarms = async function fetchSwarms(noteId = currentNoteId) {
         if (res && res.ok && Array.isArray(res.swarms)) {
             swarms = res.swarms;
             updateSwarmHeaderButton();
+            const container = (typeof chatMessages !== 'undefined' && chatMessages)
+                ? chatMessages
+                : document.getElementById('chat-messages');
+            const visibleIds = new Set();
             res.swarms
-                .filter(s => s.session_id === currentSessionId)
-                .forEach(s => upsertSwarmChatCard(s));
+                .filter(isSwarmVisibleInChat)
+                .forEach(s => {
+                    visibleIds.add(s.id);
+                    upsertSwarmChatCard(s);
+                });
+            if (container) {
+                container.querySelectorAll('.swarm-chat-card').forEach(el => {
+                    if (!visibleIds.has(el.dataset.swarmId)) el.remove();
+                });
+            }
             const modal = document.getElementById('swarm-modal');
             if (modal && !modal.classList.contains('hidden')) {
                 renderSwarmSelector();
@@ -111,7 +129,11 @@ globalThis.upsertSwarmChatCard = function upsertSwarmChatCard(swarm) {
         ? chatMessages
         : document.getElementById('chat-messages');
     if (!swarm || !swarm.id || !container) return;
-    if (swarm.session_id && swarm.session_id !== currentSessionId) return;
+    if (!isSwarmVisibleInChat(swarm)) {
+        const existing = container.querySelector(`.swarm-chat-card[data-swarm-id="${CSS.escape(swarm.id)}"]`);
+        if (existing) existing.remove();
+        return;
+    }
 
     let card = container.querySelector(`.swarm-chat-card[data-swarm-id="${CSS.escape(swarm.id)}"]`);
     if (!card) {
@@ -251,7 +273,8 @@ function renderSwarmSelector() {
     list.forEach(s => {
         const opt = document.createElement('option');
         opt.value = s.id;
-        opt.textContent = `Swarm #${s.id.slice(0, 6)} (${s.status}) — ${(s.goal || '').slice(0, 40)}`;
+        const archTag = s.archived ? ' · archived' : '';
+        opt.textContent = `Swarm #${s.id.slice(0, 6)} (${s.status}${archTag}) — ${(s.goal || '').slice(0, 40)}`;
         if (s.id === activeSwarmId) opt.selected = true;
         select.appendChild(opt);
     });

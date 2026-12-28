@@ -136,6 +136,8 @@ pub struct SwarmMeta {
     pub task_count: usize,
     #[serde(default)]
     pub active_task_count: usize,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 /// A single structured entry on a Swarm message board.
@@ -163,6 +165,10 @@ pub enum SwarmJournalRecord {
     Status {
         status: SwarmStatus,
         tokens_used: u64,
+        updated_at: i64,
+    },
+    Archived {
+        archived: bool,
         updated_at: i64,
     },
 }
@@ -324,6 +330,11 @@ fn replay_swarm_file(path: &Path) -> Option<SwarmEntry> {
                     m.updated_at = updated_at;
                 }
             }
+            SwarmJournalRecord::Archived { archived, .. } => {
+                if let Some(ref mut m) = meta {
+                    m.archived = archived;
+                }
+            }
         }
     }
 
@@ -479,6 +490,7 @@ impl NoteSwarmStore {
             message_count: 0,
             task_count: 0,
             active_task_count: 0,
+            archived: false,
         };
         append_record(
             self.dir.as_deref(),
@@ -559,6 +571,38 @@ impl NoteSwarmStore {
             },
         )?;
         Ok(entry.meta.clone())
+    }
+
+    /// Mark all finished (non-active) Swarms for `session_id` as archived so they no longer
+    /// reappear as inline cards in the chat view while remaining accessible in Swarm Board.
+    /// Returns the updated `SwarmMeta` entries that transitioned to archived.
+    pub fn archive_session_swarms(&mut self, session_id: &str) -> Vec<SwarmMeta> {
+        self.ensure_loaded();
+        let now = now_unix_secs();
+        let targets: Vec<String> = self
+            .swarms
+            .iter()
+            .filter(|(_, e)| {
+                e.meta.session_id == session_id && !e.meta.archived && !e.meta.status.is_active()
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut updated = Vec::with_capacity(targets.len());
+        for id in targets {
+            let _ = append_record(
+                self.dir.as_deref(),
+                &id,
+                &SwarmJournalRecord::Archived {
+                    archived: true,
+                    updated_at: now,
+                },
+            );
+            if let Some(entry) = self.swarms.get_mut(&id) {
+                entry.meta.archived = true;
+                updated.push(entry.meta.clone());
+            }
+        }
+        updated
     }
 
     /// Return Swarm metadata by ID.
@@ -1122,5 +1166,72 @@ mod tests {
         assert!(report.contains("```mermaid\nsequenceDiagram"));
         assert!(report.contains("Rune->>agent_a: [Handoff] Do work now please line2"));
         assert!(report.contains("swarm-abcdef-agent-a.md"));
+    }
+
+    #[test]
+    fn test_archive_session_swarms_persists_and_skips_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = SwarmConfig::default();
+        let mut store = NoteSwarmStore::new(Some(dir.path().to_path_buf()));
+
+        store
+            .create_swarm(CreateSwarmParams {
+                id: "sw_done".into(),
+                note_id: "n1",
+                session_id: "main",
+                root_caller: "alice",
+                goal: "Finished work",
+                cfg: &cfg,
+            })
+            .unwrap();
+        store
+            .update_status("sw_done", SwarmStatus::Done, 42)
+            .unwrap();
+
+        store
+            .create_swarm(CreateSwarmParams {
+                id: "sw_run".into(),
+                note_id: "n1",
+                session_id: "main",
+                root_caller: "alice",
+                goal: "Still running",
+                cfg: &cfg,
+            })
+            .unwrap();
+
+        store
+            .create_swarm(CreateSwarmParams {
+                id: "sw_other".into(),
+                note_id: "n1",
+                session_id: "side",
+                root_caller: "alice",
+                goal: "Other session",
+                cfg: &cfg,
+            })
+            .unwrap();
+        store
+            .update_status("sw_other", SwarmStatus::Cancelled, 0)
+            .unwrap();
+
+        let prev_updated = store.get_meta("sw_done").unwrap().updated_at;
+        let archived = store.archive_session_swarms("main");
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].id, "sw_done");
+        assert!(archived[0].archived);
+        assert_eq!(archived[0].updated_at, prev_updated);
+        assert!(!store.get_meta("sw_run").unwrap().archived);
+        assert!(!store.get_meta("sw_other").unwrap().archived);
+
+        // Reload from disk and verify archived flag persisted
+        let mut reloaded = NoteSwarmStore::new(Some(dir.path().to_path_buf()));
+        reloaded.ensure_loaded();
+        assert!(reloaded.get_meta("sw_done").unwrap().archived);
+        assert!(!reloaded.get_meta("sw_run").unwrap().archived);
+        assert!(!reloaded.get_meta("sw_other").unwrap().archived);
+        // Active run recovered to Interrupted on restart, so it was not archived beforehand
+        assert_eq!(
+            reloaded.get_meta("sw_run").unwrap().status,
+            SwarmStatus::Interrupted
+        );
     }
 }

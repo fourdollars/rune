@@ -6069,12 +6069,26 @@ pub async fn archive_handler(
         .await
     {
         Ok(count) => {
+            let room = state.get_or_create_room(&req.note_id).await;
+            let archived_swarms = room
+                .swarm_store
+                .write()
+                .await
+                .archive_session_swarms(&session_id);
             if req.delete_session && session_id != "main" {
                 let _ = db
                     .delete_chat_session_async(req.note_id.clone(), session_id)
                     .await;
             }
-            let room = state.get_or_create_room(&req.note_id).await;
+            for swarm in archived_swarms {
+                broadcast_to_room(
+                    &room,
+                    &SseMsg::SwarmUpdated {
+                        note_id: req.note_id.clone(),
+                        swarm,
+                    },
+                );
+            }
             let msg = SseMsg::ArchiveDone { filename, count };
             broadcast_to_room(&room, &msg);
             // Send empty history to the room
