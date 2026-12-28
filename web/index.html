@@ -758,13 +758,28 @@
             <div class="swarm-modal-header">
                 <h2 id="swarm-modal-title">🐝 Swarm Board</h2>
                 <select id="swarm-modal-select" class="swarm-modal-select" aria-label="Select Swarm"></select>
+                <div class="swarm-modal-tabs" role="tablist">
+                    <button type="button" id="swarm-tab-btn-board" class="settings-tab active" data-action="switch-swarm-tab" data-tab="board" role="tab" aria-selected="true">Board</button>
+                    <button type="button" id="swarm-tab-btn-tasks" class="settings-tab" data-action="switch-swarm-tab" data-tab="tasks" role="tab" aria-selected="false">Tasks (<span id="swarm-tasks-tab-count">0</span>)</button>
+                </div>
                 <button type="button" class="btn-icon" data-action="hide-swarm-modal" data-icon="x" title="Close" aria-label="Close"></button>
             </div>
-            <div class="swarm-filter-bar">
-                <div id="swarm-kind-filters" class="swarm-kind-filters"></div>
-                <select id="swarm-agent-filter" class="swarm-agent-filter" aria-label="Filter by agent"></select>
+            <div id="swarm-panel-board" class="swarm-tab-panel">
+                <div class="swarm-filter-bar">
+                    <div id="swarm-kind-filters" class="swarm-kind-filters"></div>
+                    <select id="swarm-agent-filter" class="swarm-agent-filter" aria-label="Filter by agent"></select>
+                </div>
+                <div id="swarm-messages-list" class="swarm-messages-list"></div>
             </div>
-            <div id="swarm-messages-list" class="swarm-messages-list"></div>
+            <div id="swarm-panel-tasks" class="swarm-tab-panel hidden">
+                <div id="swarm-tasks-list" class="swarm-tasks-list"></div>
+                <div id="swarm-budget-bar-wrap" class="swarm-budget-bar-wrap">
+                    <div class="swarm-budget-track">
+                        <div id="swarm-budget-fill" class="swarm-budget-fill" style="width:0%"></div>
+                    </div>
+                    <span id="swarm-budget-label" class="swarm-budget-label">0 / 0 tokens</span>
+                </div>
+            </div>
             <div class="swarm-modal-footer">
                 <span id="swarm-modal-meta" class="swarm-modal-meta">Observer mode · Send prompts or replies in the main chat</span>
                 <button type="button" id="swarm-modal-stop-btn" class="btn-danger hidden" data-action="cancel-swarm">■ Stop Swarm</button>

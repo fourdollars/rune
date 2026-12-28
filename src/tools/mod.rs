@@ -201,7 +201,12 @@ impl ToolRegistry {
         if self.delegate_to_agent_enabled && name == "delegate_to_agent" {
             return true;
         }
-        if self.swarm_board_enabled && matches!(name, "swarm_post" | "swarm_read") {
+        if self.swarm_board_enabled
+            && matches!(
+                name,
+                "swarm_post" | "swarm_read" | "swarm_dispatch" | "swarm_await" | "swarm_status"
+            )
+        {
             return true;
         }
         if self.markdown_workspace_mode {
@@ -717,6 +722,55 @@ stderr: {}",
                             "limit": { "type": "integer", "description": "Maximum messages to return (default: 100)" }
                         },
                         "required": ["swarm_id"]
+                    }
+                }
+            }));
+            tools.push(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "swarm_dispatch",
+                    "description": "Dispatch an asynchronous Swarm task to an authorized online remote agent (by agent_name or role). Returns immediately with task_id and status ('running' or 'queued').",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "swarm_id": { "type": "string", "description": "Active Swarm ID" },
+                            "agent_name": { "type": "string", "description": "Explicit online agent name" },
+                            "role": { "type": "string", "description": "Capability role tag (e.g. 'rust', 'reviewer') to pick an idle authorized agent" },
+                            "prompt": { "type": "string", "description": "Self-contained task prompt for the agent" },
+                            "queue_if_busy": { "type": "boolean", "description": "If true, enqueue when the agent is busy; if false (default), fail fast" }
+                        },
+                        "required": ["prompt"]
+                    }
+                }
+            }));
+            tools.push(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "swarm_await",
+                    "description": "Wait concurrently for multiple dispatched Swarm task_ids to finish (supports partial success on timeout).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "swarm_id": { "type": "string", "description": "Active Swarm ID" },
+                            "task_ids": { "type": "array", "items": { "type": "string" }, "description": "List of task_ids returned by swarm_dispatch" },
+                            "timeout_secs": { "type": "integer", "description": "Per-task wait timeout in seconds (default: 120)" }
+                        },
+                        "required": ["task_ids"]
+                    }
+                }
+            }));
+            tools.push(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "swarm_status",
+                    "description": "Inspect the current Swarm metadata and task statuses (or a single task_id).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "swarm_id": { "type": "string", "description": "Active Swarm ID" },
+                            "task_id": { "type": "string", "description": "Optional specific task_id to inspect" }
+                        },
+                        "required": []
                     }
                 }
             }));

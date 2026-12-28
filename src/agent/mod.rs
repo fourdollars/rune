@@ -188,9 +188,12 @@ pub struct Agent {
     pub file_deleted_callback: Option<Arc<dyn Fn(String) + Send + Sync>>,
     /// Optional callback for dynamic `delegate_to_agent` tool execution (serve mode Phase 2).
     pub delegate_agent_callback: Option<DelegateAgentCallback>,
-    /// Optional callbacks for dynamic `swarm_post` / `swarm_read` tools (Swarm Phase 1).
+    /// Optional callbacks for dynamic Swarm tools (Swarm Phase 1 & 2).
     pub swarm_post_callback: Option<SwarmToolCallback>,
     pub swarm_read_callback: Option<SwarmToolCallback>,
+    pub swarm_dispatch_callback: Option<SwarmToolCallback>,
+    pub swarm_await_callback: Option<SwarmToolCallback>,
+    pub swarm_status_callback: Option<SwarmToolCallback>,
     /// Callback fired when a tool execution starts/ends (for serve mode status indicator).
     /// Called with (tool_name, "start"|"end").
     pub tool_status_callback: Option<Arc<dyn Fn(&str, &str) + Send + Sync>>,
@@ -329,6 +332,9 @@ impl Agent {
             delegate_agent_callback: None,
             swarm_post_callback: None,
             swarm_read_callback: None,
+            swarm_dispatch_callback: None,
+            swarm_await_callback: None,
+            swarm_status_callback: None,
             tool_status_callback: None,
             worktree_path: None,
         }
@@ -1991,12 +1997,18 @@ impl Agent {
             };
         }
 
-        // Intercept Swarm message board tools (enabled only within an active Swarm run)
-        if name == "swarm_post" || name == "swarm_read" {
-            let cb_opt = if name == "swarm_post" {
-                &self.swarm_post_callback
-            } else {
-                &self.swarm_read_callback
+        // Intercept Swarm message board & orchestration tools (enabled only within an active Swarm run)
+        if matches!(
+            name,
+            "swarm_post" | "swarm_read" | "swarm_dispatch" | "swarm_await" | "swarm_status"
+        ) {
+            let cb_opt = match name {
+                "swarm_post" => &self.swarm_post_callback,
+                "swarm_read" => &self.swarm_read_callback,
+                "swarm_dispatch" => &self.swarm_dispatch_callback,
+                "swarm_await" => &self.swarm_await_callback,
+                "swarm_status" => &self.swarm_status_callback,
+                _ => &None,
             };
             let Some(ref cb) = cb_opt else {
                 return ToolOutput {

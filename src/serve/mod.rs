@@ -962,6 +962,14 @@ pub async fn run(config: RuneConfig, opts: NotesOptions) {
             "/api/notes/{note}/swarms/{swarm_id}/messages",
             get(api::swarm_messages_get_handler).post(api::swarm_messages_post_handler),
         )
+        .route(
+            "/api/notes/{note}/swarms/{swarm_id}/tasks",
+            get(api::swarm_tasks_list_handler),
+        )
+        .route(
+            "/api/notes/{note}/swarms/{swarm_id}/tasks/{task_id}/cancel",
+            post(api::swarm_task_cancel_handler),
+        )
         // Scheduled Jobs (Cron)
         .route(
             "/api/notes/{note}/jobs",

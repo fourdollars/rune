@@ -4886,3 +4886,84 @@ input:checked + .toggle-slider:before {
         max-height: none;
     }
 }
+
+.swarm-modal-tabs {
+    display: flex;
+    gap: 4px;
+}
+.swarm-tab-panel {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+}
+.swarm-tasks-list {
+    flex: 1;
+    min-height: 200px;
+    max-height: 50vh;
+    overflow-y: auto;
+    border: 1px solid var(--border, rgba(128, 128, 128, 0.25));
+    border-radius: 6px;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.swarm-task-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: 6px;
+    background: var(--bg-secondary, rgba(128, 128, 128, 0.06));
+    font-size: 0.85em;
+    flex-wrap: wrap;
+}
+.swarm-task-depth-2 {
+    margin-left: 20px;
+    border-left: 2px solid var(--border, rgba(128, 128, 128, 0.3));
+}
+.swarm-task-agent {
+    font-weight: 600;
+}
+.swarm-task-status {
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 0.78em;
+    background: rgba(128, 128, 128, 0.2);
+}
+.swarm-task-meta {
+    margin-left: auto;
+    opacity: 0.78;
+    font-family: monospace;
+    font-size: 0.82em;
+}
+.swarm-budget-bar-wrap {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 8px;
+}
+.swarm-budget-track {
+    flex: 1;
+    height: 8px;
+    border-radius: 999px;
+    background: rgba(128, 128, 128, 0.2);
+    overflow: hidden;
+}
+.swarm-budget-fill {
+    height: 100%;
+    background: #10b981;
+    transition: width 0.2s ease;
+}
+.swarm-budget-fill.warn {
+    background: #f59e0b;
+}
+.swarm-budget-fill.danger {
+    background: #ef4444;
+}
+.swarm-budget-label {
+    font-size: 0.8em;
+    font-family: monospace;
+    white-space: nowrap;
+}

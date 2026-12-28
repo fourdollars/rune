@@ -45,6 +45,35 @@ pub struct RemoteAgentConfig {
     /// Unset defaults to 120s on the server; `0` means unlimited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_timeout_secs: Option<u64>,
+    /// Optional capability role tags used for Swarm `role`-based routing (e.g. `["rust", "test"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
+}
+
+/// Normalize comma-separated or list role tags: trimmed, lowercased, `[a-z0-9._-]`, deduplicated (max 8).
+pub fn normalize_remote_agent_roles(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in raw {
+        for part in entry.split(',') {
+            let tag = part.trim().to_ascii_lowercase();
+            if tag.is_empty() || tag.len() > 24 {
+                continue;
+            }
+            if !tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                continue;
+            }
+            if !out.contains(&tag) {
+                out.push(tag);
+                if out.len() >= 8 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Validate a remote agent identifier: trimmed, 1..=32 ASCII chars matching `[a-zA-Z0-9._-]`.
@@ -967,5 +996,20 @@ description = "Prod log viewer"
         assert!(custom_toml.contains("task_timeout_secs = 600"));
         let decoded_custom: RemoteAgentConfig = toml::from_str(&custom_toml).unwrap();
         assert_eq!(decoded_custom.task_timeout_secs, Some(600));
+    }
+
+    #[test]
+    fn test_remote_agent_roles_normalize_and_serde() {
+        let legacy: RemoteAgentConfig = toml::from_str("enabled = true\nname = \"dev\"\n").unwrap();
+        assert!(legacy.roles.is_empty());
+
+        let parsed: RemoteAgentConfig =
+            toml::from_str("enabled = true\nname = \"dev\"\nroles = [\"Rust\", \"test\"]\n")
+                .unwrap();
+        assert_eq!(parsed.roles, vec!["Rust", "test"]);
+        assert_eq!(
+            normalize_remote_agent_roles(&[" Rust, test ".into(), "rust".into(), "bad/tag".into()]),
+            vec!["rust", "test"]
+        );
     }
 }

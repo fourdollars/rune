@@ -3,10 +3,12 @@ import { api } from './api.js';
 
 const SWARM_KINDS = ['all', 'brief', 'update', 'question', 'review', 'handoff', 'final'];
 let activeSwarmId = null;
+let activeSwarmTab = 'board';
 let activeKindFilter = 'all';
 let activeAgentFilter = 'all';
 const swarmMessagesById = new Map(); // swarm_id -> SwarmMessage[]
 const swarmLastSeqById = new Map(); // swarm_id -> number
+const swarmTasksById = new Map(); // swarm_id -> SwarmTaskRecord[]
 
 function canControlSwarm(swarm) {
     if (!swarm || isGuest) return false;
@@ -64,6 +66,10 @@ globalThis.fetchSwarms = async function fetchSwarms(noteId = currentNoteId) {
             if (modal && !modal.classList.contains('hidden')) {
                 renderSwarmSelector();
                 renderSwarmFooter();
+                if (activeSwarmId) {
+                    hydrateSwarmMessages(activeSwarmId);
+                    hydrateSwarmTasks(activeSwarmId);
+                }
             }
         }
     } catch (e) {
@@ -98,7 +104,8 @@ globalThis.upsertSwarmChatCard = function upsertSwarmChatCard(swarm) {
 
     const meta = document.createElement('div');
     meta.className = 'swarm-card-meta';
-    meta.textContent = `${statusEmoji(swarm.status)} ${swarm.status} · ${swarm.message_count || 0} msgs · ${formatSwarmTokens(swarm.tokens_used)} / ${formatSwarmTokens(swarm.token_budget)} tokens`;
+    const taskPart = swarm.task_count > 0 ? ` · ${swarm.task_count - (swarm.active_task_count || 0)}/${swarm.task_count} tasks` : '';
+    meta.textContent = `${statusEmoji(swarm.status)} ${swarm.status}${taskPart} · ${swarm.message_count || 0} msgs · ${formatSwarmTokens(swarm.tokens_used)} / ${formatSwarmTokens(swarm.token_budget)} tokens`;
 
     const actions = document.createElement('div');
     actions.className = 'swarm-card-actions';
@@ -144,6 +151,7 @@ globalThis.handleSwarmUpdated = function handleSwarmUpdated(msg) {
         renderSwarmSelector();
         if (activeSwarmId === sw.id) {
             renderSwarmFooter();
+            hydrateSwarmTasks(sw.id);
         }
     }
 };
@@ -342,6 +350,131 @@ function renderSwarmFooter() {
     }
 }
 
+async function hydrateSwarmTasks(swarmId) {
+    if (!currentNoteId || !swarmId) return;
+    try {
+        const res = await api(
+            `notes/${encodeURIComponent(currentNoteId)}/swarms/${encodeURIComponent(swarmId)}/tasks`,
+            undefined,
+            'GET'
+        );
+        if (res && res.ok && Array.isArray(res.tasks)) {
+            swarmTasksById.set(swarmId, res.tasks);
+            const countEl = document.getElementById('swarm-tasks-tab-count');
+            if (countEl && activeSwarmId === swarmId) {
+                countEl.textContent = String(res.tasks.length);
+            }
+            if (activeSwarmId === swarmId) {
+                renderSwarmTasks();
+            }
+        }
+    } catch (e) {
+        console.warn('Failed to load swarm tasks:', e);
+    }
+}
+
+function renderSwarmTasks() {
+    const listEl = document.getElementById('swarm-tasks-list');
+    if (!listEl) return;
+    const tasks = swarmTasksById.get(activeSwarmId) || [];
+    const sw = (Array.isArray(swarms) ? swarms : []).find(s => s.id === activeSwarmId);
+    const countEl = document.getElementById('swarm-tasks-tab-count');
+    if (countEl) countEl.textContent = String(tasks.length);
+
+    listEl.replaceChildren();
+    if (tasks.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'swarm-empty';
+        empty.textContent = 'No delegated tasks yet in this Swarm.';
+        listEl.appendChild(empty);
+    } else {
+        tasks.forEach(t => {
+            const row = document.createElement('div');
+            row.className = 'swarm-task-row' + (t.depth >= 2 ? ' swarm-task-depth-2' : '');
+
+            const agent = document.createElement('span');
+            agent.className = 'swarm-task-agent';
+            agent.textContent = `${statusEmoji(t.status)} ${t.agent_name} (d${t.depth || 1})`;
+
+            const status = document.createElement('span');
+            status.className = 'swarm-task-status';
+            status.textContent = t.status;
+
+            const meta = document.createElement('span');
+            meta.className = 'swarm-task-meta';
+            const totalTok = (t.tokens_in || 0) + (t.tokens_out || 0);
+            meta.textContent = `${formatSwarmTokens(totalTok)} tok`;
+
+            row.append(agent, status, meta);
+
+            if (t.artifact_ref) {
+                const art = document.createElement('button');
+                art.type = 'button';
+                art.className = 'swarm-artifact-chip';
+                art.dataset.action = 'open-swarm-artifact';
+                art.dataset.filename = t.artifact_ref;
+                art.textContent = `📎 ${t.artifact_ref}`;
+                row.appendChild(art);
+            }
+
+            if ((t.status === 'running' || t.status === 'queued') && canControlSwarm(sw)) {
+                const cBtn = document.createElement('button');
+                cBtn.type = 'button';
+                cBtn.className = 'btn-danger btn-sm';
+                cBtn.dataset.action = 'cancel-swarm-task';
+                cBtn.dataset.swarmId = t.swarm_id;
+                cBtn.dataset.taskId = t.task_id;
+                cBtn.textContent = 'Cancel';
+                row.appendChild(cBtn);
+            }
+
+            listEl.appendChild(row);
+        });
+    }
+
+    const fill = document.getElementById('swarm-budget-fill');
+    const label = document.getElementById('swarm-budget-label');
+    if (fill && label && sw) {
+        const used = Number(sw.tokens_used || 0);
+        const budget = Number(sw.token_budget || 1);
+        const pct = Math.min(100, Math.round((used / budget) * 100));
+        fill.style.width = `${pct}%`;
+        fill.classList.toggle('warn', pct >= 70 && pct < 90);
+        fill.classList.toggle('danger', pct >= 90);
+        label.textContent = `${formatSwarmTokens(used)} / ${formatSwarmTokens(budget)} tokens · Tasks: ${sw.task_count || tasks.length} / ${sw.max_tasks || 10}`;
+    }
+}
+
+globalThis.switchSwarmTab = function switchSwarmTab(tab) {
+    activeSwarmTab = tab === 'tasks' ? 'tasks' : 'board';
+    const bBtn = document.getElementById('swarm-tab-btn-board');
+    const tBtn = document.getElementById('swarm-tab-btn-tasks');
+    const bPanel = document.getElementById('swarm-panel-board');
+    const tPanel = document.getElementById('swarm-panel-tasks');
+    const isTasks = activeSwarmTab === 'tasks';
+    if (bBtn) { bBtn.classList.toggle('active', !isTasks); bBtn.setAttribute('aria-selected', String(!isTasks)); }
+    if (tBtn) { tBtn.classList.toggle('active', isTasks); tBtn.setAttribute('aria-selected', String(isTasks)); }
+    if (bPanel) bPanel.classList.toggle('hidden', isTasks);
+    if (tPanel) tPanel.classList.toggle('hidden', !isTasks);
+    if (isTasks && activeSwarmId) {
+        hydrateSwarmTasks(activeSwarmId);
+    }
+};
+
+globalThis.cancelSwarmTask = async function cancelSwarmTask(swarmId, taskId) {
+    if (!currentNoteId || !swarmId || !taskId) return;
+    try {
+        await api(
+            `notes/${encodeURIComponent(currentNoteId)}/swarms/${encodeURIComponent(swarmId)}/tasks/${encodeURIComponent(taskId)}/cancel`,
+            {},
+            'POST'
+        );
+        await hydrateSwarmTasks(swarmId);
+    } catch (e) {
+        console.warn('Failed to cancel swarm task:', e);
+    }
+};
+
 globalThis.showSwarmModal = async function showSwarmModal(swarmId = null) {
     const modal = document.getElementById('swarm-modal');
     if (!modal) return;
@@ -350,14 +483,16 @@ globalThis.showSwarmModal = async function showSwarmModal(swarmId = null) {
     activeSwarmId = swarmId || (activeSwarmId && list.some(s => s.id === activeSwarmId) ? activeSwarmId : (list[0]?.id || null));
     activeKindFilter = 'all';
     activeAgentFilter = 'all';
+    switchSwarmTab(activeSwarmTab);
     renderSwarmSelector();
     renderSwarmKindFilters();
     renderSwarmAgentFilter();
     renderSwarmMessages();
+    renderSwarmTasks();
     renderSwarmFooter();
     modal.classList.remove('hidden');
     if (activeSwarmId) {
-        await hydrateSwarmMessages(activeSwarmId);
+        await Promise.all([hydrateSwarmMessages(activeSwarmId), hydrateSwarmTasks(activeSwarmId)]);
     }
 };
 
@@ -371,9 +506,10 @@ globalThis.selectSwarmInModal = async function selectSwarmInModal(swarmId) {
     activeAgentFilter = 'all';
     renderSwarmAgentFilter();
     renderSwarmMessages();
+    renderSwarmTasks();
     renderSwarmFooter();
     if (activeSwarmId) {
-        await hydrateSwarmMessages(activeSwarmId);
+        await Promise.all([hydrateSwarmMessages(activeSwarmId), hydrateSwarmTasks(activeSwarmId)]);
     }
 };
 

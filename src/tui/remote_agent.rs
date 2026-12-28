@@ -220,6 +220,11 @@ fn build_agent_stream_url(key: &ActiveKey, ws_name: &str) -> String {
         url.push_str("&task_timeout_secs=");
         url.push_str(&secs.to_string());
     }
+    let roles = crate::workspace::normalize_remote_agent_roles(&key.agent.roles);
+    if !roles.is_empty() {
+        url.push_str("&roles=");
+        url.push_str(&pct_encode(&roles.join(",")));
+    }
     url
 }
 
@@ -1086,6 +1091,7 @@ mod tests {
                 allow_ai: true,
                 description: None,
                 task_timeout_secs: secs,
+                roles: Vec::new(),
             },
         };
 

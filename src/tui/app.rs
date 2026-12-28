@@ -2401,6 +2401,12 @@ impl App {
             }
             let description = validate_remote_agent_description(Some(&wm.agent_description))?;
             let task_timeout_secs = parse_remote_agent_task_timeout(&wm.agent_task_timeout)?;
+            let existing_roles = self
+                .workspace
+                .as_ref()
+                .and_then(|w| w.config.remote_agent.as_ref())
+                .map(|a| a.roles.clone())
+                .unwrap_or_default();
             return Ok(Some(RemoteAgentConfig {
                 enabled: false,
                 name: wm.agent_name.trim().to_string(),
@@ -2408,11 +2414,18 @@ impl App {
                 allow_ai: wm.agent_allow_ai,
                 description,
                 task_timeout_secs,
+                roles: existing_roles,
             }));
         }
         let name = validate_remote_agent_name(&wm.agent_name)?;
         let description = validate_remote_agent_description(Some(&wm.agent_description))?;
         let task_timeout_secs = parse_remote_agent_task_timeout(&wm.agent_task_timeout)?;
+        let existing_roles = self
+            .workspace
+            .as_ref()
+            .and_then(|w| w.config.remote_agent.as_ref())
+            .map(|a| a.roles.clone())
+            .unwrap_or_default();
         Ok(Some(RemoteAgentConfig {
             enabled: true,
             name,
@@ -2420,6 +2433,7 @@ impl App {
             allow_ai: wm.agent_allow_ai,
             description,
             task_timeout_secs,
+            roles: existing_roles,
         }))
     }
 
@@ -3906,6 +3920,7 @@ mod tests {
                 allow_ai: false,
                 description: Some("Prod log reader".to_string()),
                 task_timeout_secs: Some(0),
+                roles: Vec::new(),
             }),
         };
         save_project_workspace(tmp.path(), &cfg).unwrap();
@@ -3993,6 +4008,7 @@ mod tests {
                 allow_ai: false,
                 description: None,
                 task_timeout_secs: None,
+                roles: Vec::new(),
             }),
         };
         let pf = save_project_workspace(tmp.path(), &cfg).unwrap();
@@ -4138,6 +4154,7 @@ mod tests {
                 allow_ai: false,
                 description: None,
                 task_timeout_secs: None,
+                roles: Vec::new(),
             }),
         };
         let pf = save_project_workspace(tmp.path(), &cfg).unwrap();

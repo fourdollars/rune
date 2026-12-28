@@ -59,6 +59,60 @@ pub enum SwarmMessageKind {
     Final,
 }
 
+/// Lifecycle status of a Swarm task assigned to a Remote Agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmTaskStatus {
+    Queued,
+    Running,
+    Done,
+    Error,
+    Timeout,
+    Cancelled,
+}
+
+impl SwarmTaskStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Done | Self::Error | Self::Timeout | Self::Cancelled
+        )
+    }
+
+    pub fn is_active(self) -> bool {
+        !self.is_terminal()
+    }
+}
+
+/// Persistent task record tracked inside a Swarm run JSONL file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmTaskRecord {
+    pub task_id: String,
+    pub swarm_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<String>,
+    pub agent_name: String,
+    pub caller: String,
+    pub status: SwarmTaskStatus,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_ref: Option<String>,
+    #[serde(default)]
+    pub tokens_in: u64,
+    #[serde(default)]
+    pub tokens_out: u64,
+    #[serde(default = "default_task_depth")]
+    pub depth: usize,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<i64>,
+}
+
+fn default_task_depth() -> usize {
+    1
+}
+
 /// Summary metadata for a Swarm run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwarmMeta {
@@ -76,6 +130,10 @@ pub struct SwarmMeta {
     pub updated_at: i64,
     #[serde(default)]
     pub message_count: usize,
+    #[serde(default)]
+    pub task_count: usize,
+    #[serde(default)]
+    pub active_task_count: usize,
 }
 
 /// A single structured entry on a Swarm message board.
@@ -99,6 +157,7 @@ pub struct SwarmMessage {
 pub enum SwarmJournalRecord {
     Meta(SwarmMeta),
     Message(SwarmMessage),
+    Task(SwarmTaskRecord),
     Status {
         status: SwarmStatus,
         tokens_used: u64,
@@ -106,11 +165,12 @@ pub enum SwarmJournalRecord {
     },
 }
 
-/// In-memory view of a single Swarm run (meta + ordered messages).
+/// In-memory view of a single Swarm run (meta + ordered messages + tasks).
 #[derive(Debug, Clone)]
 pub struct SwarmEntry {
     pub meta: SwarmMeta,
     pub messages: Vec<SwarmMessage>,
+    pub tasks: Vec<SwarmTaskRecord>,
     pub next_seq: u64,
 }
 
@@ -225,6 +285,8 @@ fn replay_swarm_file(path: &Path) -> Option<SwarmEntry> {
     let reader = BufReader::new(file);
     let mut meta: Option<SwarmMeta> = None;
     let mut messages: Vec<SwarmMessage> = Vec::new();
+    let mut tasks_by_id: HashMap<String, SwarmTaskRecord> = HashMap::new();
+    let mut task_order: Vec<String> = Vec::new();
     let mut max_seq: u64 = 0;
 
     for line in reader.lines().map_while(Result::ok) {
@@ -243,6 +305,12 @@ fn replay_swarm_file(path: &Path) -> Option<SwarmEntry> {
                 }
                 messages.push(msg);
             }
+            SwarmJournalRecord::Task(task) => {
+                if !tasks_by_id.contains_key(&task.task_id) {
+                    task_order.push(task.task_id.clone());
+                }
+                tasks_by_id.insert(task.task_id.clone(), task);
+            }
             SwarmJournalRecord::Status {
                 status,
                 tokens_used,
@@ -258,10 +326,17 @@ fn replay_swarm_file(path: &Path) -> Option<SwarmEntry> {
     }
 
     let mut meta = meta?;
+    let tasks: Vec<SwarmTaskRecord> = task_order
+        .into_iter()
+        .filter_map(|id| tasks_by_id.remove(&id))
+        .collect();
     meta.message_count = messages.len();
+    meta.task_count = tasks.len();
+    meta.active_task_count = tasks.iter().filter(|t| t.status.is_active()).count();
     Some(SwarmEntry {
         meta,
         messages,
+        tasks,
         next_seq: max_seq + 1,
     })
 }
@@ -311,6 +386,19 @@ impl NoteSwarmStore {
             if swarm.meta.status == SwarmStatus::Running {
                 swarm.meta.status = SwarmStatus::Interrupted;
                 swarm.meta.updated_at = now;
+                for task in &mut swarm.tasks {
+                    if task.status.is_active() {
+                        task.status = SwarmTaskStatus::Cancelled;
+                        task.summary = "Interrupted by server restart".to_string();
+                        task.finished_at = Some(now);
+                        let _ = append_record(
+                            Some(&dir),
+                            &swarm.meta.id,
+                            &SwarmJournalRecord::Task(task.clone()),
+                        );
+                    }
+                }
+                swarm.meta.active_task_count = 0;
                 let _ = append_record(
                     Some(&dir),
                     &swarm.meta.id,
@@ -387,6 +475,8 @@ impl NoteSwarmStore {
             created_at: now,
             updated_at: now,
             message_count: 0,
+            task_count: 0,
+            active_task_count: 0,
         };
         append_record(
             self.dir.as_deref(),
@@ -398,6 +488,7 @@ impl NoteSwarmStore {
             SwarmEntry {
                 meta: meta.clone(),
                 messages: Vec::new(),
+                tasks: Vec::new(),
                 next_seq: 1,
             },
         );
@@ -509,6 +600,68 @@ impl NoteSwarmStore {
             .cloned()
             .collect();
         Ok(msgs)
+    }
+
+    /// Insert or update a Swarm task record and append it to the Swarm JSONL log.
+    pub fn upsert_task(&mut self, mut task: SwarmTaskRecord) -> Result<SwarmTaskRecord, String> {
+        self.ensure_loaded();
+        let entry = self
+            .swarms
+            .get_mut(&task.swarm_id)
+            .ok_or_else(|| format!("Swarm '{}' not found", task.swarm_id))?;
+        let now = now_unix_secs();
+        let prev_tokens = entry
+            .tasks
+            .iter()
+            .find(|t| t.task_id == task.task_id)
+            .map(|t| t.tokens_in.saturating_add(t.tokens_out))
+            .unwrap_or(0);
+        if task.status.is_terminal() && task.finished_at.is_none() {
+            task.finished_at = Some(now);
+        }
+        task.summary = truncate_utf8_bytes(&task.summary, MAX_SWARM_MESSAGE_BYTES);
+        append_record(
+            self.dir.as_deref(),
+            &task.swarm_id,
+            &SwarmJournalRecord::Task(task.clone()),
+        )?;
+        if let Some(slot) = entry.tasks.iter_mut().find(|t| t.task_id == task.task_id) {
+            *slot = task.clone();
+        } else {
+            entry.tasks.push(task.clone());
+        }
+        let new_tokens = task.tokens_in.saturating_add(task.tokens_out);
+        if new_tokens > prev_tokens {
+            entry.meta.tokens_used = entry
+                .meta
+                .tokens_used
+                .saturating_add(new_tokens - prev_tokens);
+        }
+        entry.meta.task_count = entry.tasks.len();
+        entry.meta.active_task_count = entry.tasks.iter().filter(|t| t.status.is_active()).count();
+        entry.meta.updated_at = now;
+        Ok(task)
+    }
+
+    /// Return a single task record within a Swarm.
+    pub fn get_task(&mut self, swarm_id: &str, task_id: &str) -> Option<SwarmTaskRecord> {
+        self.ensure_loaded();
+        self.swarms
+            .get(swarm_id)?
+            .tasks
+            .iter()
+            .find(|t| t.task_id == task_id)
+            .cloned()
+    }
+
+    /// List all tasks belonging to a Swarm in creation order.
+    pub fn list_tasks(&mut self, swarm_id: &str) -> Result<Vec<SwarmTaskRecord>, String> {
+        self.ensure_loaded();
+        let entry = self
+            .swarms
+            .get(swarm_id)
+            .ok_or_else(|| format!("Swarm '{}' not found", swarm_id))?;
+        Ok(entry.tasks.clone())
     }
 
     /// Delete finished Swarm JSONL logs older than `retention_days`.
@@ -704,5 +857,78 @@ mod tests {
         assert_eq!(store.prune_expired(30), 1);
         assert!(store.get_meta("old").is_none());
         assert!(!dir.join("old.jsonl").exists());
+    }
+
+    #[test]
+    fn test_swarm_store_task_jsonl_roundtrip_and_restart_cancel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("swarms");
+        let cfg = SwarmConfig::default();
+
+        {
+            let mut store = NoteSwarmStore::new(Some(dir.clone()));
+            store
+                .create_swarm(CreateSwarmParams {
+                    id: "sw-task".into(),
+                    note_id: "N",
+                    session_id: "main",
+                    root_caller: "alice",
+                    goal: "Fan out",
+                    cfg: &cfg,
+                })
+                .unwrap();
+            store
+                .upsert_task(SwarmTaskRecord {
+                    task_id: "t1".into(),
+                    swarm_id: "sw-task".into(),
+                    parent_task_id: None,
+                    agent_name: "backend".into(),
+                    caller: "alice".into(),
+                    status: SwarmTaskStatus::Running,
+                    summary: String::new(),
+                    artifact_ref: None,
+                    tokens_in: 0,
+                    tokens_out: 0,
+                    depth: 1,
+                    created_at: now_unix_secs(),
+                    finished_at: None,
+                })
+                .unwrap();
+            store
+                .upsert_task(SwarmTaskRecord {
+                    task_id: "t2".into(),
+                    swarm_id: "sw-task".into(),
+                    parent_task_id: Some("t1".into()),
+                    agent_name: "reviewer".into(),
+                    caller: "alice".into(),
+                    status: SwarmTaskStatus::Done,
+                    summary: "Looks good".into(),
+                    artifact_ref: Some("swarm-sw-task-reviewer.md".into()),
+                    tokens_in: 120,
+                    tokens_out: 80,
+                    depth: 2,
+                    created_at: now_unix_secs(),
+                    finished_at: None,
+                })
+                .unwrap();
+            let meta = store.get_meta("sw-task").unwrap();
+            assert_eq!(meta.task_count, 2);
+            assert_eq!(meta.active_task_count, 1);
+            assert_eq!(meta.tokens_used, 200);
+        }
+
+        // Restart marks running t1 cancelled while preserving done t2.
+        let mut reloaded = NoteSwarmStore::new(Some(dir));
+        let meta = reloaded.get_meta("sw-task").unwrap();
+        assert_eq!(meta.status, SwarmStatus::Interrupted);
+        assert_eq!(meta.active_task_count, 0);
+        let tasks = reloaded.list_tasks("sw-task").unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].status, SwarmTaskStatus::Cancelled);
+        assert_eq!(tasks[1].status, SwarmTaskStatus::Done);
+        assert_eq!(
+            tasks[1].artifact_ref.as_deref(),
+            Some("swarm-sw-task-reviewer.md")
+        );
     }
 }
