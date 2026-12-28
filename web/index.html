@@ -756,13 +756,22 @@
     <div id="swarm-modal" class="modal-overlay hidden">
         <div class="modal modal-wide swarm-modal" role="dialog" aria-modal="true" aria-labelledby="swarm-modal-title">
             <div class="swarm-modal-header">
-                <h2 id="swarm-modal-title">🐝 Swarm Board</h2>
-                <select id="swarm-modal-select" class="swarm-modal-select" aria-label="Select Swarm"></select>
-                <div class="swarm-modal-tabs" role="tablist">
-                    <button type="button" id="swarm-tab-btn-board" class="settings-tab active" data-action="switch-swarm-tab" data-tab="board" role="tab" aria-selected="true">Board</button>
-                    <button type="button" id="swarm-tab-btn-tasks" class="settings-tab" data-action="switch-swarm-tab" data-tab="tasks" role="tab" aria-selected="false">Tasks (<span id="swarm-tasks-tab-count">0</span>)</button>
+                <div class="swarm-title-group">
+                    <h2 id="swarm-modal-title"><span class="swarm-title-glyph" aria-hidden="true">🐝</span> Swarm Board</h2>
+                    <select id="swarm-modal-select" class="swarm-modal-select" aria-label="Select Swarm"></select>
                 </div>
-                <button type="button" class="btn-icon" data-action="hide-swarm-modal" data-icon="x" title="Close" aria-label="Close"></button>
+                <div class="swarm-header-right">
+                    <div class="swarm-modal-tabs" role="tablist">
+                        <button type="button" id="swarm-tab-btn-board" class="swarm-tab active" data-action="switch-swarm-tab" data-tab="board" role="tab" aria-selected="true">Board</button>
+                        <button type="button" id="swarm-tab-btn-tasks" class="swarm-tab" data-action="switch-swarm-tab" data-tab="tasks" role="tab" aria-selected="false">Tasks <span id="swarm-tasks-tab-count" class="swarm-tab-count">0</span></button>
+                    </div>
+                    <button type="button" class="btn-icon session-close-icon-btn" data-action="hide-swarm-modal" data-icon="x" title="Close" aria-label="Close"></button>
+                </div>
+            </div>
+            <div id="swarm-goal-banner" class="swarm-goal-banner hidden">
+                <span id="swarm-goal-status" class="swarm-status-pill">running</span>
+                <span id="swarm-goal-text" class="swarm-goal-text"></span>
+                <span id="swarm-goal-stats" class="swarm-goal-stats"></span>
             </div>
             <div id="swarm-panel-board" class="swarm-tab-panel">
                 <div class="swarm-filter-bar">
@@ -783,8 +792,8 @@
             <div class="swarm-modal-footer">
                 <span id="swarm-modal-meta" class="swarm-modal-meta">Observer mode · Send prompts or replies in the main chat</span>
                 <div class="swarm-footer-actions">
-                    <button type="button" id="swarm-modal-export-btn" class="btn-secondary hidden" data-action="export-swarm">Export .md</button>
-                    <button type="button" id="swarm-modal-stop-btn" class="btn-danger hidden" data-action="cancel-swarm">■ Stop Swarm</button>
+                    <button type="button" id="swarm-modal-export-btn" class="btn-secondary btn-sm hidden" data-action="export-swarm">Export .md</button>
+                    <button type="button" id="swarm-modal-stop-btn" class="btn-danger btn-sm hidden" data-action="cancel-swarm">■ Stop Swarm</button>
                 </div>
             </div>
         </div>

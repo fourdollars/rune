@@ -31,15 +31,35 @@ function formatSwarmTime(ts) {
     }
 }
 
-function statusEmoji(status) {
-    switch (status) {
-        case 'running': return '●';
-        case 'done': return '✓';
-        case 'cancelled': return '■';
-        case 'failed': return '✕';
-        case 'interrupted': return '⚠';
-        default: return '○';
+function stripLocalPrefix(name) {
+    if (!name) return '';
+    return name.startsWith('local:') ? name.slice(6) : name;
+}
+
+function formatSwarmActor(rawName, senderType = null) {
+    if (!rawName || rawName === '*') return 'all';
+    if (rawName === 'cloud_ai' || rawName === 'rune' || senderType === 'cloud_ai') {
+        return 'ᚱ Rune';
     }
+    if (senderType === 'remote_agent') {
+        return `🖥 ${rawName}`;
+    }
+    if (senderType === 'mcp_agent') {
+        return `🔌 ${stripLocalPrefix(rawName)}`;
+    }
+    if (senderType === 'system' || rawName === 'system') {
+        return '⚙ system';
+    }
+    return stripLocalPrefix(rawName);
+}
+
+function inferRecipientDisplay(rawName, messages) {
+    if (!rawName || rawName === '*') return 'all';
+    if (rawName === 'cloud_ai' || rawName === 'rune') return 'ᚱ Rune';
+    if (rawName === 'system') return '⚙ system';
+    const match = messages.find(m => m.sender_name === rawName && m.sender_type);
+    if (match) return formatSwarmActor(rawName, match.sender_type);
+    return `🖥 ${stripLocalPrefix(rawName)}`;
 }
 
 globalThis.updateSwarmHeaderButton = function updateSwarmHeaderButton() {
@@ -107,17 +127,24 @@ globalThis.upsertSwarmChatCard = function upsertSwarmChatCard(swarm) {
 
     const head = document.createElement('div');
     head.className = 'swarm-card-head';
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'swarm-card-title-wrap';
     const title = document.createElement('strong');
+    title.className = 'swarm-card-title';
     title.textContent = `🐝 Swarm #${swarm.id.slice(0, 6)}`;
+    const pill = document.createElement('span');
+    pill.className = `swarm-status-pill status-${swarm.status || 'running'}`;
+    pill.textContent = swarm.status || 'running';
+    titleWrap.append(title, pill);
     const goal = document.createElement('span');
     goal.className = 'swarm-card-goal';
     goal.textContent = swarm.goal || '';
-    head.append(title, goal);
+    head.append(titleWrap, goal);
 
     const meta = document.createElement('div');
     meta.className = 'swarm-card-meta';
-    const taskPart = swarm.task_count > 0 ? ` · ${swarm.task_count - (swarm.active_task_count || 0)}/${swarm.task_count} tasks` : '';
-    meta.textContent = `${statusEmoji(swarm.status)} ${swarm.status}${taskPart} · ${swarm.message_count || 0} msgs · ${formatSwarmTokens(swarm.tokens_used)} / ${formatSwarmTokens(swarm.token_budget)} tokens`;
+    const taskPart = swarm.task_count > 0 ? `${swarm.task_count - (swarm.active_task_count || 0)}/${swarm.task_count} tasks · ` : '';
+    meta.textContent = `${taskPart}${swarm.message_count || 0} msgs · ${formatSwarmTokens(swarm.tokens_used)} / ${formatSwarmTokens(swarm.token_budget)} tokens`;
 
     const actions = document.createElement('div');
     actions.className = 'swarm-card-actions';
@@ -262,7 +289,7 @@ function renderSwarmAgentFilter() {
     [...names].sort().forEach(n => {
         const opt = document.createElement('option');
         opt.value = n;
-        opt.textContent = n;
+        opt.textContent = inferRecipientDisplay(n, msgs);
         if (activeAgentFilter === n) opt.selected = true;
         select.appendChild(opt);
     });
@@ -274,7 +301,8 @@ function renderSwarmMessages() {
     const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 64;
     container.replaceChildren();
 
-    const msgs = (swarmMessagesById.get(activeSwarmId) || []).filter(m => {
+    const allMsgs = swarmMessagesById.get(activeSwarmId) || [];
+    const msgs = allMsgs.filter(m => {
         if (activeKindFilter !== 'all' && m.kind !== activeKindFilter) return false;
         if (activeAgentFilter !== 'all' && m.sender_name !== activeAgentFilter && m.recipient !== activeAgentFilter) {
             return false;
@@ -292,7 +320,7 @@ function renderSwarmMessages() {
 
     msgs.forEach(m => {
         const row = document.createElement('div');
-        row.className = 'swarm-msg-row';
+        row.className = `swarm-msg-row sender-${m.sender_type || 'system'}`;
 
         const head = document.createElement('div');
         head.className = 'swarm-msg-head';
@@ -301,9 +329,17 @@ function renderSwarmMessages() {
         seq.className = 'swarm-msg-seq';
         seq.textContent = `#${m.seq}`;
 
-        const route = document.createElement('span');
-        route.className = 'swarm-msg-route';
-        route.textContent = `${m.sender_name} → ${m.recipient}`;
+        const fromSpan = document.createElement('span');
+        fromSpan.className = 'swarm-actor';
+        fromSpan.textContent = formatSwarmActor(m.sender_name, m.sender_type);
+
+        const arrow = document.createElement('span');
+        arrow.className = 'swarm-route-arrow';
+        arrow.textContent = '→';
+
+        const toSpan = document.createElement('span');
+        toSpan.className = 'swarm-actor';
+        toSpan.textContent = inferRecipientDisplay(m.recipient, allMsgs);
 
         const badge = document.createElement('span');
         badge.className = `swarm-kind-badge kind-${m.kind}`;
@@ -313,7 +349,7 @@ function renderSwarmMessages() {
         time.className = 'swarm-msg-time';
         time.textContent = formatSwarmTime(m.created_at);
 
-        head.append(seq, route, badge, time);
+        head.append(seq, fromSpan, arrow, toSpan, badge, time);
 
         const body = document.createElement('div');
         body.className = 'swarm-msg-body';
@@ -349,8 +385,25 @@ function renderSwarmMessages() {
 function renderSwarmFooter() {
     const stopBtn = document.getElementById('swarm-modal-stop-btn');
     const exportBtn = document.getElementById('swarm-modal-export-btn');
+    const banner = document.getElementById('swarm-goal-banner');
+    const statusEl = document.getElementById('swarm-goal-status');
+    const goalTextEl = document.getElementById('swarm-goal-text');
+    const goalStatsEl = document.getElementById('swarm-goal-stats');
     const sw = (Array.isArray(swarms) ? swarms : []).find(s => s.id === activeSwarmId);
     const controllable = Boolean(sw && canControlSwarm(sw));
+    if (banner) {
+        banner.classList.toggle('hidden', !sw);
+        if (sw) {
+            if (statusEl) {
+                statusEl.className = `swarm-status-pill status-${sw.status || 'running'}`;
+                statusEl.textContent = sw.status || 'running';
+            }
+            if (goalTextEl) goalTextEl.textContent = sw.goal || '';
+            if (goalStatsEl) {
+                goalStatsEl.textContent = `${formatSwarmTokens(sw.tokens_used)} / ${formatSwarmTokens(sw.token_budget)} tok · ${sw.message_count || 0} msgs`;
+            }
+        }
+    }
     if (stopBtn) {
         stopBtn.classList.toggle('hidden', !(controllable && sw.status === 'running'));
         stopBtn.dataset.swarmId = sw ? sw.id : '';
@@ -361,9 +414,7 @@ function renderSwarmFooter() {
     }
     const metaEl = document.getElementById('swarm-modal-meta');
     if (metaEl) {
-        metaEl.textContent = sw
-            ? `Observer mode · ${statusEmoji(sw.status)} ${sw.status} · ${formatSwarmTokens(sw.tokens_used)} / ${formatSwarmTokens(sw.token_budget)} tokens · Send prompts or replies in the main chat`
-            : 'Observer mode · Send prompts or replies in the main chat';
+        metaEl.textContent = 'Observer mode · Send prompts or replies in the main chat';
     }
 }
 
@@ -411,10 +462,14 @@ function renderSwarmTasks() {
 
             const agent = document.createElement('span');
             agent.className = 'swarm-task-agent';
-            agent.textContent = `${statusEmoji(t.status)} ${t.agent_name} (d${t.depth || 1})`;
+            agent.textContent = `🖥 ${t.agent_name}`;
+
+            const depthTag = document.createElement('span');
+            depthTag.className = 'swarm-depth-tag';
+            depthTag.textContent = `d${t.depth || 1}`;
 
             const status = document.createElement('span');
-            status.className = 'swarm-task-status';
+            status.className = `swarm-status-pill status-${t.status || 'queued'}`;
             status.textContent = t.status;
 
             const meta = document.createElement('span');
@@ -422,7 +477,7 @@ function renderSwarmTasks() {
             const totalTok = (t.tokens_in || 0) + (t.tokens_out || 0);
             meta.textContent = `${formatSwarmTokens(totalTok)} tok`;
 
-            row.append(agent, status, meta);
+            row.append(agent, depthTag, status, meta);
 
             if (t.artifact_ref) {
                 const art = document.createElement('button');

@@ -689,6 +689,19 @@ impl NoteSwarmStore {
     }
 }
 
+fn display_swarm_actor(raw: &str) -> String {
+    if raw == "cloud_ai" || raw == "rune" {
+        return "Rune".to_string();
+    }
+    if raw == "*" {
+        return "all".to_string();
+    }
+    if let Some(stripped) = raw.strip_prefix("local:") {
+        return stripped.to_string();
+    }
+    raw.to_string()
+}
+
 fn sanitize_mermaid_id(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -782,13 +795,10 @@ pub fn render_swarm_markdown_report(
     if !messages.is_empty() {
         out.push_str("## Interaction Sequence\n\n```mermaid\nsequenceDiagram\n");
         for m in messages {
-            let from_id = sanitize_mermaid_id(&m.sender_name);
-            let to_name = if m.recipient == "*" {
-                "all"
-            } else {
-                &m.recipient
-            };
-            let to_id = sanitize_mermaid_id(to_name);
+            let from_label = display_swarm_actor(&m.sender_name);
+            let to_label = display_swarm_actor(&m.recipient);
+            let from_id = sanitize_mermaid_id(&from_label);
+            let to_id = sanitize_mermaid_id(&to_label);
             let preview = sanitize_mermaid_label(&m.content, 48);
             out.push_str(&format!(
                 "    {}->>{}: [{:?}] {}\n",
@@ -801,7 +811,11 @@ pub fn render_swarm_markdown_report(
         for m in messages {
             out.push_str(&format!(
                 "### #{} `{}` -> `{}` (`{:?}`)\n\n{}\n",
-                m.seq, m.sender_name, m.recipient, m.kind, m.content
+                m.seq,
+                display_swarm_actor(&m.sender_name),
+                display_swarm_actor(&m.recipient),
+                m.kind,
+                m.content
             ));
             if let Some(ref aref) = m.artifact_ref {
                 out.push_str(&format!("\n- Artifact: `{}`\n", aref));
@@ -840,7 +854,7 @@ mod tests {
                 .post_message(PostMessageParams {
                     swarm_id: "abc123",
                     sender_type: SwarmSenderType::CloudAi,
-                    sender_name: "cloud_ai",
+                    sender_name: "rune",
                     recipient: "*",
                     kind: SwarmMessageKind::Brief,
                     content: "Split work",
@@ -1096,7 +1110,7 @@ mod tests {
             .post_message(PostMessageParams {
                 swarm_id: "abcdef123456",
                 sender_type: SwarmSenderType::CloudAi,
-                sender_name: "cloud_ai",
+                sender_name: "rune",
                 recipient: "agent-a",
                 kind: SwarmMessageKind::Handoff,
                 content: "Do work: now; please\nline2",
@@ -1106,7 +1120,7 @@ mod tests {
         let report = render_swarm_markdown_report(&meta, &[task], &[msg]);
         assert!(report.contains("# Swarm Report #abcdef"));
         assert!(report.contains("```mermaid\nsequenceDiagram"));
-        assert!(report.contains("cloud_ai->>agent_a: [Handoff] Do work now please line2"));
+        assert!(report.contains("Rune->>agent_a: [Handoff] Do work now please line2"));
         assert!(report.contains("swarm-abcdef-agent-a.md"));
     }
 }

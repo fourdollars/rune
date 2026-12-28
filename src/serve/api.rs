@@ -3783,7 +3783,7 @@ async fn finalize_swarm_task(
                     swarm_id: &swarm_id,
                     sender_type: crate::serve::swarm_store::SwarmSenderType::RemoteAgent,
                     sender_name: &agent_name,
-                    recipient: "cloud_ai",
+                    recipient: "rune",
                     kind,
                     content: &content,
                     artifact_ref,
@@ -4107,7 +4107,7 @@ pub async fn execute_swarm_dispatch(
             .post_message(crate::serve::swarm_store::PostMessageParams {
                 swarm_id: &swarm_id,
                 sender_type: crate::serve::swarm_store::SwarmSenderType::CloudAi,
-                sender_name: "cloud_ai",
+                sender_name: "rune",
                 recipient: &chosen_name,
                 kind: crate::serve::swarm_store::SwarmMessageKind::Handoff,
                 content: &prompt,
@@ -8644,7 +8644,7 @@ async fn handle_chat_message(
                                     swarm_id: sw,
                                     sender_type:
                                         crate::serve::swarm_store::SwarmSenderType::CloudAi,
-                                    sender_name: "cloud_ai",
+                                    sender_name: "rune",
                                     recipient: &agent_name,
                                     kind: crate::serve::swarm_store::SwarmMessageKind::Handoff,
                                     content: &prompt,
@@ -8701,7 +8701,7 @@ async fn handle_chat_message(
                                     sender_type:
                                         crate::serve::swarm_store::SwarmSenderType::RemoteAgent,
                                     sender_name: &agent_name,
-                                    recipient: "cloud_ai",
+                                    recipient: "rune",
                                     kind,
                                     content: &body,
                                     artifact_ref: None,
@@ -8772,7 +8772,7 @@ async fn handle_chat_message(
                     let msg = store.post_message(crate::serve::swarm_store::PostMessageParams {
                         swarm_id: &target_sw,
                         sender_type: crate::serve::swarm_store::SwarmSenderType::CloudAi,
-                        sender_name: "cloud_ai",
+                        sender_name: "rune",
                         recipient,
                         kind,
                         content,
@@ -9052,7 +9052,7 @@ async fn handle_chat_message(
                         .post_message(crate::serve::swarm_store::PostMessageParams {
                             swarm_id: sw_id,
                             sender_type: crate::serve::swarm_store::SwarmSenderType::CloudAi,
-                            sender_name: "cloud_ai",
+                            sender_name: "rune",
                             recipient: "*",
                             kind: crate::serve::swarm_store::SwarmMessageKind::Final,
                             content: &txt,
