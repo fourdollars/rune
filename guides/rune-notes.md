@@ -30,7 +30,8 @@ flowchart LR
 - **Rich Markdown rendering** — Marked, KaTeX math (`$...$` / `$$...$$`), Mermaid diagrams (lazy-loaded), highlight.js syntax highlighting, raw inline SVG, and CodeMirror editing.
 - **Persona files & scheduled jobs** — Opt-in `[notes].persona_files` (`AGENTS.md`, `SOUL.md`, `IDENTITY.md`, `USER.md`, `TOOLS.md`, `BOOTSTRAP.md`, `HEARTBEAT.md`) and `[notes].cron_jobs` with execution logs.
 - **Real-time SSE & multi-session chat** — Multiple named chat sessions per note, streaming AI responses, user presence, tool approval prompts, archive/restore, and `/loop` & `/goal` events.
-- **Built-in MCP server** — Streamable HTTP endpoint at `/mcp` (`POST`, `GET`, `DELETE`). `[notes].mcp_lenient_legacy_clients = true` (default) accepts standard MCP clients that omit draft HTTP headers. Guest visibility checks are enforced on read tools and resources.
+- **Agent Swarm orchestration & Observer Board** — Launch multi-agent runs in the main chat with the whitelisted `/swarm <goal>` command (leaving other `/` paths untouched). Per-note Swarm state is stored in memory backed by append-only JSONL (`notes/<note>/swarms/<swarm_id>.jsonl`, isolated from SQLite), with `roles`-based async dispatch (`swarm_dispatch` / `swarm_await` / `swarm_status`), automatic `artifact_ref` files for outputs over 16 KB, opt-in bounded peer delegation (`allow_peer_delegate`, `max_depth`, cycle detection, `root_caller` least privilege, subtree cancel), Markdown `expected_rev` optimistic locking (`409 Conflict` on mismatch), an observer-only Web UI modal (`#btn-swarm-board` with **Board** / **Tasks** tabs, filters, budget meter, **Stop Swarm**, and **Export .md** with Mermaid `sequenceDiagram`).
+- **Built-in MCP server** — Streamable HTTP endpoint at `/mcp` (`POST`, `GET`, `DELETE`). `[notes].mcp_lenient_legacy_clients = true` (default) accepts standard MCP clients that omit draft HTTP headers. Resolves full caller identity (`login` + `role`, with local Bearer normalized to `local:<username>`). Exposes `swarm_list` and `swarm_read` (Guest: public notebooks only) plus `swarm_post`, `swarm_dispatch`, and `swarm_await` (non-Guest, restricted to Swarm owner or Admin). Guest visibility checks are enforced on read tools and resources.
 
 ## Authentication & RBAC
 
@@ -90,7 +91,9 @@ Session cookies use HttpOnly `rune_sid` plus JS-readable `rune_session_id`.
 | `/api/notes/{note}/system-prompt`, `/api/notes/{note}/session/config` | Prompt and session overrides |
 | `/api/notes/{note}/persona/{init,status}` | Persona file management |
 | `/api/notes/{note}/jobs[/{job_id}[/logs\|/run]]` | Scheduled cron job management |
-| `/api/chat`, `/api/chat/session/rename`, `/api/chat/{archive,restore,search}` | Chat send/cancel, rename, archive, search |
+| `/api/notes/{note}/agents/{stream,{agent_id}/events,{agent_id}/peer-delegate}` | Remote agent SSE registration, event ingest, and bounded peer delegation |
+| `/api/notes/{note}/swarms[/{swarm_id}[/messages\|/tasks\|/tasks/{task_id}/cancel\|/cancel\|/export]]` | Swarm board list/create, messages (`after_seq`), task status/cancel, cascading stop, and Mermaid `.md` export |
+| `/api/chat`, `/api/chat/session/rename`, `/api/chat/{archive,restore,search}` | Chat send/cancel (incl. `/swarm <goal>` and `!agent`), rename, archive, search |
 | `/api/goal`, `/api/approval`, `/api/dirs`, `/api/skills` | Goal control, tool approval, directory browse, skills |
 | `/api/admin/{config,config/reload,copilot/start,copilot/poll,models}` | Admin settings & hot-reload |
 
@@ -103,4 +106,15 @@ Session cookies use HttpOnly `rune_sid` plus JS-readable `rune_session_id`.
 
 ## SSE Events
 
-`auth_result` · `model_list` · `model_changed` · `thinking_changed` · `note_list` · `note_switched` · `history` · `file_list` · `file_content` · `file_deleted` · `chat_token` · `chat_done` · `chat_meta` · `chat_message` · `session_list` · `status` · `tool_status` · `system` · `users_update` · `error` · `auth_error` · `approval_request` · `archive_done` · `search_results` · `dir_browse_result` · `loop_iteration` · `loop_done` · `goal_status` · `goal_achieved` · `cron_job_status`
+`auth_result` · `model_list` · `model_changed` · `thinking_changed` · `note_list` · `note_switched` · `history` · `file_list` · `file_content` · `file_deleted` · `chat_token` · `chat_done` · `chat_meta` · `chat_message` · `session_list` · `status` · `tool_status` · `system` · `users_update` · `agents_update` · `swarm_updated` · `swarm_message` · `error` · `auth_error` · `approval_request` · `archive_done` · `search_results` · `dir_browse_result` · `loop_iteration` · `loop_done` · `goal_status` · `goal_achieved` · `cron_job_status`
+
+## Swarm Message Board & Optimistic Locking
+
+Start a Swarm in the Web UI main chat using the whitelisted `/swarm <goal>` command (other `/` prefixes such as `/api/...` pass through as normal messages). Use the header **🐝 Swarm Board** button or the inline chat progress card to open the observer modal:
+
+- **Board tab** — Read-only timeline with Swarm switcher, `kind` filter chips (`brief`, `update`, `question`, `review`, `handoff`, `final`), agent filter, clickable `artifact_ref` chips, and `after_seq` reconnect hydration. Send follow-up prompts or answers in the main chat.
+- **Tasks tab** — Delegated task tree (showing depth, status, tokens, `artifact_ref`), token budget meter, per-task **Cancel** (owner, target agent owner, or Admin), and **Stop Swarm** (cascades cancellation to active/queued descendants).
+- **Export .md** — Generates `swarm-report-<short_id>.md` with metadata/tasks tables, a sanitized Mermaid `sequenceDiagram`, and full board messages.
+- **Optimistic locking** — `GET /api/notes/{note}/files/{file}` includes a 12-char SHA-256 `rev`. Pass optional `expected_rev` on `PUT /api/notes/{note}/files/{file}` (returns `409 Conflict` on mismatch) or on `write_markdown` (returns conflict guidance). In Swarm turns, `read_markdown` prefixes `[rev: <hash>]`.
+
+> Configure concurrency and guardrail defaults under `[notes.swarm]` in [configuration.md](configuration.md), and remote agent `roles` / `allow_peer_delegate` in [modes.md](modes.md).

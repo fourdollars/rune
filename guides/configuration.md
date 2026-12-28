@@ -124,6 +124,16 @@ guests = []
 # users = ["grp:employees"]
 # guests = []
 
+# [notes.swarm]
+# enabled = true
+# max_concurrent_per_session = 1
+# max_concurrent_per_user_per_note = 2
+# max_concurrent_per_note = 5
+# max_depth = 2
+# max_tasks_per_swarm = 10
+# default_token_budget = 100000
+# retention_days = 30
+
 # LINE Bot webhook integration (--features line, repeatable)
 # [[notes.line]]
 # nickname = "LineBot"
