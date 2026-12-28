@@ -17,6 +17,6 @@ pub use persist::{
 };
 pub use types::{
     AgentProfile, GitHubOAuthConfig, LineNotesConfig, LocalConfig, LoopConfig, NotesConfig,
-    OAuthProviderConfig, PolicyConfig, RuneConfig,
+    OAuthProviderConfig, PolicyConfig, RuneConfig, SwarmConfig,
 };
 pub use util::{data_dir, expand_tilde, safe_truncate};

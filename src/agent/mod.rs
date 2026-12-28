@@ -97,6 +97,13 @@ pub type DelegateAgentCallback = Arc<
         + Sync,
 >;
 
+/// Callback used by Swarm-enabled turns to execute `swarm_post` / `swarm_read`.
+pub type SwarmToolCallback = Arc<
+    dyn Fn(serde_json::Value) -> futures::future::BoxFuture<'static, Result<String, String>>
+        + Send
+        + Sync,
+>;
+
 pub struct Agent {
     pub config: RuneConfig,
     messages: Vec<LlmMessage>,
@@ -181,6 +188,9 @@ pub struct Agent {
     pub file_deleted_callback: Option<Arc<dyn Fn(String) + Send + Sync>>,
     /// Optional callback for dynamic `delegate_to_agent` tool execution (serve mode Phase 2).
     pub delegate_agent_callback: Option<DelegateAgentCallback>,
+    /// Optional callbacks for dynamic `swarm_post` / `swarm_read` tools (Swarm Phase 1).
+    pub swarm_post_callback: Option<SwarmToolCallback>,
+    pub swarm_read_callback: Option<SwarmToolCallback>,
     /// Callback fired when a tool execution starts/ends (for serve mode status indicator).
     /// Called with (tool_name, "start"|"end").
     pub tool_status_callback: Option<Arc<dyn Fn(&str, &str) + Send + Sync>>,
@@ -317,6 +327,8 @@ impl Agent {
             file_content_callback: None,
             file_deleted_callback: None,
             delegate_agent_callback: None,
+            swarm_post_callback: None,
+            swarm_read_callback: None,
             tool_status_callback: None,
             worktree_path: None,
         }
@@ -417,6 +429,11 @@ impl Agent {
     /// Enable the dynamic `delegate_to_agent` tool for an authorized serve turn (Phase 2).
     pub fn set_delegate_to_agent_enabled(&mut self, enabled: bool) {
         self.tools.set_delegate_to_agent_enabled(enabled);
+    }
+
+    /// Enable the dynamic `swarm_post` and `swarm_read` tools for an active Swarm turn.
+    pub fn set_swarm_board_enabled(&mut self, enabled: bool) {
+        self.tools.set_swarm_board_enabled(enabled);
     }
 
     /// Attach a workspace `MarkdownStore` and enable all 5 workspace markdown tools.
@@ -1959,6 +1976,37 @@ impl Agent {
                 };
             }
             return match cb(agent_name, prompt).await {
+                Ok(text) => ToolOutput {
+                    content: text,
+                    is_error: false,
+                    active_layers: None,
+                    degraded: None,
+                },
+                Err(err) => ToolOutput {
+                    content: format!("Error: {}", err),
+                    is_error: true,
+                    active_layers: None,
+                    degraded: None,
+                },
+            };
+        }
+
+        // Intercept Swarm message board tools (enabled only within an active Swarm run)
+        if name == "swarm_post" || name == "swarm_read" {
+            let cb_opt = if name == "swarm_post" {
+                &self.swarm_post_callback
+            } else {
+                &self.swarm_read_callback
+            };
+            let Some(ref cb) = cb_opt else {
+                return ToolOutput {
+                    content: format!("Error: {} is not enabled in this context", name),
+                    is_error: true,
+                    active_layers: None,
+                    degraded: None,
+                };
+            };
+            return match cb(args.clone()).await {
                 Ok(text) => ToolOutput {
                     content: text,
                     is_error: false,

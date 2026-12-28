@@ -31,6 +31,7 @@ import './responsive.js';
 import './palette.js';
 import './row-menu.js';
 import './autocomplete.js';
+import './swarm.js';
 import './keyboard.js';
 import './bootstrap.js';
 import { initActions } from './actions.js';

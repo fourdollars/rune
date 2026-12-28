@@ -16,6 +16,7 @@ pub mod oauth;
 pub mod oauth_pkce;
 pub mod persona;
 mod static_files;
+pub mod swarm_store;
 pub mod timezone;
 pub use db::ChatDb;
 pub use oauth::AuthenticatedUser;
@@ -276,6 +277,11 @@ impl ServerState {
         self.data_dir.join("notes").join(session).join("cron")
     }
 
+    /// Returns the append-only Swarm JSONL directory for a given note.
+    pub fn note_swarms_dir(&self, session: &str) -> PathBuf {
+        self.data_dir.join("notes").join(session).join("swarms")
+    }
+
     /// Get existing room or lazy-create one for the given note_id.
     /// Uses double-checked locking: read first, write only on miss.
     pub async fn get_or_create_room(&self, note_id: &str) -> Arc<NoteRoom> {
@@ -292,6 +298,10 @@ impl ServerState {
             return Arc::clone(room);
         }
         let room = Arc::new(NoteRoom::new(note_id.to_string()));
+        room.swarm_store
+            .write()
+            .await
+            .set_dir(self.note_swarms_dir(note_id));
         // Load persisted model_override from DB (fallback to None = global default)
         if let Some(model) = self.chat_db.get_note_model(note_id) {
             *room.model_override.write().await = Some(model);
@@ -938,6 +948,19 @@ pub async fn run(config: RuneConfig, opts: NotesOptions) {
         .route(
             "/api/notes/{note}/agents/{name}/queue/{task_id}",
             axum::routing::delete(api::remote_agent_queue_cancel_handler),
+        )
+        // Swarm Message Board
+        .route(
+            "/api/notes/{note}/swarms",
+            get(api::swarms_list_handler).post(api::swarms_create_handler),
+        )
+        .route(
+            "/api/notes/{note}/swarms/{swarm_id}/cancel",
+            post(api::swarm_cancel_handler),
+        )
+        .route(
+            "/api/notes/{note}/swarms/{swarm_id}/messages",
+            get(api::swarm_messages_get_handler).post(api::swarm_messages_post_handler),
         )
         // Scheduled Jobs (Cron)
         .route(

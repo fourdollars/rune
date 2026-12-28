@@ -45,6 +45,7 @@ const initial = {
     unreadSessions: new Set(),
     sessionStatuses: new Map(),
     onlineAgents: [],
+    swarms: [],
 };
 
 const listeners = new Set();

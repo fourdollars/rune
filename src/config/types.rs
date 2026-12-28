@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 fn default_policy_mode() -> String {
     "allowlist".to_string()
@@ -97,6 +97,82 @@ fn default_mcp_lenient_true() -> bool {
     true
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_swarm_max_per_session() -> usize {
+    1
+}
+
+fn default_swarm_max_per_user_per_note() -> usize {
+    2
+}
+
+fn default_swarm_max_per_note() -> usize {
+    5
+}
+
+fn default_swarm_max_depth() -> usize {
+    2
+}
+
+fn default_swarm_max_tasks() -> usize {
+    10
+}
+
+fn default_swarm_token_budget() -> u64 {
+    100_000
+}
+
+fn default_swarm_retention_days() -> u64 {
+    30
+}
+
+/// Configuration for `[notes.swarm]` multi-agent Swarm orchestration.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SwarmConfig {
+    /// Enable Swarm features in `rune notes` (default: true).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Maximum active swarms per chat session (default: 1).
+    #[serde(default = "default_swarm_max_per_session")]
+    pub max_concurrent_per_session: usize,
+    /// Maximum active swarms per user within a single notebook (default: 2).
+    #[serde(default = "default_swarm_max_per_user_per_note")]
+    pub max_concurrent_per_user_per_note: usize,
+    /// Maximum active swarms per notebook across all users (default: 5).
+    #[serde(default = "default_swarm_max_per_note")]
+    pub max_concurrent_per_note: usize,
+    /// Maximum delegation depth across agents (default: 2).
+    #[serde(default = "default_swarm_max_depth")]
+    pub max_depth: usize,
+    /// Maximum total tasks allowed per swarm (default: 10).
+    #[serde(default = "default_swarm_max_tasks")]
+    pub max_tasks_per_swarm: usize,
+    /// Default token budget per swarm (default: 100000).
+    #[serde(default = "default_swarm_token_budget")]
+    pub default_token_budget: u64,
+    /// Retention window in days for finished swarm JSONL logs (default: 30).
+    #[serde(default = "default_swarm_retention_days")]
+    pub retention_days: u64,
+}
+
+impl Default for SwarmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_concurrent_per_session: default_swarm_max_per_session(),
+            max_concurrent_per_user_per_note: default_swarm_max_per_user_per_note(),
+            max_concurrent_per_note: default_swarm_max_per_note(),
+            max_depth: default_swarm_max_depth(),
+            max_tasks_per_swarm: default_swarm_max_tasks(),
+            default_token_budget: default_swarm_token_budget(),
+            retention_days: default_swarm_retention_days(),
+        }
+    }
+}
+
 /// Configuration for `rune serve` mode.
 #[derive(Debug, Clone, Deserialize)]
 pub struct NotesConfig {
@@ -147,6 +223,9 @@ pub struct NotesConfig {
     /// LINE Bot Webhook integration configurations (`[[notes.line]]`).
     #[serde(default)]
     pub line: Vec<LineNotesConfig>,
+    /// Multi-agent Swarm orchestration settings (`[notes.swarm]`).
+    #[serde(default)]
+    pub swarm: SwarmConfig,
 }
 
 impl Default for NotesConfig {
@@ -166,6 +245,7 @@ impl Default for NotesConfig {
             desc: None,
             monthly_budget: None,
             line: Vec::new(),
+            swarm: SwarmConfig::default(),
         }
     }
 }

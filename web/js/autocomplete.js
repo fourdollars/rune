@@ -42,6 +42,17 @@ function detectTrigger(input) {
         };
     }
 
+    // Line-start `/` triggers whitelisted slash command autocomplete (`/swarm`).
+    const slashMatch = /^\/([a-zA-Z0-9_-]*)$/.exec(text);
+    if (slashMatch) {
+        return {
+            trigger: '/',
+            query: slashMatch[1],
+            start: 0,
+            end: cursor,
+        };
+    }
+
     // Look backwards from cursor to find a trigger (+ or @)
     // Must be preceded by start of string, newline, or whitespace
     const match = /(?:^|\s)([+@])([a-zA-Z0-9_\-\.]*)$/.exec(text);
@@ -77,7 +88,19 @@ export function updateAutocomplete(inputEl = null, autocompleteEl = null) {
     activeRange = range;
     const queryLower = range.query.toLowerCase();
 
-    if (activeTrigger === '!') {
+    if (activeTrigger === '/') {
+        const commands = [
+            { name: 'swarm', description: 'Start an orchestrated Agent Swarm run' },
+        ];
+        filteredItems = commands
+            .filter(c => c.name.toLowerCase().includes(queryLower))
+            .map(c => ({
+                type: 'slash',
+                name: c.name,
+                description: c.description,
+                insertText: `/${c.name} `,
+            }));
+    } else if (activeTrigger === '!') {
         const agents = Array.isArray(globalThis.onlineAgents) ? globalThis.onlineAgents : [];
         filteredItems = agents
             .filter(w => (w.name || '').toLowerCase().includes(queryLower))
@@ -142,7 +165,7 @@ function renderAutocomplete() {
 
         const prefix = document.createElement('span');
         prefix.className = 'chat-autocomplete-prefix';
-        prefix.textContent = item.type === 'agent' ? '!' : (item.type === 'skill' ? '+' : '@');
+        prefix.textContent = item.type === 'slash' ? '/' : (item.type === 'agent' ? '!' : (item.type === 'skill' ? '+' : '@'));
         row.appendChild(prefix);
 
         const name = document.createElement('span');

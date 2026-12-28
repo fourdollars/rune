@@ -1,0 +1,423 @@
+import './state.js';
+import { api } from './api.js';
+
+const SWARM_KINDS = ['all', 'brief', 'update', 'question', 'review', 'handoff', 'final'];
+let activeSwarmId = null;
+let activeKindFilter = 'all';
+let activeAgentFilter = 'all';
+const swarmMessagesById = new Map(); // swarm_id -> SwarmMessage[]
+const swarmLastSeqById = new Map(); // swarm_id -> number
+
+function canControlSwarm(swarm) {
+    if (!swarm || isGuest) return false;
+    return isAdmin || swarm.root_caller === myNickname;
+}
+
+function formatSwarmTokens(n) {
+    const val = Number(n || 0);
+    if (val >= 1000) return `${(val / 1000).toFixed(1)}k`;
+    return String(val);
+}
+
+function formatSwarmTime(ts) {
+    if (!ts) return '';
+    try {
+        const d = new Date(ts * 1000);
+        return d.toTimeString().slice(0, 8);
+    } catch {
+        return '';
+    }
+}
+
+function statusEmoji(status) {
+    switch (status) {
+        case 'running': return '●';
+        case 'done': return '✓';
+        case 'cancelled': return '■';
+        case 'failed': return '✕';
+        case 'interrupted': return '⚠';
+        default: return '○';
+    }
+}
+
+globalThis.updateSwarmHeaderButton = function updateSwarmHeaderButton() {
+    const wrapper = document.getElementById('swarm-board-wrapper');
+    const countEl = document.getElementById('swarm-active-count');
+    if (!wrapper || !countEl) return;
+    const list = Array.isArray(swarms) ? swarms : [];
+    const activeCount = list.filter(s => s.status === 'running').length;
+    countEl.textContent = String(activeCount);
+    wrapper.classList.toggle('hidden', list.length === 0);
+};
+
+globalThis.fetchSwarms = async function fetchSwarms(noteId = currentNoteId) {
+    if (!noteId) return;
+    try {
+        const res = await api(`notes/${encodeURIComponent(noteId)}/swarms`, undefined, 'GET');
+        if (res && res.ok && Array.isArray(res.swarms)) {
+            swarms = res.swarms;
+            updateSwarmHeaderButton();
+            res.swarms
+                .filter(s => s.session_id === currentSessionId)
+                .forEach(s => upsertSwarmChatCard(s));
+            const modal = document.getElementById('swarm-modal');
+            if (modal && !modal.classList.contains('hidden')) {
+                renderSwarmSelector();
+                renderSwarmFooter();
+            }
+        }
+    } catch (e) {
+        console.warn('Failed to fetch swarms:', e);
+    }
+};
+
+globalThis.upsertSwarmChatCard = function upsertSwarmChatCard(swarm) {
+    if (!swarm || !swarm.id || !chatMessages) return;
+    if (swarm.session_id && swarm.session_id !== currentSessionId) return;
+
+    let card = chatMessages.querySelector(`.swarm-chat-card[data-swarm-id="${CSS.escape(swarm.id)}"]`);
+    if (!card) {
+        card = document.createElement('div');
+        card.className = 'swarm-chat-card';
+        card.dataset.swarmId = swarm.id;
+        chatMessages.appendChild(card);
+        chatMessages.scrollTop = chatMessages.scrollHeight;
+    }
+
+    card.dataset.status = swarm.status || 'running';
+    card.replaceChildren();
+
+    const head = document.createElement('div');
+    head.className = 'swarm-card-head';
+    const title = document.createElement('strong');
+    title.textContent = `🐝 Swarm #${swarm.id.slice(0, 6)}`;
+    const goal = document.createElement('span');
+    goal.className = 'swarm-card-goal';
+    goal.textContent = swarm.goal || '';
+    head.append(title, goal);
+
+    const meta = document.createElement('div');
+    meta.className = 'swarm-card-meta';
+    meta.textContent = `${statusEmoji(swarm.status)} ${swarm.status} · ${swarm.message_count || 0} msgs · ${formatSwarmTokens(swarm.tokens_used)} / ${formatSwarmTokens(swarm.token_budget)} tokens`;
+
+    const actions = document.createElement('div');
+    actions.className = 'swarm-card-actions';
+
+    const viewBtn = document.createElement('button');
+    viewBtn.type = 'button';
+    viewBtn.className = 'btn-secondary btn-sm';
+    viewBtn.dataset.action = 'open-swarm-board';
+    viewBtn.dataset.swarmId = swarm.id;
+    viewBtn.textContent = 'View Board';
+    actions.appendChild(viewBtn);
+
+    if (swarm.status === 'running' && canControlSwarm(swarm)) {
+        const stopBtn = document.createElement('button');
+        stopBtn.type = 'button';
+        stopBtn.className = 'btn-danger btn-sm';
+        stopBtn.dataset.action = 'cancel-swarm';
+        stopBtn.dataset.swarmId = swarm.id;
+        stopBtn.textContent = '■ Stop Swarm';
+        actions.appendChild(stopBtn);
+    }
+
+    card.append(head, meta, actions);
+};
+
+globalThis.handleSwarmUpdated = function handleSwarmUpdated(msg) {
+    if (!msg || !msg.swarm) return;
+    if (msg.note_id && msg.note_id !== currentNoteId) return;
+    const sw = msg.swarm;
+    const list = Array.isArray(swarms) ? [...swarms] : [];
+    const idx = list.findIndex(s => s.id === sw.id);
+    if (idx >= 0) {
+        list[idx] = sw;
+    } else {
+        list.unshift(sw);
+    }
+    swarms = list;
+    updateSwarmHeaderButton();
+    upsertSwarmChatCard(sw);
+
+    const modal = document.getElementById('swarm-modal');
+    if (modal && !modal.classList.contains('hidden')) {
+        renderSwarmSelector();
+        if (activeSwarmId === sw.id) {
+            renderSwarmFooter();
+        }
+    }
+};
+
+globalThis.handleSwarmMessage = function handleSwarmMessage(msg) {
+    if (!msg || !msg.message) return;
+    if (msg.note_id && msg.note_id !== currentNoteId) return;
+    const m = msg.message;
+    const list = swarmMessagesById.get(m.swarm_id) || [];
+    if (list.some(existing => existing.seq === m.seq)) return;
+    list.push(m);
+    list.sort((a, b) => a.seq - b.seq);
+    swarmMessagesById.set(m.swarm_id, list);
+    const prevSeq = swarmLastSeqById.get(m.swarm_id) || 0;
+    if (m.seq > prevSeq) swarmLastSeqById.set(m.swarm_id, m.seq);
+
+    const modal = document.getElementById('swarm-modal');
+    if (modal && !modal.classList.contains('hidden') && activeSwarmId === m.swarm_id) {
+        renderSwarmAgentFilter();
+        renderSwarmMessages();
+    }
+};
+
+async function hydrateSwarmMessages(swarmId) {
+    if (!currentNoteId || !swarmId) return;
+    const afterSeq = swarmLastSeqById.get(swarmId) || 0;
+    try {
+        const res = await api(
+            `notes/${encodeURIComponent(currentNoteId)}/swarms/${encodeURIComponent(swarmId)}/messages?after_seq=${afterSeq}&limit=500`,
+            undefined,
+            'GET'
+        );
+        if (res && res.ok) {
+            if (res.swarm) {
+                handleSwarmUpdated({ note_id: currentNoteId, swarm: res.swarm });
+            }
+            if (Array.isArray(res.messages)) {
+                res.messages.forEach(m => handleSwarmMessage({ note_id: currentNoteId, message: m }));
+            }
+        }
+    } catch (e) {
+        console.warn('Failed to load swarm messages:', e);
+    }
+}
+
+function renderSwarmSelector() {
+    const select = document.getElementById('swarm-modal-select');
+    if (!select) return;
+    const list = Array.isArray(swarms) ? swarms : [];
+    select.replaceChildren();
+    if (list.length === 0) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = 'No swarms in this note';
+        select.appendChild(opt);
+        return;
+    }
+    list.forEach(s => {
+        const opt = document.createElement('option');
+        opt.value = s.id;
+        opt.textContent = `Swarm #${s.id.slice(0, 6)} (${s.status}) — ${(s.goal || '').slice(0, 40)}`;
+        if (s.id === activeSwarmId) opt.selected = true;
+        select.appendChild(opt);
+    });
+}
+
+function renderSwarmKindFilters() {
+    const container = document.getElementById('swarm-kind-filters');
+    if (!container) return;
+    container.replaceChildren();
+    SWARM_KINDS.forEach(kind => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn-secondary btn-chip' + (activeKindFilter === kind ? ' active' : '');
+        btn.dataset.action = 'filter-swarm-kind';
+        btn.dataset.kind = kind;
+        btn.textContent = kind;
+        container.appendChild(btn);
+    });
+}
+
+function renderSwarmAgentFilter() {
+    const select = document.getElementById('swarm-agent-filter');
+    if (!select) return;
+    const msgs = swarmMessagesById.get(activeSwarmId) || [];
+    const names = new Set();
+    msgs.forEach(m => {
+        if (m.sender_name) names.add(m.sender_name);
+        if (m.recipient && m.recipient !== '*') names.add(m.recipient);
+    });
+    select.replaceChildren();
+    const allOpt = document.createElement('option');
+    allOpt.value = 'all';
+    allOpt.textContent = 'All agents';
+    select.appendChild(allOpt);
+    [...names].sort().forEach(n => {
+        const opt = document.createElement('option');
+        opt.value = n;
+        opt.textContent = n;
+        if (activeAgentFilter === n) opt.selected = true;
+        select.appendChild(opt);
+    });
+}
+
+function renderSwarmMessages() {
+    const container = document.getElementById('swarm-messages-list');
+    if (!container) return;
+    const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 64;
+    container.replaceChildren();
+
+    const msgs = (swarmMessagesById.get(activeSwarmId) || []).filter(m => {
+        if (activeKindFilter !== 'all' && m.kind !== activeKindFilter) return false;
+        if (activeAgentFilter !== 'all' && m.sender_name !== activeAgentFilter && m.recipient !== activeAgentFilter) {
+            return false;
+        }
+        return true;
+    });
+
+    if (msgs.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'swarm-empty';
+        empty.textContent = 'No messages match the current filter.';
+        container.appendChild(empty);
+        return;
+    }
+
+    msgs.forEach(m => {
+        const row = document.createElement('div');
+        row.className = 'swarm-msg-row';
+
+        const head = document.createElement('div');
+        head.className = 'swarm-msg-head';
+
+        const seq = document.createElement('span');
+        seq.className = 'swarm-msg-seq';
+        seq.textContent = `#${m.seq}`;
+
+        const route = document.createElement('span');
+        route.className = 'swarm-msg-route';
+        route.textContent = `${m.sender_name} → ${m.recipient}`;
+
+        const badge = document.createElement('span');
+        badge.className = `swarm-kind-badge kind-${m.kind}`;
+        badge.textContent = m.kind;
+
+        const time = document.createElement('span');
+        time.className = 'swarm-msg-time';
+        time.textContent = formatSwarmTime(m.created_at);
+
+        head.append(seq, route, badge, time);
+
+        const body = document.createElement('div');
+        body.className = 'swarm-msg-body';
+        if (typeof marked !== 'undefined' && typeof markdownFragment === 'function') {
+            body.replaceChildren(markdownFragment(m.content || ''));
+            if (typeof renderChatMath === 'function') renderChatMath(body);
+            if (typeof renderMermaidBlocks === 'function') renderMermaidBlocks(body);
+            if (typeof attachCodeCopyButtons === 'function') attachCodeCopyButtons(body);
+        } else {
+            body.textContent = m.content || '';
+        }
+
+        row.append(head, body);
+
+        if (m.artifact_ref) {
+            const artBtn = document.createElement('button');
+            artBtn.type = 'button';
+            artBtn.className = 'swarm-artifact-chip';
+            artBtn.dataset.action = 'open-swarm-artifact';
+            artBtn.dataset.filename = m.artifact_ref;
+            artBtn.textContent = `📎 ${m.artifact_ref}`;
+            row.appendChild(artBtn);
+        }
+
+        container.appendChild(row);
+    });
+
+    if (nearBottom) {
+        container.scrollTop = container.scrollHeight;
+    }
+}
+
+function renderSwarmFooter() {
+    const stopBtn = document.getElementById('swarm-modal-stop-btn');
+    const sw = (Array.isArray(swarms) ? swarms : []).find(s => s.id === activeSwarmId);
+    if (stopBtn) {
+        const show = Boolean(sw && sw.status === 'running' && canControlSwarm(sw));
+        stopBtn.classList.toggle('hidden', !show);
+        stopBtn.dataset.swarmId = sw ? sw.id : '';
+    }
+    const metaEl = document.getElementById('swarm-modal-meta');
+    if (metaEl) {
+        metaEl.textContent = sw
+            ? `Observer mode · ${statusEmoji(sw.status)} ${sw.status} · ${formatSwarmTokens(sw.tokens_used)} / ${formatSwarmTokens(sw.token_budget)} tokens · Send prompts or replies in the main chat`
+            : 'Observer mode · Send prompts or replies in the main chat';
+    }
+}
+
+globalThis.showSwarmModal = async function showSwarmModal(swarmId = null) {
+    const modal = document.getElementById('swarm-modal');
+    if (!modal) return;
+    await fetchSwarms(currentNoteId);
+    const list = Array.isArray(swarms) ? swarms : [];
+    activeSwarmId = swarmId || (activeSwarmId && list.some(s => s.id === activeSwarmId) ? activeSwarmId : (list[0]?.id || null));
+    activeKindFilter = 'all';
+    activeAgentFilter = 'all';
+    renderSwarmSelector();
+    renderSwarmKindFilters();
+    renderSwarmAgentFilter();
+    renderSwarmMessages();
+    renderSwarmFooter();
+    modal.classList.remove('hidden');
+    if (activeSwarmId) {
+        await hydrateSwarmMessages(activeSwarmId);
+    }
+};
+
+globalThis.hideSwarmModal = function hideSwarmModal() {
+    const modal = document.getElementById('swarm-modal');
+    if (modal) modal.classList.add('hidden');
+};
+
+globalThis.selectSwarmInModal = async function selectSwarmInModal(swarmId) {
+    activeSwarmId = swarmId || null;
+    activeAgentFilter = 'all';
+    renderSwarmAgentFilter();
+    renderSwarmMessages();
+    renderSwarmFooter();
+    if (activeSwarmId) {
+        await hydrateSwarmMessages(activeSwarmId);
+    }
+};
+
+globalThis.filterSwarmKind = function filterSwarmKind(kind) {
+    activeKindFilter = kind || 'all';
+    renderSwarmKindFilters();
+    renderSwarmMessages();
+};
+
+globalThis.filterSwarmAgent = function filterSwarmAgent(agentName) {
+    activeAgentFilter = agentName || 'all';
+    renderSwarmMessages();
+};
+
+globalThis.cancelSwarm = async function cancelSwarm(swarmId) {
+    if (!currentNoteId || !swarmId) return;
+    try {
+        const res = await api(
+            `notes/${encodeURIComponent(currentNoteId)}/swarms/${encodeURIComponent(swarmId)}/cancel`,
+            {},
+            'POST'
+        );
+        if (res && res.ok && res.swarm) {
+            handleSwarmUpdated({ note_id: currentNoteId, swarm: res.swarm });
+        }
+    } catch (e) {
+        console.warn('Failed to cancel swarm:', e);
+    }
+};
+
+globalThis.openSwarmArtifact = function openSwarmArtifact(filename) {
+    if (!filename) return;
+    hideSwarmModal();
+    if (typeof switchFile === 'function') {
+        switchFile(filename);
+    }
+};
+
+if (typeof document !== 'undefined') {
+    document.addEventListener('change', (e) => {
+        if (e.target && e.target.id === 'swarm-modal-select') {
+            selectSwarmInModal(e.target.value);
+        } else if (e.target && e.target.id === 'swarm-agent-filter') {
+            filterSwarmAgent(e.target.value);
+        }
+    });
+}

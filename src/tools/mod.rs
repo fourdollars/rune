@@ -83,6 +83,7 @@ pub struct ToolRegistry {
     markdown_workspace_mode: bool,
     agent_skills: bool,
     delegate_to_agent_enabled: bool,
+    swarm_board_enabled: bool,
     work_dir: Option<PathBuf>,
     policy_mode: String,
     policy_allowed_tools: Vec<String>,
@@ -109,6 +110,7 @@ impl ToolRegistry {
             markdown_workspace_mode: false,
             agent_skills: false,
             delegate_to_agent_enabled: false,
+            swarm_board_enabled: false,
             work_dir: None,
             allowed_dirs,
             allowed_domains: Vec::new(),
@@ -174,6 +176,11 @@ impl ToolRegistry {
         self.delegate_to_agent_enabled = enabled;
     }
 
+    /// Enable the dynamic `swarm_post` and `swarm_read` tools for an active Swarm turn.
+    pub fn set_swarm_board_enabled(&mut self, enabled: bool) {
+        self.swarm_board_enabled = enabled;
+    }
+
     /// Set allowed tools list.
     pub fn set_allowed_tools(&mut self, tools: Vec<String>) {
         self.policy_allowed_tools = tools;
@@ -192,6 +199,9 @@ impl ToolRegistry {
             }
         }
         if self.delegate_to_agent_enabled && name == "delegate_to_agent" {
+            return true;
+        }
+        if self.swarm_board_enabled && matches!(name, "swarm_post" | "swarm_read") {
             return true;
         }
         if self.markdown_workspace_mode {
@@ -669,6 +679,44 @@ stderr: {}",
                             "prompt": { "type": "string", "description": "Clear, self-contained task prompt for the agent" }
                         },
                         "required": ["agent_name", "prompt"]
+                    }
+                }
+            }));
+        }
+
+        // Dynamic Swarm message board tools (enabled only within an active Swarm run)
+        if self.swarm_board_enabled {
+            tools.push(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "swarm_post",
+                    "description": "Post a structured message to the current Swarm message board.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "swarm_id": { "type": "string", "description": "Active Swarm ID" },
+                            "recipient": { "type": "string", "description": "Target agent name or '*' to broadcast" },
+                            "kind": { "type": "string", "enum": ["brief", "update", "question", "review", "handoff", "final"], "description": "Message kind" },
+                            "content": { "type": "string", "description": "Message content (markdown, max 16 KB)" },
+                            "artifact_ref": { "type": "string", "description": "Optional markdown artifact filename reference" }
+                        },
+                        "required": ["swarm_id", "kind", "content"]
+                    }
+                }
+            }));
+            tools.push(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "swarm_read",
+                    "description": "Read ordered messages from the current Swarm message board.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "swarm_id": { "type": "string", "description": "Active Swarm ID" },
+                            "after_seq": { "type": "integer", "description": "Return messages with seq greater than this value (default: 0)" },
+                            "limit": { "type": "integer", "description": "Maximum messages to return (default: 100)" }
+                        },
+                        "required": ["swarm_id"]
                     }
                 }
             }));

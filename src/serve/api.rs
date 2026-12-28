@@ -916,6 +916,8 @@ pub struct NoteRoom {
     pub online_users: Arc<TokioRwLock<HashMap<String, usize>>>,
     /// Connected remote TUI remote_agents keyed by `agent.name`.
     pub remote_agents: Arc<TokioRwLock<HashMap<String, RegisteredRemoteAgent>>>,
+    /// Per-note Swarm board state backed by append-only JSONL files.
+    pub swarm_store: Arc<TokioRwLock<crate::serve::swarm_store::NoteSwarmStore>>,
 }
 
 impl NoteRoom {
@@ -937,6 +939,9 @@ impl NoteRoom {
             goal_model: TokioRwLock::new(None),
             online_users: Arc::new(TokioRwLock::new(HashMap::new())),
             remote_agents: Arc::new(TokioRwLock::new(HashMap::new())),
+            swarm_store: Arc::new(TokioRwLock::new(
+                crate::serve::swarm_store::NoteSwarmStore::new(None),
+            )),
         }
     }
 
@@ -1125,6 +1130,16 @@ pub enum SseMsg {
     },
     #[serde(rename = "agents_update")]
     AgentsUpdate { agents: Vec<RemoteAgentPublicView> },
+    #[serde(rename = "swarm_updated")]
+    SwarmUpdated {
+        note_id: String,
+        swarm: crate::serve::swarm_store::SwarmMeta,
+    },
+    #[serde(rename = "swarm_message")]
+    SwarmMessage {
+        note_id: String,
+        message: crate::serve::swarm_store::SwarmMessage,
+    },
     #[serde(rename = "chat_message")]
     ChatMessage {
         nickname: String,
@@ -2914,6 +2929,471 @@ pub fn parse_bang_command(input: &str) -> Option<BangCommand> {
     }
 }
 
+/// Parsed whitelisted `/` slash command from Web UI chat input.
+/// Any non-whitelisted `/` prefix (e.g. `/api/foo`, `/etc/hosts`) returns `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlashCommand {
+    Swarm { goal: String },
+    Invalid { usage: String },
+}
+
+/// Parse a whitelisted `/` slash command. Non-whitelisted prefixes fall through as normal chat.
+pub fn parse_slash_command(input: &str) -> Option<SlashCommand> {
+    let trimmed = input.trim();
+    let rest = trimmed.strip_prefix('/')?;
+    if rest == "swarm" {
+        return Some(SlashCommand::Invalid {
+            usage: "Usage: `/swarm <goal>`".to_string(),
+        });
+    }
+    if let Some(after) = rest.strip_prefix("swarm") {
+        if after.starts_with(char::is_whitespace) {
+            let goal = after.trim();
+            if goal.is_empty() {
+                return Some(SlashCommand::Invalid {
+                    usage: "Usage: `/swarm <goal>`".to_string(),
+                });
+            }
+            return Some(SlashCommand::Swarm {
+                goal: goal.to_string(),
+            });
+        }
+    }
+    None
+}
+
+fn parse_swarm_message_kind(
+    raw: &str,
+) -> Result<crate::serve::swarm_store::SwarmMessageKind, String> {
+    use crate::serve::swarm_store::SwarmMessageKind;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "brief" => Ok(SwarmMessageKind::Brief),
+        "update" => Ok(SwarmMessageKind::Update),
+        "question" => Ok(SwarmMessageKind::Question),
+        "review" => Ok(SwarmMessageKind::Review),
+        "handoff" => Ok(SwarmMessageKind::Handoff),
+        "final" => Ok(SwarmMessageKind::Final),
+        other => Err(format!("Invalid swarm message kind: '{}'", other)),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateSwarmReq {
+    #[serde(default)]
+    pub session_id: String,
+    pub goal: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SwarmMessagesQuery {
+    #[serde(default)]
+    pub after_seq: u64,
+    #[serde(default)]
+    pub limit: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PostSwarmMessageReq {
+    #[serde(default)]
+    pub recipient: String,
+    pub kind: String,
+    pub content: String,
+    #[serde(default)]
+    pub artifact_ref: Option<String>,
+}
+
+/// `GET /api/notes/{note}/swarms` — List swarms in a notebook (Guest: public notes only).
+pub async fn swarms_list_handler(
+    State(state): State<ServerState>,
+    Path(note_id): Path<String>,
+    headers: axum::http::HeaderMap,
+    req_ext: Option<axum::extract::Extension<crate::serve::AuthenticatedUser>>,
+) -> impl IntoResponse {
+    let Some(user) = resolve_authenticated_user(&state, &headers, req_ext.as_ref()).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "error": "Unauthorized" })),
+        )
+            .into_response();
+    };
+    if !is_safe_note_id(&note_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Invalid note id" })),
+        )
+            .into_response();
+    }
+    if user.role == crate::serve::oauth::Role::Guest && !state.chat_db.is_note_public(&note_id) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "ok": false, "error": "Notebook is private" })),
+        )
+            .into_response();
+    }
+    let room = state.get_or_create_room(&note_id).await;
+    let swarms = room.swarm_store.write().await.list_swarms();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "swarms": swarms })),
+    )
+        .into_response()
+}
+
+/// `POST /api/notes/{note}/swarms` — Create a new Swarm run in a notebook (non-Guest).
+pub async fn swarms_create_handler(
+    State(state): State<ServerState>,
+    Path(note_id): Path<String>,
+    headers: axum::http::HeaderMap,
+    req_ext: Option<axum::extract::Extension<crate::serve::AuthenticatedUser>>,
+    Json(body): Json<CreateSwarmReq>,
+) -> impl IntoResponse {
+    let Some(user) = resolve_authenticated_user(&state, &headers, req_ext.as_ref()).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "error": "Unauthorized" })),
+        )
+            .into_response();
+    };
+    if user.role == crate::serve::oauth::Role::Guest {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "ok": false, "error": "Guest access is read-only" })),
+        )
+            .into_response();
+    }
+    if !is_safe_note_id(&note_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Invalid note id" })),
+        )
+            .into_response();
+    }
+    let goal = body.goal.trim();
+    if goal.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Swarm goal cannot be empty" })),
+        )
+            .into_response();
+    }
+    let session_id = if body.session_id.trim().is_empty() {
+        "main"
+    } else {
+        body.session_id.trim()
+    };
+    let swarm_cfg = state.config_snapshot().notes.swarm.clone();
+    let swarm_id = crate::serve::swarm_store::generate_swarm_id();
+    let room = state.get_or_create_room(&note_id).await;
+    let (meta, brief_msg) = {
+        let mut store = room.swarm_store.write().await;
+        let meta = match store.create_swarm(crate::serve::swarm_store::CreateSwarmParams {
+            id: swarm_id.clone(),
+            note_id: &note_id,
+            session_id,
+            root_caller: &user.login,
+            goal,
+            cfg: &swarm_cfg,
+        }) {
+            Ok(m) => m,
+            Err(e) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({ "ok": false, "error": e })),
+                )
+                    .into_response();
+            }
+        };
+        let brief = store.post_message(crate::serve::swarm_store::PostMessageParams {
+            swarm_id: &swarm_id,
+            sender_type: crate::serve::swarm_store::SwarmSenderType::Human,
+            sender_name: &user.login,
+            recipient: "*",
+            kind: crate::serve::swarm_store::SwarmMessageKind::Brief,
+            content: goal,
+            artifact_ref: None,
+        });
+        let updated = store.get_meta(&swarm_id).unwrap_or(meta);
+        (updated, brief.ok())
+    };
+    if let Some(msg) = brief_msg {
+        broadcast_to_room(
+            &room,
+            &SseMsg::SwarmMessage {
+                note_id: note_id.clone(),
+                message: msg,
+            },
+        );
+    }
+    broadcast_to_room(
+        &room,
+        &SseMsg::SwarmUpdated {
+            note_id,
+            swarm: meta.clone(),
+        },
+    );
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "ok": true, "swarm": meta })),
+    )
+        .into_response()
+}
+
+/// `POST /api/notes/{note}/swarms/{swarm_id}/cancel` — Cancel a Swarm (owner or Admin only).
+pub async fn swarm_cancel_handler(
+    State(state): State<ServerState>,
+    Path((note_id, swarm_id)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
+    req_ext: Option<axum::extract::Extension<crate::serve::AuthenticatedUser>>,
+) -> impl IntoResponse {
+    let Some(user) = resolve_authenticated_user(&state, &headers, req_ext.as_ref()).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "error": "Unauthorized" })),
+        )
+            .into_response();
+    };
+    if user.role == crate::serve::oauth::Role::Guest {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "ok": false, "error": "Guest access is read-only" })),
+        )
+            .into_response();
+    }
+    if !is_safe_note_id(&note_id)
+        || crate::serve::swarm_store::validate_swarm_id(&swarm_id).is_err()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Invalid note or swarm id" })),
+        )
+            .into_response();
+    }
+    let room = state.get_or_create_room(&note_id).await;
+    let (meta, sys_msg) = {
+        let mut store = room.swarm_store.write().await;
+        let Some(existing) = store.get_meta(&swarm_id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "ok": false, "error": "Swarm not found" })),
+            )
+                .into_response();
+        };
+        if user.role != crate::serve::oauth::Role::Admin && existing.root_caller != user.login {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "ok": false, "error": "Only swarm owner or Admin may cancel" })),
+            )
+                .into_response();
+        }
+        let sys_msg = store
+            .post_message(crate::serve::swarm_store::PostMessageParams {
+                swarm_id: &swarm_id,
+                sender_type: crate::serve::swarm_store::SwarmSenderType::System,
+                sender_name: "system",
+                recipient: "*",
+                kind: crate::serve::swarm_store::SwarmMessageKind::Final,
+                content: &format!("Swarm cancelled by {}", user.login),
+                artifact_ref: None,
+            })
+            .ok();
+        let meta = match store.update_status(
+            &swarm_id,
+            crate::serve::swarm_store::SwarmStatus::Cancelled,
+            0,
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "ok": false, "error": e })),
+                )
+                    .into_response();
+            }
+        };
+        (meta, sys_msg)
+    };
+    // Cancel active AI turn in the swarm's session if running.
+    room.cancel_session_task(&meta.session_id).await;
+    if let Some(msg) = sys_msg {
+        broadcast_to_room(
+            &room,
+            &SseMsg::SwarmMessage {
+                note_id: note_id.clone(),
+                message: msg,
+            },
+        );
+    }
+    broadcast_to_room(
+        &room,
+        &SseMsg::SwarmUpdated {
+            note_id,
+            swarm: meta.clone(),
+        },
+    );
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "swarm": meta })),
+    )
+        .into_response()
+}
+
+/// `GET /api/notes/{note}/swarms/{swarm_id}/messages?after_seq=N&limit=M` — Read messages.
+pub async fn swarm_messages_get_handler(
+    State(state): State<ServerState>,
+    Path((note_id, swarm_id)): Path<(String, String)>,
+    Query(query): Query<SwarmMessagesQuery>,
+    headers: axum::http::HeaderMap,
+    req_ext: Option<axum::extract::Extension<crate::serve::AuthenticatedUser>>,
+) -> impl IntoResponse {
+    let Some(user) = resolve_authenticated_user(&state, &headers, req_ext.as_ref()).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "error": "Unauthorized" })),
+        )
+            .into_response();
+    };
+    if !is_safe_note_id(&note_id)
+        || crate::serve::swarm_store::validate_swarm_id(&swarm_id).is_err()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Invalid note or swarm id" })),
+        )
+            .into_response();
+    }
+    if user.role == crate::serve::oauth::Role::Guest && !state.chat_db.is_note_public(&note_id) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "ok": false, "error": "Notebook is private" })),
+        )
+            .into_response();
+    }
+    let room = state.get_or_create_room(&note_id).await;
+    let mut store = room.swarm_store.write().await;
+    let Some(meta) = store.get_meta(&swarm_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": "Swarm not found" })),
+        )
+            .into_response();
+    };
+    let messages = store
+        .read_messages(&swarm_id, query.after_seq, query.limit)
+        .unwrap_or_default();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "swarm": meta, "messages": messages })),
+    )
+        .into_response()
+}
+
+/// `POST /api/notes/{note}/swarms/{swarm_id}/messages` — Post a board message (owner or Admin).
+pub async fn swarm_messages_post_handler(
+    State(state): State<ServerState>,
+    Path((note_id, swarm_id)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
+    req_ext: Option<axum::extract::Extension<crate::serve::AuthenticatedUser>>,
+    Json(body): Json<PostSwarmMessageReq>,
+) -> impl IntoResponse {
+    let Some(user) = resolve_authenticated_user(&state, &headers, req_ext.as_ref()).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "error": "Unauthorized" })),
+        )
+            .into_response();
+    };
+    if user.role == crate::serve::oauth::Role::Guest {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "ok": false, "error": "Guest access is read-only" })),
+        )
+            .into_response();
+    }
+    if !is_safe_note_id(&note_id)
+        || crate::serve::swarm_store::validate_swarm_id(&swarm_id).is_err()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Invalid note or swarm id" })),
+        )
+            .into_response();
+    }
+    let kind = match parse_swarm_message_kind(&body.kind) {
+        Ok(k) => k,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": e })),
+            )
+                .into_response();
+        }
+    };
+    if body.content.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Message content cannot be empty" })),
+        )
+            .into_response();
+    }
+    let room = state.get_or_create_room(&note_id).await;
+    let (meta, msg) = {
+        let mut store = room.swarm_store.write().await;
+        let Some(existing) = store.get_meta(&swarm_id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "ok": false, "error": "Swarm not found" })),
+            )
+                .into_response();
+        };
+        if user.role != crate::serve::oauth::Role::Admin && existing.root_caller != user.login {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "ok": false, "error": "Only swarm owner or Admin may post" })),
+            )
+                .into_response();
+        }
+        let msg = match store.post_message(crate::serve::swarm_store::PostMessageParams {
+            swarm_id: &swarm_id,
+            sender_type: crate::serve::swarm_store::SwarmSenderType::Human,
+            sender_name: &user.login,
+            recipient: &body.recipient,
+            kind,
+            content: &body.content,
+            artifact_ref: body.artifact_ref,
+        }) {
+            Ok(m) => m,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "ok": false, "error": e })),
+                )
+                    .into_response();
+            }
+        };
+        let meta = store.get_meta(&swarm_id).unwrap_or(existing);
+        (meta, msg)
+    };
+    broadcast_to_room(
+        &room,
+        &SseMsg::SwarmMessage {
+            note_id: note_id.clone(),
+            message: msg.clone(),
+        },
+    );
+    broadcast_to_room(
+        &room,
+        &SseMsg::SwarmUpdated {
+            note_id,
+            swarm: meta,
+        },
+    );
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "ok": true, "message": msg })),
+    )
+        .into_response()
+}
+
 pub async fn chat_handler(
     State(state): State<ServerState>,
     headers: axum::http::HeaderMap,
@@ -3103,6 +3583,71 @@ pub async fn chat_handler(
         }
     }
 
+    // Intercept whitelisted `/` slash commands (non-whitelisted `/` paths pass through untouched).
+    let (active_swarm_id, effective_content) = match parse_slash_command(&req.content) {
+        Some(SlashCommand::Invalid { usage }) => {
+            broadcast_to_room(
+                &room,
+                &SseMsg::System {
+                    content: usage,
+                    session_id: Some(session_id),
+                },
+            );
+            return Json(ApiResponse::success());
+        }
+        Some(SlashCommand::Swarm { goal }) => {
+            let swarm_cfg = state.config_snapshot().notes.swarm.clone();
+            let swarm_id = crate::serve::swarm_store::generate_swarm_id();
+            let (meta, brief_msg) = {
+                let mut store = room.swarm_store.write().await;
+                let meta = match store.create_swarm(crate::serve::swarm_store::CreateSwarmParams {
+                    id: swarm_id.clone(),
+                    note_id: &req.note_id,
+                    session_id: &session_id,
+                    root_caller: &nickname,
+                    goal: &goal,
+                    cfg: &swarm_cfg,
+                }) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        return Json(ApiResponse::err(e));
+                    }
+                };
+                let brief = store
+                    .post_message(crate::serve::swarm_store::PostMessageParams {
+                        swarm_id: &swarm_id,
+                        sender_type: crate::serve::swarm_store::SwarmSenderType::Human,
+                        sender_name: &nickname,
+                        recipient: "*",
+                        kind: crate::serve::swarm_store::SwarmMessageKind::Brief,
+                        content: &goal,
+                        artifact_ref: None,
+                    })
+                    .ok();
+                let updated = store.get_meta(&swarm_id).unwrap_or(meta);
+                (updated, brief)
+            };
+            if let Some(msg) = brief_msg {
+                broadcast_to_room(
+                    &room,
+                    &SseMsg::SwarmMessage {
+                        note_id: req.note_id.clone(),
+                        message: msg,
+                    },
+                );
+            }
+            broadcast_to_room(
+                &room,
+                &SseMsg::SwarmUpdated {
+                    note_id: req.note_id.clone(),
+                    swarm: meta,
+                },
+            );
+            (Some(swarm_id), goal)
+        }
+        None => (None, req.content.clone()),
+    };
+
     // Broadcast user message to the room
     let user_msg = SseMsg::ChatMessage {
         nickname: nickname.clone(),
@@ -3148,16 +3693,41 @@ pub async fn chat_handler(
     let state_clone = state.clone();
     let room_clone = Arc::clone(&room);
     let note_id = req.note_id.clone();
-    let content = req.content.clone();
+    let content = effective_content;
     let nick = nickname.clone();
     let cancel = new_token.clone();
     let sess_id = session_id.clone();
+    let swarm_id_for_task = active_swarm_id.clone();
+    let swarm_id_for_cancel = active_swarm_id.clone();
+    let note_id_for_cancel = note_id.clone();
     tokio::spawn(async move {
         tokio::select! {
             _ = cancel.cancelled() => {
-                // Silently exit — new message replaced this one
+                if let Some(ref sw_id) = swarm_id_for_cancel {
+                    let meta = {
+                        let mut store = room_clone.swarm_store.write().await;
+                        if store.get_meta(sw_id).is_some_and(|m| m.status.is_active()) {
+                            store.update_status(
+                                sw_id,
+                                crate::serve::swarm_store::SwarmStatus::Cancelled,
+                                0,
+                            ).ok()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(m) = meta {
+                        broadcast_to_room(
+                            &room_clone,
+                            &SseMsg::SwarmUpdated {
+                                note_id: note_id_for_cancel,
+                                swarm: m,
+                            },
+                        );
+                    }
+                }
             }
-            _ = handle_chat_message(content, state_clone, note_id, sess_id.clone(), nick) => {
+            _ = handle_chat_message(content, state_clone, note_id, sess_id.clone(), nick, swarm_id_for_task) => {
                 room_clone.finish_session_token(&sess_id, turn_gen).await;
                 dispatch_eligible_remote_agent_tasks(&room_clone).await;
             }
@@ -6585,6 +7155,7 @@ async fn handle_chat_message(
     note_id: String,
     session_id: String,
     nickname: String,
+    active_swarm_id: Option<String>,
 ) {
     let config = state.config_snapshot();
     // Use per-session effective model (session override > note override > global default)
@@ -6739,16 +7310,202 @@ async fn handle_chat_message(
         let delegate_sess = session_id.clone();
         let delegate_caller = caller_login.clone();
         let delegate_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let delegate_swarm_id = active_swarm_id.clone();
+        let delegate_note_id = note_id.clone();
         agent.delegate_agent_callback =
             Some(Arc::new(move |agent_name: String, prompt: String| {
                 let room = Arc::clone(&delegate_room);
                 let sess = delegate_sess.clone();
                 let caller = delegate_caller.clone();
                 let counter = Arc::clone(&delegate_counter);
+                let sw_id = delegate_swarm_id.clone();
+                let n_id = delegate_note_id.clone();
                 Box::pin(async move {
-                    execute_delegate_to_agent(room, sess, caller, agent_name, prompt, counter).await
+                    if let Some(ref sw) = sw_id {
+                        let (meta, msg) = {
+                            let mut store = room.swarm_store.write().await;
+                            let msg = store
+                                .post_message(crate::serve::swarm_store::PostMessageParams {
+                                    swarm_id: sw,
+                                    sender_type:
+                                        crate::serve::swarm_store::SwarmSenderType::CloudAi,
+                                    sender_name: "cloud_ai",
+                                    recipient: &agent_name,
+                                    kind: crate::serve::swarm_store::SwarmMessageKind::Handoff,
+                                    content: &prompt,
+                                    artifact_ref: None,
+                                })
+                                .ok();
+                            let meta = store.get_meta(sw);
+                            (meta, msg)
+                        };
+                        if let Some(m) = msg {
+                            broadcast_to_room(
+                                &room,
+                                &SseMsg::SwarmMessage {
+                                    note_id: n_id.clone(),
+                                    message: m,
+                                },
+                            );
+                        }
+                        if let Some(sm) = meta {
+                            broadcast_to_room(
+                                &room,
+                                &SseMsg::SwarmUpdated {
+                                    note_id: n_id.clone(),
+                                    swarm: sm,
+                                },
+                            );
+                        }
+                    }
+                    let res = execute_delegate_to_agent(
+                        Arc::clone(&room),
+                        sess,
+                        caller,
+                        agent_name.clone(),
+                        prompt,
+                        counter,
+                    )
+                    .await;
+                    if let Some(ref sw) = sw_id {
+                        let (kind, body) = match &res {
+                            Ok(txt) => (
+                                crate::serve::swarm_store::SwarmMessageKind::Update,
+                                txt.clone(),
+                            ),
+                            Err(err) => (
+                                crate::serve::swarm_store::SwarmMessageKind::Update,
+                                format!("Error: {}", err),
+                            ),
+                        };
+                        let (meta, msg) = {
+                            let mut store = room.swarm_store.write().await;
+                            let msg = store
+                                .post_message(crate::serve::swarm_store::PostMessageParams {
+                                    swarm_id: sw,
+                                    sender_type:
+                                        crate::serve::swarm_store::SwarmSenderType::RemoteAgent,
+                                    sender_name: &agent_name,
+                                    recipient: "cloud_ai",
+                                    kind,
+                                    content: &body,
+                                    artifact_ref: None,
+                                })
+                                .ok();
+                            let meta = store.get_meta(sw);
+                            (meta, msg)
+                        };
+                        if let Some(m) = msg {
+                            broadcast_to_room(
+                                &room,
+                                &SseMsg::SwarmMessage {
+                                    note_id: n_id.clone(),
+                                    message: m,
+                                },
+                            );
+                        }
+                        if let Some(sm) = meta {
+                            broadcast_to_room(
+                                &room,
+                                &SseMsg::SwarmUpdated {
+                                    note_id: n_id,
+                                    swarm: sm,
+                                },
+                            );
+                        }
+                    }
+                    res
                 })
             }));
+    }
+
+    // Swarm Phase 1: enable `swarm_post` / `swarm_read` when running inside an active Swarm turn.
+    if let Some(ref sw_id) = active_swarm_id {
+        agent.set_swarm_board_enabled(true);
+        let post_room = Arc::clone(&room);
+        let post_note = note_id.clone();
+        let default_sw_post = sw_id.clone();
+        agent.swarm_post_callback = Some(Arc::new(move |args: serde_json::Value| {
+            let room = Arc::clone(&post_room);
+            let n_id = post_note.clone();
+            let def_sw = default_sw_post.clone();
+            Box::pin(async move {
+                let target_sw = args
+                    .get("swarm_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&def_sw)
+                    .to_string();
+                let recipient = args
+                    .get("recipient")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("*");
+                let kind_raw = args
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("update");
+                let kind = parse_swarm_message_kind(kind_raw)?;
+                let content = args
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing 'content'".to_string())?;
+                let artifact_ref = args
+                    .get("artifact_ref")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let (meta, msg) = {
+                    let mut store = room.swarm_store.write().await;
+                    let msg = store.post_message(crate::serve::swarm_store::PostMessageParams {
+                        swarm_id: &target_sw,
+                        sender_type: crate::serve::swarm_store::SwarmSenderType::CloudAi,
+                        sender_name: "cloud_ai",
+                        recipient,
+                        kind,
+                        content,
+                        artifact_ref,
+                    })?;
+                    let meta = store.get_meta(&target_sw);
+                    (meta, msg)
+                };
+                broadcast_to_room(
+                    &room,
+                    &SseMsg::SwarmMessage {
+                        note_id: n_id.clone(),
+                        message: msg.clone(),
+                    },
+                );
+                if let Some(sm) = meta {
+                    broadcast_to_room(
+                        &room,
+                        &SseMsg::SwarmUpdated {
+                            note_id: n_id,
+                            swarm: sm,
+                        },
+                    );
+                }
+                serde_json::to_string(&msg).map_err(|e| e.to_string())
+            })
+        }));
+
+        let read_room = Arc::clone(&room);
+        let default_sw_read = sw_id.clone();
+        agent.swarm_read_callback = Some(Arc::new(move |args: serde_json::Value| {
+            let room = Arc::clone(&read_room);
+            let def_sw = default_sw_read.clone();
+            Box::pin(async move {
+                let target_sw = args
+                    .get("swarm_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&def_sw);
+                let after_seq = args.get("after_seq").and_then(|v| v.as_u64()).unwrap_or(0);
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+                let msgs = room
+                    .swarm_store
+                    .write()
+                    .await
+                    .read_messages(target_sw, after_seq, limit)?;
+                serde_json::to_string_pretty(&msgs).map_err(|e| e.to_string())
+            })
+        }));
     }
     agent.markdown_dir = Some(state.note_markdown_dir(&note_id));
     agent.chat_db = Some(state.chat_db.clone());
@@ -6808,6 +7565,12 @@ async fn handle_chat_message(
     if !agents_prompt.is_empty() {
         system_prompt.push_str(&agents_prompt);
     }
+    if let Some(ref sw_id) = active_swarm_id {
+        system_prompt.push_str(&format!(
+            "\n\n## Active Swarm (`{}`)\nYou are coordinating Swarm `{}`. Post concise structured updates/handoffs/final summaries to the board using `swarm_post` (kind: `brief | update | question | review | handoff | final`) and read prior messages with `swarm_read`.",
+            sw_id, sw_id
+        ));
+    }
     agent.set_system_prompt(&system_prompt);
 
     // Load recent chat history into agent context for this session (up to 20 records).
@@ -6827,6 +7590,64 @@ async fn handle_chat_message(
     let start_time = std::time::Instant::now();
     let stop_reason = agent.run(&user_msg).await;
     let duration_ms = start_time.elapsed().as_millis() as u64;
+
+    // Finalize active Swarm run with token usage and terminal status (unless already cancelled).
+    if let Some(ref sw_id) = active_swarm_id {
+        let turn_tokens = (agent.tokens_in() as u64).saturating_add(agent.tokens_out() as u64);
+        let final_status = match stop_reason {
+            crate::agent::StopReason::Error(_) => crate::serve::swarm_store::SwarmStatus::Failed,
+            crate::agent::StopReason::UserInterrupt => {
+                crate::serve::swarm_store::SwarmStatus::Cancelled
+            }
+            _ => crate::serve::swarm_store::SwarmStatus::Done,
+        };
+        let final_text = match &stop_reason {
+            crate::agent::StopReason::FinalAnswer(txt) => Some(txt.clone()),
+            crate::agent::StopReason::Error(err) => Some(format!("Swarm error: {}", err)),
+            _ => None,
+        };
+        let (meta, final_msg) = {
+            let mut store = room.swarm_store.write().await;
+            let already_inactive = store.get_meta(sw_id).is_some_and(|m| !m.status.is_active());
+            if already_inactive {
+                (None, None)
+            } else {
+                let msg = final_text.and_then(|txt| {
+                    store
+                        .post_message(crate::serve::swarm_store::PostMessageParams {
+                            swarm_id: sw_id,
+                            sender_type: crate::serve::swarm_store::SwarmSenderType::CloudAi,
+                            sender_name: "cloud_ai",
+                            recipient: "*",
+                            kind: crate::serve::swarm_store::SwarmMessageKind::Final,
+                            content: &txt,
+                            artifact_ref: None,
+                        })
+                        .ok()
+                });
+                let meta = store.update_status(sw_id, final_status, turn_tokens).ok();
+                (meta, msg)
+            }
+        };
+        if let Some(msg) = final_msg {
+            broadcast_to_room(
+                &room,
+                &SseMsg::SwarmMessage {
+                    note_id: note_id.clone(),
+                    message: msg,
+                },
+            );
+        }
+        if let Some(m) = meta {
+            broadcast_to_room(
+                &room,
+                &SseMsg::SwarmUpdated {
+                    note_id: note_id.clone(),
+                    swarm: m,
+                },
+            );
+        }
+    }
 
     // Clear streaming buffer — response is complete (or failed)
     room.clear_streaming_tokens(&session_id).await;
@@ -12508,6 +13329,34 @@ mod isolation_tests {
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains(r#""nickname":"workbox (TUI)""#));
         assert!(json.contains(r#""is_remote_agent":true"#));
+    }
+
+    #[test]
+    fn test_parse_slash_command_whitelist() {
+        use crate::serve::api::{parse_slash_command, SlashCommand};
+        assert_eq!(parse_slash_command("hello world"), None);
+        assert_eq!(parse_slash_command("/api/notes"), None);
+        assert_eq!(parse_slash_command("/etc/hosts"), None);
+        assert_eq!(parse_slash_command("/unknown foo"), None);
+        assert_eq!(
+            parse_slash_command("/swarmship foo"),
+            None,
+            "prefix match must require whitespace boundary"
+        );
+        assert_eq!(
+            parse_slash_command("/swarm refactor auth"),
+            Some(SlashCommand::Swarm {
+                goal: "refactor auth".to_string()
+            })
+        );
+        assert!(matches!(
+            parse_slash_command("/swarm"),
+            Some(SlashCommand::Invalid { .. })
+        ));
+        assert!(matches!(
+            parse_slash_command("  /swarm   "),
+            Some(SlashCommand::Invalid { .. })
+        ));
     }
 
     #[test]

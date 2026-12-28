@@ -50,21 +50,30 @@ pub async fn handle_mcp_post(
         None => None,
     };
 
-    let user_role = match session {
-        Some(s) => Some(s.role.clone()),
+    let auth_user = match session {
+        Some(s) => Some(crate::serve::oauth::AuthenticatedUser {
+            login: s.login,
+            role: s.role,
+        }),
         None => {
             // Check Authorization header for Bearer token or username:password
             let auth_header = headers.get("authorization").and_then(|v| v.to_str().ok());
             if let Some(token) = auth_header.and_then(|h| h.strip_prefix("Bearer ")) {
                 if let Some(tok_info) = state.oauth_tokens.get(token).await {
-                    Some(tok_info.role)
+                    Some(crate::serve::oauth::AuthenticatedUser {
+                        login: tok_info.login,
+                        role: tok_info.role,
+                    })
                 } else if let Some((u, p)) = token.split_once(':') {
                     let cfg_snap = state.config_snapshot();
-                    if let Some(ref local_cfg) = cfg_snap.notes.local.as_ref() {
-                        crate::serve::oauth::verify_local_credentials(u, p, local_cfg)
-                    } else {
-                        None
-                    }
+                    cfg_snap.notes.local.as_ref().and_then(|local_cfg| {
+                        crate::serve::oauth::verify_local_credentials(u, p, local_cfg).map(|role| {
+                            crate::serve::oauth::AuthenticatedUser {
+                                login: format!("local:{}", u),
+                                role,
+                            }
+                        })
+                    })
                 } else {
                     None
                 }
@@ -74,8 +83,8 @@ pub async fn handle_mcp_post(
         }
     };
 
-    let role = match user_role {
-        Some(r) => r,
+    let user = match auth_user {
+        Some(u) => u,
         None => {
             let proto = crate::serve::oauth::detect_proto(&headers);
             let host = headers
@@ -229,7 +238,7 @@ pub async fn handle_mcp_post(
             json_response(resp)
         }
         "tools/list" => {
-            let available_tools = tools::get_available_tools(role.clone());
+            let available_tools = tools::get_available_tools(user.role.clone());
             let resp = McpJsonRpcResponse::success(req.id, json!({ "tools": available_tools }));
             json_response(resp)
         }
@@ -238,7 +247,7 @@ pub async fn handle_mcp_post(
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let tool_args = params.get("arguments").cloned().unwrap_or(json!({}));
 
-            match tools::handle_tool_call(&state, tool_name, tool_args, role.clone()).await {
+            match tools::handle_tool_call(&state, tool_name, tool_args, &user).await {
                 Ok(res) => {
                     let resp = McpJsonRpcResponse::success(req.id, res);
                     json_response(resp)
@@ -256,7 +265,7 @@ pub async fn handle_mcp_post(
             }
         }
         "resources/list" => {
-            let res_list = resources::list_resources(&state, role.clone()).await;
+            let res_list = resources::list_resources(&state, user.role.clone()).await;
             let resp = McpJsonRpcResponse::success(req.id, json!({ "resources": res_list }));
             json_response(resp)
         }
@@ -264,7 +273,7 @@ pub async fn handle_mcp_post(
             let params = req.params.clone().unwrap_or(Value::Null);
             let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
 
-            match resources::read_resource(&state, uri, role.clone()).await {
+            match resources::read_resource(&state, uri, user.role.clone()).await {
                 Ok(res) => {
                     let resp = McpJsonRpcResponse::success(req.id, res);
                     json_response(resp)

@@ -324,6 +324,19 @@ globalThis.handleMessage = function handleMessage(msg) {
             break;
         case 'history':
             replayHistory(msg.messages);
+            if (typeof fetchSwarms === 'function') {
+                fetchSwarms(currentNoteId);
+            }
+            break;
+        case 'swarm_updated':
+            if (typeof handleSwarmUpdated === 'function') {
+                handleSwarmUpdated(msg);
+            }
+            break;
+        case 'swarm_message':
+            if (typeof handleSwarmMessage === 'function') {
+                handleSwarmMessage(msg);
+            }
             break;
         case 'users_update':
             updateOnlineCount(msg.count, msg.users);

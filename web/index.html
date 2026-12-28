@@ -673,6 +673,12 @@
                                  </ul>
                              </div>
                          </div>
+                         <div id="swarm-board-wrapper" class="online-users-wrapper hidden">
+                             <button id="btn-swarm-board" class="chat-action-btn online-users-btn" data-action="open-swarm-board" title="Swarm Message Board" aria-label="Swarm Message Board" aria-haspopup="dialog">
+                                 <span aria-hidden="true">🐝</span>
+                                 <span id="swarm-active-count">0</span>
+                             </button>
+                         </div>
                          <button id="btn-search" class="chat-action-btn" data-action="show-search-dialog" data-icon="search" title="Search chat history" aria-label="Search chat history"></button>
                          <button id="btn-archive" class="chat-action-btn" data-action="show-archive-dialog" data-icon="archive" title="Archive chat" aria-label="Archive chat"></button>
                     </div>
@@ -746,6 +752,26 @@
       });
     </script>
     
+    <!-- Swarm Message Board Modal (Observer mode) -->
+    <div id="swarm-modal" class="modal-overlay hidden">
+        <div class="modal modal-wide swarm-modal" role="dialog" aria-modal="true" aria-labelledby="swarm-modal-title">
+            <div class="swarm-modal-header">
+                <h2 id="swarm-modal-title">🐝 Swarm Board</h2>
+                <select id="swarm-modal-select" class="swarm-modal-select" aria-label="Select Swarm"></select>
+                <button type="button" class="btn-icon" data-action="hide-swarm-modal" data-icon="x" title="Close" aria-label="Close"></button>
+            </div>
+            <div class="swarm-filter-bar">
+                <div id="swarm-kind-filters" class="swarm-kind-filters"></div>
+                <select id="swarm-agent-filter" class="swarm-agent-filter" aria-label="Filter by agent"></select>
+            </div>
+            <div id="swarm-messages-list" class="swarm-messages-list"></div>
+            <div class="swarm-modal-footer">
+                <span id="swarm-modal-meta" class="swarm-modal-meta">Observer mode · Send prompts or replies in the main chat</span>
+                <button type="button" id="swarm-modal-stop-btn" class="btn-danger hidden" data-action="cancel-swarm">■ Stop Swarm</button>
+            </div>
+        </div>
+    </div>
+
     <!-- Generic prompt/confirm dialog -->
     <div id="generic-dialog-modal" class="modal-overlay hidden">
         <div class="modal" role="dialog" aria-modal="true" aria-labelledby="generic-dialog-title">
