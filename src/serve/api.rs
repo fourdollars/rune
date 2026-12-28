@@ -1395,6 +1395,8 @@ pub struct SessionReq {
 #[derive(Debug, Deserialize)]
 pub struct FileUpdateReq {
     pub content: String,
+    #[serde(default)]
+    pub expected_rev: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3286,6 +3288,94 @@ pub async fn swarms_create_handler(
     (
         StatusCode::CREATED,
         Json(serde_json::json!({ "ok": true, "swarm": meta })),
+    )
+        .into_response()
+}
+
+/// `POST /api/notes/{note}/swarms/{swarm_id}/export` — Export a Markdown report with Mermaid diagram.
+/// Allowed for `root_caller` or `Admin`.
+pub async fn swarm_export_handler(
+    State(state): State<ServerState>,
+    Path((note_id, swarm_id)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
+    req_ext: Option<axum::extract::Extension<crate::serve::AuthenticatedUser>>,
+) -> impl IntoResponse {
+    let Some(user) = resolve_authenticated_user(&state, &headers, req_ext.as_ref()).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "error": "Unauthorized" })),
+        )
+            .into_response();
+    };
+    if user.role == crate::serve::oauth::Role::Guest {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "ok": false, "error": "Guest access is read-only" })),
+        )
+            .into_response();
+    }
+    if !is_safe_note_id(&note_id)
+        || crate::serve::swarm_store::validate_swarm_id(&swarm_id).is_err()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Invalid note or swarm id" })),
+        )
+            .into_response();
+    }
+    let room = state.get_or_create_room(&note_id).await;
+    let (meta, tasks, messages) = {
+        let mut store = room.swarm_store.write().await;
+        let Some(meta) = store.get_meta(&swarm_id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "ok": false, "error": "Swarm not found" })),
+            )
+                .into_response();
+        };
+        if user.role != crate::serve::oauth::Role::Admin && meta.root_caller != user.login {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "ok": false, "error": "Only swarm owner or Admin may export" })),
+            )
+                .into_response();
+        }
+        let tasks = store.list_tasks(&swarm_id).unwrap_or_default();
+        let messages = store.read_messages(&swarm_id, 0, 500).unwrap_or_default();
+        (meta, tasks, messages)
+    };
+    let short_id: String = swarm_id.chars().take(6).collect();
+    let filename = format!("swarm-report-{}.md", short_id);
+    let report = crate::serve::swarm_store::render_swarm_markdown_report(&meta, &tasks, &messages);
+    let md_dir = state.note_markdown_dir(&note_id);
+    if let Err(e) = tokio::fs::create_dir_all(&md_dir).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(
+                serde_json::json!({ "ok": false, "error": format!("Failed to create dir: {}", e) }),
+            ),
+        )
+            .into_response();
+    }
+    if let Err(e) = atomic_write_file(&md_dir.join(&filename), &report).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": format!("Failed to write report: {}", e) })),
+        )
+            .into_response();
+    }
+    broadcast_to_room(
+        &room,
+        &SseMsg::FileContent {
+            note_id: note_id.clone(),
+            filename: filename.clone(),
+            content: report,
+        },
+    );
+    broadcast_file_list(&state, &note_id).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "filename": filename })),
     )
         .into_response()
 }
@@ -5279,6 +5369,7 @@ pub async fn file_get_handler(
                 "ok": true,
                 "note_id": note_id,
                 "filename": filename,
+                "rev": crate::markdown_store::compute_md_rev(&content),
                 "content": content
             })),
         ),
@@ -5459,25 +5550,67 @@ pub async fn file_update_handler(
     State(state): State<ServerState>,
     axum::extract::Path((note_id, filename)): axum::extract::Path<(String, String)>,
     Json(req): Json<FileUpdateReq>,
-) -> Json<ApiResponse> {
+) -> (StatusCode, Json<ApiResponse>) {
     if !is_safe_note_id(&note_id) {
-        return Json(ApiResponse::err("No note selected or invalid note id"));
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiResponse::err("No note selected or invalid note id")),
+        );
     }
     if filename.is_empty() || !is_valid_filename(&filename) {
-        return Json(ApiResponse::err("Invalid or missing filename"));
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiResponse::err("Invalid or missing filename")),
+        );
     }
 
     let md_dir = state.note_markdown_dir(&note_id);
     let file_path = md_dir.join(&filename);
     let existed = file_path.exists();
+    if let Some(exp) = req
+        .expected_rev
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match tokio::fs::read_to_string(&file_path).await {
+            Ok(current) => {
+                let cur_rev = crate::markdown_store::compute_md_rev(&current);
+                if cur_rev != exp {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(ApiResponse::err(format!(
+                            "Conflict: expected_rev '{}' does not match current rev '{}'",
+                            exp, cur_rev
+                        ))),
+                    );
+                }
+            }
+            Err(_) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(ApiResponse::err(format!(
+                        "Conflict: expected_rev '{}' provided but file does not exist",
+                        exp
+                    ))),
+                );
+            }
+        }
+    }
     if let Err(e) = tokio::fs::create_dir_all(&md_dir).await {
-        return Json(ApiResponse::err(format!(
-            "Failed to create note directory: {}",
-            e
-        )));
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::err(format!(
+                "Failed to create note directory: {}",
+                e
+            ))),
+        );
     }
     if let Err(e) = atomic_write_file(&file_path, &req.content).await {
-        return Json(ApiResponse::err(format!("Failed to write: {}", e)));
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::err(format!("Failed to write: {}", e))),
+        );
     }
 
     if !existed {
@@ -5491,7 +5624,7 @@ pub async fn file_update_handler(
         content: req.content,
     };
     broadcast_to_room(&room, &fc);
-    Json(ApiResponse::success())
+    (StatusCode::OK, Json(ApiResponse::success()))
 }
 
 pub async fn note_create_handler(
@@ -14047,19 +14180,21 @@ mod isolation_tests {
             Path(("pub-note".to_string(), "b.md".to_string())),
             axum::Json(crate::serve::api::FileUpdateReq {
                 content: "hello b".to_string(),
+                expected_rev: None,
             }),
         )
         .await;
-        assert!(res.0.ok);
+        assert!(res.1 .0.ok);
         let res = crate::serve::api::file_update_handler(
             State(state.clone()),
             Path(("pub-note".to_string(), "a.md".to_string())),
             axum::Json(crate::serve::api::FileUpdateReq {
                 content: "hello a".to_string(),
+                expected_rev: None,
             }),
         )
         .await;
-        assert!(res.0.ok);
+        assert!(res.1 .0.ok);
         let mut saw_file_list = false;
         while let Ok(msg) = rx.try_recv() {
             if msg.contains(r#""type":"file_list""#) {

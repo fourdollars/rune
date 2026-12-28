@@ -91,6 +91,9 @@ pub struct RemoteTaskInfo {
     pub origin: String,
     pub prompt: String,
     pub started_at: std::time::Instant,
+    pub swarm_id: Option<String>,
+    pub depth: usize,
+    pub call_chain: Vec<String>,
 }
 
 /// Queued remote task synced from the Rune Notes server.
@@ -4029,6 +4032,9 @@ mod tests {
             origin: "human".to_string(),
             prompt: "running".to_string(),
             started_at: std::time::Instant::now(),
+            swarm_id: None,
+            depth: 0,
+            call_chain: Vec::new(),
         });
 
         // Open edit, change description -> press Enter -> must show ConfirmAgentReload
@@ -4081,6 +4087,9 @@ mod tests {
             origin: "ai_delegate".to_string(),
             prompt: "ai delegated".to_string(),
             started_at: std::time::Instant::now(),
+            swarm_id: None,
+            depth: 0,
+            call_chain: Vec::new(),
         });
         app.remote_agent_state.queued_tasks = vec![
             QueuedTaskInfo {

@@ -181,6 +181,10 @@ impl ToolRegistry {
         self.swarm_board_enabled = enabled;
     }
 
+    pub fn is_swarm_board_enabled(&self) -> bool {
+        self.swarm_board_enabled
+    }
+
     /// Set allowed tools list.
     pub fn set_allowed_tools(&mut self, tools: Vec<String>) {
         self.policy_allowed_tools = tools;
@@ -815,7 +819,8 @@ stderr: {}",
                             "filename": { "type": "string", "description": "Bare .md filename only (e.g. 'notes.md'). No paths, no subdirectories, no other extensions. Omit to use the active file." },
                             "content": { "type": "string", "description": "Full new plain-text content (replaces entire file). Cannot be used together with 'search'/'replace'." },
                             "search": { "type": "string", "description": "Exact text to find in the current file (used with 'replace')." },
-                            "replace": { "type": "string", "description": "Replacement text for the first match of 'search'." }
+                            "replace": { "type": "string", "description": "Replacement text for the first match of 'search'." },
+                            "expected_rev": { "type": "string", "description": "Optional optimistic-lock revision token returned by read_markdown or write_markdown. Rejects the write if the file changed." }
                         },
                         "required": []
                     }

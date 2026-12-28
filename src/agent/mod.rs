@@ -1845,13 +1845,40 @@ impl Agent {
 
         match name {
             "read_markdown" => match store.read(&fname).await {
-                Ok(c) => Some(c),
+                Ok(c) => {
+                    if self.tools.is_swarm_board_enabled() {
+                        let rev = crate::markdown_store::compute_md_rev(&c);
+                        Some(format!("[rev: {}]\n{}", rev, c))
+                    } else {
+                        Some(c)
+                    }
+                }
                 Err(e) => Some(format_store_err(e)),
             },
             "write_markdown" => {
                 let new_content = args.get("content").and_then(|v| v.as_str());
                 let search = args.get("search").and_then(|v| v.as_str());
                 let replace = args.get("replace").and_then(|v| v.as_str());
+                let expected_rev = args
+                    .get("expected_rev")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                if let Some(exp) = expected_rev {
+                    match store.read(&fname).await {
+                        Ok(current) => {
+                            let cur_rev = crate::markdown_store::compute_md_rev(&current);
+                            if cur_rev != exp {
+                                return Some(format!(
+                                    "Conflict: expected_rev '{}' does not match current rev '{}' for '{}'. Re-read the file before writing.",
+                                    exp, cur_rev, fname
+                                ));
+                            }
+                        }
+                        Err(e) => return Some(format_store_err(e)),
+                    }
+                }
 
                 if let Some(full_content) = new_content {
                     if let Err(e) = store.write(&fname, full_content).await {
@@ -1863,7 +1890,8 @@ impl Agent {
                     if let Some(cb) = &self.file_content_callback {
                         cb(fname.clone(), full_content.to_string());
                     }
-                    Some(format!("{} updated (full replace)", fname))
+                    let rev = crate::markdown_store::compute_md_rev(full_content);
+                    Some(format!("{} updated (full replace) [rev: {}]", fname, rev))
                 } else if let (Some(search_str), Some(replace_str)) = (search, replace) {
                     match store.read(&fname).await {
                         Ok(current) => {
@@ -1878,10 +1906,12 @@ impl Agent {
                                 if let Some(cb) = &self.file_content_callback {
                                     cb(fname.clone(), updated.clone());
                                 }
+                                let rev = crate::markdown_store::compute_md_rev(&updated);
                                 Some(format!(
-                                    "{} updated: replaced '{}...'",
+                                    "{} updated: replaced '{}...' [rev: {}]",
                                     fname,
-                                    char_preview(search_str, 40)
+                                    char_preview(search_str, 40),
+                                    rev
                                 ))
                             } else {
                                 Some(format!("Error: search text not found in {}", fname))

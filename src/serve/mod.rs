@@ -963,6 +963,10 @@ pub async fn run(config: RuneConfig, opts: NotesOptions) {
             post(api::swarm_cancel_handler),
         )
         .route(
+            "/api/notes/{note}/swarms/{swarm_id}/export",
+            post(api::swarm_export_handler),
+        )
+        .route(
             "/api/notes/{note}/swarms/{swarm_id}/messages",
             get(api::swarm_messages_get_handler).post(api::swarm_messages_post_handler),
         )

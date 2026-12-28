@@ -201,6 +201,18 @@ pub fn get_available_tools(role: Role) -> Vec<McpToolInfo> {
     }
 
     tools.push(McpToolInfo {
+        name: "swarm_list".to_string(),
+        description: "List Swarm runs in a notebook (Guest: public notebooks only)".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "note_id": { "type": "string", "description": "Notebook ID" }
+            },
+            "required": ["note_id"]
+        }),
+    });
+
+    tools.push(McpToolInfo {
         name: "swarm_read".to_string(),
         description: "Read messages from a Swarm board inside a notebook (Guest: public notebooks only)".to_string(),
         input_schema: json!({
@@ -230,6 +242,36 @@ pub fn get_available_tools(role: Role) -> Vec<McpToolInfo> {
                     "artifact_ref": { "type": "string", "description": "Optional markdown artifact filename reference" }
                 },
                 "required": ["note_id", "swarm_id", "kind", "content"]
+            }),
+        });
+        tools.push(McpToolInfo {
+            name: "swarm_dispatch".to_string(),
+            description: "Dispatch an async Swarm task to an authorized online remote agent (owner or Admin)".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "note_id": { "type": "string", "description": "Notebook ID" },
+                    "swarm_id": { "type": "string", "description": "Active Swarm ID" },
+                    "agent_name": { "type": "string", "description": "Explicit online agent name" },
+                    "role": { "type": "string", "description": "Capability role tag (e.g. 'rust', 'reviewer')" },
+                    "prompt": { "type": "string", "description": "Self-contained task prompt" },
+                    "queue_if_busy": { "type": "boolean", "description": "Queue when agent is busy (default: false)" }
+                },
+                "required": ["note_id", "swarm_id", "prompt"]
+            }),
+        });
+        tools.push(McpToolInfo {
+            name: "swarm_await".to_string(),
+            description: "Wait concurrently for Swarm task_ids to complete (owner or Admin; partial success on timeout)".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "note_id": { "type": "string", "description": "Notebook ID" },
+                    "swarm_id": { "type": "string", "description": "Swarm ID" },
+                    "task_ids": { "type": "array", "items": { "type": "string" }, "description": "Task IDs returned by swarm_dispatch" },
+                    "timeout_secs": { "type": "integer", "description": "Per-task timeout in seconds (default: 120)" }
+                },
+                "required": ["note_id", "swarm_id", "task_ids"]
             }),
         });
     }
@@ -852,6 +894,26 @@ pub async fn handle_tool_call(
                 }]
             }))
         }
+        "swarm_list" => {
+            let note_id = args
+                .get("note_id")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing note_id")?;
+            if !crate::serve::api::is_safe_note_id(note_id) {
+                return Err("Invalid note id".to_string());
+            }
+            if role == Role::Guest && !state.chat_db.is_note_public(note_id) {
+                return Err("Forbidden: notebook is private".to_string());
+            }
+            let room = state.get_or_create_room(note_id).await;
+            let swarms = room.swarm_store.write().await.list_swarms();
+            Ok(json!({
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::to_string_pretty(&swarms).unwrap_or_default()
+                }]
+            }))
+        }
         "swarm_read" => {
             let note_id = args
                 .get("note_id")
@@ -970,6 +1032,133 @@ pub async fn handle_tool_call(
                 }]
             }))
         }
+        "swarm_dispatch" => {
+            if role == Role::Guest {
+                return Err("Guest access is read-only".to_string());
+            }
+            let note_id = args
+                .get("note_id")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing note_id")?;
+            let swarm_id = args
+                .get("swarm_id")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing swarm_id")?;
+            if !crate::serve::api::is_safe_note_id(note_id) {
+                return Err("Invalid note id".to_string());
+            }
+            validate_swarm_id(swarm_id)?;
+            let prompt = args
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing prompt")?
+                .to_string();
+            let room = state.get_or_create_room(note_id).await;
+            {
+                let mut store = room.swarm_store.write().await;
+                let existing = store
+                    .get_meta(swarm_id)
+                    .ok_or_else(|| format!("Swarm '{}' not found", swarm_id))?;
+                if role != Role::Admin && existing.root_caller != user.login {
+                    return Err(format!(
+                        "Forbidden: only swarm owner '{}' or Admin may dispatch via MCP",
+                        existing.root_caller
+                    ));
+                }
+            }
+            let rec = crate::serve::api::execute_swarm_dispatch(
+                &room,
+                crate::serve::api::SwarmDispatchParams {
+                    swarm_id: swarm_id.to_string(),
+                    note_id: note_id.to_string(),
+                    caller_login: user.login.clone(),
+                    agent_name: args
+                        .get("agent_name")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    role: args
+                        .get("role")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    prompt,
+                    queue_if_busy: args
+                        .get("queue_if_busy")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    parent_task_id: None,
+                    depth: 1,
+                    parent_call_chain: Vec::new(),
+                    require_peer_delegate: false,
+                },
+            )
+            .await?;
+            Ok(json!({
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::to_string_pretty(&rec).unwrap_or_default()
+                }]
+            }))
+        }
+        "swarm_await" => {
+            if role == Role::Guest {
+                return Err("Guest access is read-only".to_string());
+            }
+            let note_id = args
+                .get("note_id")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing note_id")?;
+            let swarm_id = args
+                .get("swarm_id")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing swarm_id")?;
+            if !crate::serve::api::is_safe_note_id(note_id) {
+                return Err("Invalid note id".to_string());
+            }
+            validate_swarm_id(swarm_id)?;
+            let task_ids: Vec<String> = args
+                .get("task_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if task_ids.is_empty() {
+                return Err("swarm_await requires non-empty 'task_ids'".to_string());
+            }
+            let timeout_secs = args
+                .get("timeout_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(crate::serve::api::DELEGATE_TIMEOUT.as_secs())
+                .clamp(1, 3600);
+            let room = state.get_or_create_room(note_id).await;
+            {
+                let mut store = room.swarm_store.write().await;
+                let existing = store
+                    .get_meta(swarm_id)
+                    .ok_or_else(|| format!("Swarm '{}' not found", swarm_id))?;
+                if role != Role::Admin && existing.root_caller != user.login {
+                    return Err(format!(
+                        "Forbidden: only swarm owner '{}' or Admin may await via MCP",
+                        existing.root_caller
+                    ));
+                }
+            }
+            let results = crate::serve::api::execute_swarm_await(
+                &room,
+                swarm_id,
+                &task_ids,
+                std::time::Duration::from_secs(timeout_secs),
+            )
+            .await;
+            Ok(json!({
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::to_string_pretty(&results).unwrap_or_default()
+                }]
+            }))
+        }
         _ => Err(format!("Unknown tool: {}", name)),
     }
 }
@@ -1050,6 +1239,7 @@ mod tests {
                 "list_note_files",
                 "read_note_file",
                 "search_notes",
+                "swarm_list",
                 "swarm_read"
             ]
         );
@@ -1065,8 +1255,11 @@ mod tests {
                 "patch_note_file",
                 "rename_note_file",
                 "delete_note_file",
+                "swarm_list",
                 "swarm_read",
-                "swarm_post"
+                "swarm_post",
+                "swarm_dispatch",
+                "swarm_await"
             ]
         );
         assert!(admin_names.contains(&"create_notebook"));
@@ -1074,8 +1267,11 @@ mod tests {
         assert!(admin_names.contains(&"delete_notebook"));
         assert!(admin_names.contains(&"set_note_visibility"));
         assert!(admin_names.contains(&"set_file_visibility"));
+        assert!(admin_names.contains(&"swarm_list"));
         assert!(admin_names.contains(&"swarm_read"));
         assert!(admin_names.contains(&"swarm_post"));
+        assert!(admin_names.contains(&"swarm_dispatch"));
+        assert!(admin_names.contains(&"swarm_await"));
     }
 
     #[tokio::test]

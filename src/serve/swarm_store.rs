@@ -689,6 +689,130 @@ impl NoteSwarmStore {
     }
 }
 
+fn sanitize_mermaid_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if cleaned.is_empty() {
+        "agent".to_string()
+    } else if cleaned.as_bytes()[0].is_ascii_digit() {
+        format!("n_{}", cleaned)
+    } else {
+        cleaned
+    }
+}
+
+fn sanitize_mermaid_label(raw: &str, max_chars: usize) -> String {
+    let single: String = raw
+        .chars()
+        .map(|c| match c {
+            '\r' | '\n' | ';' | ':' | '"' => ' ',
+            _ => c,
+        })
+        .collect();
+    let collapsed = single.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let mut s: String = collapsed
+            .chars()
+            .take(max_chars.saturating_sub(3))
+            .collect();
+        s.push_str("...");
+        s
+    }
+}
+
+/// Render a self-contained Markdown report with a Mermaid `sequenceDiagram` for a Swarm run.
+pub fn render_swarm_markdown_report(
+    meta: &SwarmMeta,
+    tasks: &[SwarmTaskRecord],
+    messages: &[SwarmMessage],
+) -> String {
+    let mut out = String::new();
+    let short_id: String = meta.id.chars().take(6).collect();
+    out.push_str(&format!("# Swarm Report #{}\n\n", short_id));
+    out.push_str("| Field | Value |\n|---|---|\n");
+    out.push_str(&format!("| Swarm ID | `{}` |\n", meta.id));
+    out.push_str(&format!("| Notebook | `{}` |\n", meta.note_id));
+    out.push_str(&format!("| Session | `{}` |\n", meta.session_id));
+    out.push_str(&format!("| Root Caller | `{}` |\n", meta.root_caller));
+    out.push_str(&format!("| Status | `{:?}` |\n", meta.status));
+    out.push_str(&format!(
+        "| Tokens | {} / {} |\n",
+        meta.tokens_used, meta.token_budget
+    ));
+    out.push_str(&format!(
+        "| Tasks | {} / {} |\n\n",
+        tasks.len(),
+        meta.max_tasks
+    ));
+    out.push_str(&format!("## Goal\n\n{}\n\n", meta.goal));
+
+    if !tasks.is_empty() {
+        out.push_str("## Tasks\n\n");
+        out.push_str("| Task ID | Agent | Depth | Call Chain | Status | Tokens | Artifact |\n");
+        out.push_str("|---|---|:---:|---|:---:|:---:|---|\n");
+        for t in tasks {
+            let chain = if t.call_chain.is_empty() {
+                t.agent_name.clone()
+            } else {
+                t.call_chain.join(" -> ")
+            };
+            let art = t
+                .artifact_ref
+                .as_deref()
+                .map(|a| format!("`{}`", a))
+                .unwrap_or_else(|| "-".to_string());
+            out.push_str(&format!(
+                "| `{}` | `{}` | {} | `{}` | `{:?}` | {} | {} |\n",
+                t.task_id,
+                t.agent_name,
+                t.depth,
+                chain,
+                t.status,
+                t.tokens_in.saturating_add(t.tokens_out),
+                art
+            ));
+        }
+        out.push('\n');
+    }
+
+    if !messages.is_empty() {
+        out.push_str("## Interaction Sequence\n\n```mermaid\nsequenceDiagram\n");
+        for m in messages {
+            let from_id = sanitize_mermaid_id(&m.sender_name);
+            let to_name = if m.recipient == "*" {
+                "all"
+            } else {
+                &m.recipient
+            };
+            let to_id = sanitize_mermaid_id(to_name);
+            let preview = sanitize_mermaid_label(&m.content, 48);
+            out.push_str(&format!(
+                "    {}->>{}: [{:?}] {}\n",
+                from_id, to_id, m.kind, preview
+            ));
+        }
+        out.push_str("```\n\n");
+
+        out.push_str("## Board Messages\n\n");
+        for m in messages {
+            out.push_str(&format!(
+                "### #{} `{}` -> `{}` (`{:?}`)\n\n{}\n",
+                m.seq, m.sender_name, m.recipient, m.kind, m.content
+            ));
+            if let Some(ref aref) = m.artifact_ref {
+                out.push_str(&format!("\n- Artifact: `{}`\n", aref));
+            }
+            out.push('\n');
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -934,5 +1058,55 @@ mod tests {
             tasks[1].artifact_ref.as_deref(),
             Some("swarm-sw-task-reviewer.md")
         );
+    }
+
+    #[test]
+    fn test_render_swarm_markdown_report_contains_mermaid_and_tables() {
+        let cfg = SwarmConfig::default();
+        let mut store = NoteSwarmStore::new(None);
+        let meta = store
+            .create_swarm(CreateSwarmParams {
+                id: "abcdef123456".into(),
+                note_id: "Rune",
+                session_id: "main",
+                root_caller: "alice",
+                goal: "Ship Phase 4",
+                cfg: &cfg,
+            })
+            .unwrap();
+        let task = store
+            .upsert_task(SwarmTaskRecord {
+                task_id: "t1".into(),
+                swarm_id: "abcdef123456".into(),
+                parent_task_id: None,
+                agent_name: "agent-a".into(),
+                caller: "alice".into(),
+                status: SwarmTaskStatus::Done,
+                summary: "ok".into(),
+                artifact_ref: Some("swarm-abcdef-agent-a.md".into()),
+                tokens_in: 100,
+                tokens_out: 50,
+                depth: 1,
+                call_chain: vec!["agent-a".into()],
+                created_at: now_unix_secs(),
+                finished_at: Some(now_unix_secs()),
+            })
+            .unwrap();
+        let msg = store
+            .post_message(PostMessageParams {
+                swarm_id: "abcdef123456",
+                sender_type: SwarmSenderType::CloudAi,
+                sender_name: "cloud_ai",
+                recipient: "agent-a",
+                kind: SwarmMessageKind::Handoff,
+                content: "Do work: now; please\nline2",
+                artifact_ref: Some("swarm-abcdef-agent-a.md".into()),
+            })
+            .unwrap();
+        let report = render_swarm_markdown_report(&meta, &[task], &[msg]);
+        assert!(report.contains("# Swarm Report #abcdef"));
+        assert!(report.contains("```mermaid\nsequenceDiagram"));
+        assert!(report.contains("cloud_ai->>agent_a: [Handoff] Do work now please line2"));
+        assert!(report.contains("swarm-abcdef-agent-a.md"));
     }
 }

@@ -164,10 +164,8 @@ struct WireTask {
     #[serde(default)]
     swarm_id: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
     depth: usize,
     #[serde(default)]
-    #[allow(dead_code)]
     call_chain: Vec<String>,
 }
 
@@ -721,7 +719,18 @@ async fn run_remote_task(
 ) {
     let started = Instant::now();
     let is_ai_delegate = task.origin == "ai_delegate";
-    let prefix = if is_ai_delegate {
+    let prefix = if let Some(ref sw_id) = task.swarm_id {
+        let short_sw: String = sw_id.chars().take(6).collect();
+        let chain = if task.call_chain.is_empty() {
+            agent_name.clone()
+        } else {
+            task.call_chain.join(" -> ")
+        };
+        format!(
+            "[swarm #{} d{}] {} ({}) -> !{}: {}",
+            short_sw, task.depth, task.caller, chain, agent_name, task.prompt
+        )
+    } else if is_ai_delegate {
         format!(
             "[remote:ai] {}'s AI → !{}: {}",
             task.caller, agent_name, task.prompt
@@ -739,6 +748,9 @@ async fn run_remote_task(
         origin: task.origin.clone(),
         prompt: task.prompt.clone(),
         started_at: started,
+        swarm_id: task.swarm_id.clone(),
+        depth: task.depth,
+        call_chain: task.call_chain.clone(),
     }));
     let _ = msg_tx.send(AppMsg::RemoteAgentNotice(prefix));
 

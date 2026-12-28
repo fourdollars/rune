@@ -90,6 +90,7 @@ const actions = {
     'hide-swarm-modal': () => hideSwarmModal(),
     'switch-swarm-tab': element => switchSwarmTab(element.dataset.tab),
     'cancel-swarm': element => cancelSwarm(element.dataset.swarmId),
+    'export-swarm': element => exportSwarm(element.dataset.swarmId),
     'cancel-swarm-task': element => cancelSwarmTask(element.dataset.swarmId, element.dataset.taskId),
     'filter-swarm-kind': element => filterSwarmKind(element.dataset.kind),
     'open-swarm-artifact': element => openSwarmArtifact(element.dataset.filename),

@@ -48,6 +48,17 @@ pub struct MarkdownSearchHit {
     pub snippet: String,
 }
 
+/// Compute a short deterministic revision token (first 12 hex chars of SHA-256) for markdown content.
+pub fn compute_md_rev(content: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(content.as_bytes());
+    let mut out = String::with_capacity(12);
+    for b in &digest[..6] {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
+}
+
 /// Validate a bare markdown filename (no path separators or traversal).
 pub fn validate_md_filename(name: &str) -> Result<(), StoreError> {
     if name.is_empty() {
@@ -106,6 +117,16 @@ pub trait MarkdownStore: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_compute_md_rev_deterministic_and_sensitive() {
+        let r1 = compute_md_rev("hello world");
+        let r2 = compute_md_rev("hello world");
+        let r3 = compute_md_rev("hello world!");
+        assert_eq!(r1.len(), 12);
+        assert_eq!(r1, r2);
+        assert_ne!(r1, r3);
+    }
 
     #[test]
     fn test_validate_md_filename() {

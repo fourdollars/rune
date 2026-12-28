@@ -336,11 +336,16 @@ function renderSwarmMessages() {
 
 function renderSwarmFooter() {
     const stopBtn = document.getElementById('swarm-modal-stop-btn');
+    const exportBtn = document.getElementById('swarm-modal-export-btn');
     const sw = (Array.isArray(swarms) ? swarms : []).find(s => s.id === activeSwarmId);
+    const controllable = Boolean(sw && canControlSwarm(sw));
     if (stopBtn) {
-        const show = Boolean(sw && sw.status === 'running' && canControlSwarm(sw));
-        stopBtn.classList.toggle('hidden', !show);
+        stopBtn.classList.toggle('hidden', !(controllable && sw.status === 'running'));
         stopBtn.dataset.swarmId = sw ? sw.id : '';
+    }
+    if (exportBtn) {
+        exportBtn.classList.toggle('hidden', !controllable);
+        exportBtn.dataset.swarmId = sw ? sw.id : '';
     }
     const metaEl = document.getElementById('swarm-modal-meta');
     if (metaEl) {
@@ -537,6 +542,25 @@ globalThis.cancelSwarm = async function cancelSwarm(swarmId) {
         }
     } catch (e) {
         console.warn('Failed to cancel swarm:', e);
+    }
+};
+
+globalThis.exportSwarm = async function exportSwarm(swarmId) {
+    if (!currentNoteId || !swarmId) return;
+    try {
+        const res = await api(
+            `notes/${encodeURIComponent(currentNoteId)}/swarms/${encodeURIComponent(swarmId)}/export`,
+            {},
+            'POST'
+        );
+        if (res && res.ok && res.filename) {
+            hideSwarmModal();
+            if (typeof switchFile === 'function') {
+                switchFile(res.filename);
+            }
+        }
+    } catch (e) {
+        console.warn('Failed to export swarm report:', e);
     }
 };
 
