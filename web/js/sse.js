@@ -73,7 +73,7 @@ globalThis.connect = function connect(noteId) {
         'status', 'tool_status', 'system', 'users_update', 'agents_update', 'error',
         'model_changed', 'thinking_changed', 'approval_request', 'archive_done',
         'search_results', 'dir_browse_result', 'auth_error', 'session_list',
-        'cron_job_status'
+        'cron_job_status', 'swarm_updated', 'swarm_message'
     ];
 
     eventTypes.forEach(type => {

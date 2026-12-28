@@ -435,6 +435,9 @@ globalThis.switchSession = async function switchSession(sessionId) {
     if (data.history && data.history.length) {
         replayHistory(data.history);
     }
+    if (typeof fetchSwarms === 'function') {
+        fetchSwarms(currentNoteId);
+    }
     updateCurrentSessionStatus();
     updateSessionButton();
     const sessionModal = document.getElementById('session-modal');

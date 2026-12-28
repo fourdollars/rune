@@ -295,10 +295,12 @@ globalThis.handleMessage = function handleMessage(msg) {
             currentNoteId = msg.note_id;
             updateChatInputState();
             document.getElementById('chat-messages').innerHTML = '';
+            if (typeof resetSwarmStateForNote === 'function') resetSwarmStateForNote();
             renderNoteList();
             updateDocTitle(currentFilename);
             const overlay2 = document.getElementById('context-overlay');
             if (overlay2) overlay2.classList.add('hidden');
+            if (typeof fetchSwarms === 'function') fetchSwarms(currentNoteId);
             break;
         case 'dir_browse_result':
             renderDirBrowser(msg.path, msg.parent, msg.entries || []);

@@ -77,17 +77,29 @@ globalThis.fetchSwarms = async function fetchSwarms(noteId = currentNoteId) {
     }
 };
 
+globalThis.resetSwarmStateForNote = function resetSwarmStateForNote() {
+    swarms = [];
+    activeSwarmId = null;
+    swarmMessagesById.clear();
+    swarmLastSeqById.clear();
+    swarmTasksById.clear();
+    updateSwarmHeaderButton();
+};
+
 globalThis.upsertSwarmChatCard = function upsertSwarmChatCard(swarm) {
-    if (!swarm || !swarm.id || !chatMessages) return;
+    const container = (typeof chatMessages !== 'undefined' && chatMessages)
+        ? chatMessages
+        : document.getElementById('chat-messages');
+    if (!swarm || !swarm.id || !container) return;
     if (swarm.session_id && swarm.session_id !== currentSessionId) return;
 
-    let card = chatMessages.querySelector(`.swarm-chat-card[data-swarm-id="${CSS.escape(swarm.id)}"]`);
+    let card = container.querySelector(`.swarm-chat-card[data-swarm-id="${CSS.escape(swarm.id)}"]`);
     if (!card) {
         card = document.createElement('div');
         card.className = 'swarm-chat-card';
         card.dataset.swarmId = swarm.id;
-        chatMessages.appendChild(card);
-        chatMessages.scrollTop = chatMessages.scrollHeight;
+        container.appendChild(card);
+        container.scrollTop = container.scrollHeight;
     }
 
     card.dataset.status = swarm.status || 'running';

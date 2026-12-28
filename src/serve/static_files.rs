@@ -980,4 +980,26 @@ mod tests {
             "light-mode .log-detail-error must use dark red text on light red background"
         );
     }
+
+    #[test]
+    fn test_swarm_sse_events_and_assets_wired() {
+        let sse = get("js/sse.js").unwrap();
+        assert!(
+            sse.contains("'swarm_updated'"),
+            "sse.js must listen for swarm_updated events"
+        );
+        assert!(
+            sse.contains("'swarm_message'"),
+            "sse.js must listen for swarm_message events"
+        );
+        let events = get("js/sse-events.js").unwrap();
+        assert!(events.contains("case 'swarm_updated':"));
+        assert!(events.contains("case 'swarm_message':"));
+        assert!(events.contains("fetchSwarms(currentNoteId)"));
+        let chat = get("js/chat.js").unwrap();
+        assert!(chat.contains("fetchSwarms(currentNoteId)"));
+        let swarm = get("js/swarm.js").unwrap();
+        assert!(swarm.contains("resetSwarmStateForNote"));
+        assert!(swarm.contains("showSwarmModal"));
+    }
 }
