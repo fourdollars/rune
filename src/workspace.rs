@@ -48,6 +48,9 @@ pub struct RemoteAgentConfig {
     /// Optional capability role tags used for Swarm `role`-based routing (e.g. `["rust", "test"]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roles: Vec<String>,
+    /// Opt-in: allow other Swarm remote agents to delegate tasks to this agent (default: false).
+    #[serde(default)]
+    pub allow_peer_delegate: bool,
 }
 
 /// Normalize comma-separated or list role tags: trimmed, lowercased, `[a-z0-9._-]`, deduplicated (max 8).
@@ -1011,5 +1014,9 @@ description = "Prod log viewer"
             normalize_remote_agent_roles(&[" Rust, test ".into(), "rust".into(), "bad/tag".into()]),
             vec!["rust", "test"]
         );
+        assert!(!legacy.allow_peer_delegate);
+        let peer: RemoteAgentConfig =
+            toml::from_str("enabled = true\nname = \"rev\"\nallow_peer_delegate = true\n").unwrap();
+        assert!(peer.allow_peer_delegate);
     }
 }

@@ -104,6 +104,8 @@ pub struct SwarmTaskRecord {
     pub tokens_out: u64,
     #[serde(default = "default_task_depth")]
     pub depth: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub call_chain: Vec<String>,
     pub created_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
@@ -890,6 +892,7 @@ mod tests {
                     tokens_in: 0,
                     tokens_out: 0,
                     depth: 1,
+                    call_chain: vec!["backend".into()],
                     created_at: now_unix_secs(),
                     finished_at: None,
                 })
@@ -907,6 +910,7 @@ mod tests {
                     tokens_in: 120,
                     tokens_out: 80,
                     depth: 2,
+                    call_chain: vec!["backend".into(), "reviewer".into()],
                     created_at: now_unix_secs(),
                     finished_at: None,
                 })

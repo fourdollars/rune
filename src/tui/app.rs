@@ -2401,11 +2401,11 @@ impl App {
             }
             let description = validate_remote_agent_description(Some(&wm.agent_description))?;
             let task_timeout_secs = parse_remote_agent_task_timeout(&wm.agent_task_timeout)?;
-            let existing_roles = self
+            let (existing_roles, existing_peer) = self
                 .workspace
                 .as_ref()
                 .and_then(|w| w.config.remote_agent.as_ref())
-                .map(|a| a.roles.clone())
+                .map(|a| (a.roles.clone(), a.allow_peer_delegate))
                 .unwrap_or_default();
             return Ok(Some(RemoteAgentConfig {
                 enabled: false,
@@ -2415,16 +2415,17 @@ impl App {
                 description,
                 task_timeout_secs,
                 roles: existing_roles,
+                allow_peer_delegate: existing_peer,
             }));
         }
         let name = validate_remote_agent_name(&wm.agent_name)?;
         let description = validate_remote_agent_description(Some(&wm.agent_description))?;
         let task_timeout_secs = parse_remote_agent_task_timeout(&wm.agent_task_timeout)?;
-        let existing_roles = self
+        let (existing_roles, existing_peer) = self
             .workspace
             .as_ref()
             .and_then(|w| w.config.remote_agent.as_ref())
-            .map(|a| a.roles.clone())
+            .map(|a| (a.roles.clone(), a.allow_peer_delegate))
             .unwrap_or_default();
         Ok(Some(RemoteAgentConfig {
             enabled: true,
@@ -2434,6 +2435,7 @@ impl App {
             description,
             task_timeout_secs,
             roles: existing_roles,
+            allow_peer_delegate: existing_peer,
         }))
     }
 
@@ -3921,6 +3923,7 @@ mod tests {
                 description: Some("Prod log reader".to_string()),
                 task_timeout_secs: Some(0),
                 roles: Vec::new(),
+                allow_peer_delegate: false,
             }),
         };
         save_project_workspace(tmp.path(), &cfg).unwrap();
@@ -4009,6 +4012,7 @@ mod tests {
                 description: None,
                 task_timeout_secs: None,
                 roles: Vec::new(),
+                allow_peer_delegate: false,
             }),
         };
         let pf = save_project_workspace(tmp.path(), &cfg).unwrap();
@@ -4155,6 +4159,7 @@ mod tests {
                 description: None,
                 task_timeout_secs: None,
                 roles: Vec::new(),
+                allow_peer_delegate: false,
             }),
         };
         let pf = save_project_workspace(tmp.path(), &cfg).unwrap();

@@ -946,6 +946,10 @@ pub async fn run(config: RuneConfig, opts: NotesOptions) {
             post(api::remote_agent_events_handler),
         )
         .route(
+            "/api/notes/{note}/agents/{agent_id}/peer-delegate",
+            post(api::remote_agent_peer_delegate_handler),
+        )
+        .route(
             "/api/notes/{note}/agents/{name}/queue/{task_id}",
             axum::routing::delete(api::remote_agent_queue_cancel_handler),
         )

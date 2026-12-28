@@ -161,6 +161,14 @@ struct WireTask {
     caller: String,
     origin: String,
     prompt: String,
+    #[serde(default)]
+    swarm_id: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    depth: usize,
+    #[serde(default)]
+    #[allow(dead_code)]
+    call_chain: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -224,6 +232,9 @@ fn build_agent_stream_url(key: &ActiveKey, ws_name: &str) -> String {
     if !roles.is_empty() {
         url.push_str("&roles=");
         url.push_str(&pct_encode(&roles.join(",")));
+    }
+    if key.agent.allow_peer_delegate {
+        url.push_str("&allow_peer_delegate=true");
     }
     url
 }
@@ -738,6 +749,50 @@ async fn run_remote_task(
     if let Ok(store) = RuneNotesStore::new(&server_url, &notebook, auth.clone()) {
         agent.set_markdown_workspace(Arc::new(store));
     }
+    // Enable bounded peer delegation ONLY inside Swarm tasks (server enforces all guardrails).
+    if task.swarm_id.is_some() {
+        let peer_url = events_url
+            .strip_suffix("/events")
+            .map(|base| format!("{}/peer-delegate", base))
+            .unwrap_or_else(|| format!("{}/peer-delegate", events_url));
+        let http_p = http.clone();
+        let auth_p = auth.clone();
+        let parent_tid = task.task_id.clone();
+        agent.set_delegate_to_agent_enabled(true);
+        agent.delegate_agent_callback =
+            Some(Arc::new(move |target_agent: String, prompt: String| {
+                let http_c = http_p.clone();
+                let auth_c = auth_p.clone();
+                let url_c = peer_url.clone();
+                let parent_c = parent_tid.clone();
+                Box::pin(async move {
+                    let req = apply_auth(
+                        http_c.post(&url_c).json(&serde_json::json!({
+                            "parent_task_id": parent_c,
+                            "target_agent": target_agent,
+                            "prompt": prompt,
+                        })),
+                        &auth_c,
+                    );
+                    let resp = req.send().await.map_err(|e| e.to_string())?;
+                    let status = resp.status();
+                    let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+                    if !status.is_success() || !body["ok"].as_bool().unwrap_or(false) {
+                        return Err(body["error"]
+                            .as_str()
+                            .unwrap_or("Peer delegation failed")
+                            .to_string());
+                    }
+                    let summary = body["task"]["summary"].as_str().unwrap_or("");
+                    let art = body["task"]["artifact_ref"].as_str();
+                    if let Some(a) = art {
+                        Ok(format!("{} (artifact: {})", summary, a))
+                    } else {
+                        Ok(summary.to_string())
+                    }
+                })
+            }));
+    }
     agent.approval_decision_callback = None;
     agent.approval_callback = None;
 
@@ -1092,6 +1147,7 @@ mod tests {
                 description: None,
                 task_timeout_secs: secs,
                 roles: Vec::new(),
+                allow_peer_delegate: false,
             },
         };
 
