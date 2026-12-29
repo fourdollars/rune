@@ -1633,3 +1633,16 @@ access_denied_message = "Custom rejection for {user_id}"
     assert_eq!(bot.timezone, "+08:00");
     assert_eq!(bot.access_denied_message, "Custom rejection for {user_id}");
 }
+
+#[test]
+fn test_resolve_policy_config_path_explicit_existing_file() {
+    let dir = std::env::temp_dir().join(format!("rune-resolve-policy-{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    let explicit = dir.join("custom.toml");
+    fs::write(&explicit, "model = \"gpt-4\"\n").unwrap();
+
+    let resolved = crate::config::resolve_policy_config_path(Some(&explicit));
+    assert_eq!(resolved, explicit);
+
+    let _ = fs::remove_dir_all(&dir);
+}

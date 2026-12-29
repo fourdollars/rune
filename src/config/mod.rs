@@ -13,7 +13,7 @@ pub use loader::{
 };
 pub use persist::{
     persist_command, persist_domain, persist_path_ro, persist_path_rw, persist_policy_array,
-    persist_policy_array_at,
+    persist_policy_array_at, resolve_policy_config_path,
 };
 pub use types::{
     AgentProfile, GitHubOAuthConfig, LineNotesConfig, LocalConfig, LoopConfig, NotesConfig,

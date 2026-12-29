@@ -462,12 +462,12 @@ when they ask about notes, plans, or markdown documents in the notebook, use `*_
 
 async fn run_tui(args: TuiCliArgs) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(|e| format!("failed to get cwd: {}", e))?;
-    let cfg_path = args
+    let explicit_cfg_path = args
         .config_path
-        .or_else(|| std::env::var("RUNE_CONFIG").ok().map(PathBuf::from))
-        .unwrap_or_else(|| config::data_dir().join("rune.toml"));
-    let cfg = config::load_without_clap_path(Some(cfg_path.as_path()))
+        .or_else(|| std::env::var("RUNE_CONFIG").ok().map(PathBuf::from));
+    let cfg = config::load_without_clap_path(explicit_cfg_path.as_deref())
         .unwrap_or_else(|_| config::RuneConfig::default());
+    let policy_config_path = config::resolve_policy_config_path(explicit_cfg_path.as_deref());
 
     let active_model = cfg.model.clone();
     let thinking_level = cfg.thinking.clone().unwrap_or_else(|| "off".to_string());
@@ -483,6 +483,7 @@ async fn run_tui(args: TuiCliArgs) -> Result<(), String> {
     let provider = init_provider(&cfg);
     let base_cfg = cfg.clone();
     let mut agent = Agent::new(cfg, provider, true, None);
+    agent.config_path = Some(policy_config_path);
     let skills: Vec<String> = Vec::new();
 
     let msg_tx_tokens = msg_tx.clone();

@@ -77,6 +77,25 @@ impl ToolOutput {
     }
 }
 
+/// Ephemeral per-call policy allowances granted by user approval in `confirm` mode.
+/// Never persisted and never populated in `allowlist` or `unrestricted` modes.
+#[derive(Debug, Default, Clone)]
+pub struct OneShotPolicy {
+    pub commands: Vec<String>,
+    pub domains: Vec<String>,
+    pub paths_rw: Vec<String>,
+    pub files_ro: Vec<String>,
+    pub files_rw: Vec<String>,
+}
+
+impl OneShotPolicy {
+    pub fn is_domain_allowed(&self, domain: &str) -> bool {
+        self.domains
+            .iter()
+            .any(|d| d == domain || d == "*" || (d.starts_with("*.") && domain.ends_with(&d[1..])))
+    }
+}
+
 /// Tool registry — all tools execute through the sandbox.
 pub struct ToolRegistry {
     serve_mode: bool,
@@ -301,7 +320,13 @@ impl ToolRegistry {
     }
 
     /// Create a sandbox executor with the registry's config.
+    #[cfg(test)]
     fn sandbox(&self, timeout_secs: u64) -> SandboxExecutor {
+        self.sandbox_with_grant(timeout_secs, &OneShotPolicy::default())
+    }
+
+    /// Create a sandbox executor with optional one-shot confirm-mode grants.
+    fn sandbox_with_grant(&self, timeout_secs: u64, grant: &OneShotPolicy) -> SandboxExecutor {
         // Unrestricted mode: minimal sandbox (timeout only, no filesystem/network restrictions)
         if self.policy_mode == "unrestricted" {
             let config = SandboxConfig {
@@ -377,6 +402,22 @@ impl ToolRegistry {
                 rw_paths.push(pb);
             }
         }
+        for p in &grant.paths_rw {
+            if self.is_path_denied(p) {
+                continue;
+            }
+            let raw = PathBuf::from(p);
+            let target = if raw.exists() {
+                std::fs::canonicalize(&raw).unwrap_or(raw)
+            } else if let Some(parent) = raw.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf())
+            } else {
+                raw
+            };
+            if !rw_paths.contains(&target) {
+                rw_paths.push(target);
+            }
+        }
         if let Some(ref h) = self.policy_mount_home {
             let pb = std::fs::canonicalize(h).unwrap_or_else(|_| PathBuf::from(h));
             if !rw_paths.contains(&pb) {
@@ -394,7 +435,14 @@ impl ToolRegistry {
         rw_paths.push(PathBuf::from("/dev/urandom"));
         // Add individual allowed files and their parent directories for traversal
         let mut traverse_paths: Vec<PathBuf> = vec![PathBuf::from("/dev")];
-        for f in &self.policy_allowed_files_rw {
+        for f in self
+            .policy_allowed_files_rw
+            .iter()
+            .chain(grant.files_rw.iter())
+        {
+            if self.is_path_denied(f) {
+                continue;
+            }
             let pb = PathBuf::from(f);
             rw_paths.push(pb.clone());
             // Parent needs traverse-only access for Landlock lookup
@@ -408,7 +456,14 @@ impl ToolRegistry {
                 }
             }
         }
-        for f in &self.policy_allowed_files_ro {
+        for f in self
+            .policy_allowed_files_ro
+            .iter()
+            .chain(grant.files_ro.iter())
+        {
+            if self.is_path_denied(f) {
+                continue;
+            }
             let pb = PathBuf::from(f);
             if !read_only.contains(&pb) {
                 read_only.push(pb.clone());
@@ -433,12 +488,19 @@ impl ToolRegistry {
             }
         }
 
+        let mut allowed_domains = self.allowed_domains.clone();
+        for d in &grant.domains {
+            if !allowed_domains.iter().any(|existing| existing == d) {
+                allowed_domains.push(d.clone());
+            }
+        }
+
         let config = SandboxConfig {
             timeout_secs,
             read_write_paths: rw_paths,
             read_only_paths: read_only,
             traverse_paths,
-            allowed_domains: self.allowed_domains.clone(),
+            allowed_domains,
             allowed_syscalls: self.policy_allowed_syscalls.clone(),
             tmp_size_mb: self.tmp_size_mb,
             session_tmp_dir,
@@ -450,7 +512,13 @@ impl ToolRegistry {
     }
 
     /// Run a command in sandbox and return ToolOutput.
-    async fn sandboxed_cmd(&self, cmd: &str, timeout_secs: u64, cwd: Option<&str>) -> ToolOutput {
+    async fn sandboxed_cmd(
+        &self,
+        cmd: &str,
+        timeout_secs: u64,
+        cwd: Option<&str>,
+        grant: &OneShotPolicy,
+    ) -> ToolOutput {
         let effective_cwd = cwd
             .map(|s| s.to_string())
             .or_else(|| {
@@ -482,7 +550,7 @@ impl ToolRegistry {
                 }
                 None
             });
-        let executor = self.sandbox(timeout_secs);
+        let executor = self.sandbox_with_grant(timeout_secs, grant);
 
         // Build a PATH that includes directories from allowed_paths_ro where allowed
         // commands may reside. The sandbox chains multiple wrappers (systemd-run,
@@ -556,16 +624,27 @@ stderr: {}",
 
     /// Dispatch a tool call by name.
     pub async fn execute(&self, name: &str, args: serde_json::Value) -> ToolOutput {
+        self.execute_with_grant(name, args, &OneShotPolicy::default())
+            .await
+    }
+
+    /// Dispatch a tool call with ephemeral one-shot confirm-mode allowances.
+    pub async fn execute_with_grant(
+        &self,
+        name: &str,
+        args: serde_json::Value,
+        grant: &OneShotPolicy,
+    ) -> ToolOutput {
         info!(tool = name, "executing tool");
         if !self.is_tool_allowed(name) {
             return ToolOutput::err(format!("BLOCKED: tool '{}' is not in allowed_tools", name));
         }
         match name {
-            "read_file" => self.read_file(args).await,
-            "write_file" => self.write_file(args).await,
-            "list_dir" => self.list_dir(args).await,
-            "execute_cmd" => self.execute_cmd(args).await,
-            "fetch_url" => self.fetch_url(args).await,
+            "read_file" => self.read_file(args, grant).await,
+            "write_file" => self.write_file(args, grant).await,
+            "list_dir" => self.list_dir(args, grant).await,
+            "execute_cmd" => self.execute_cmd(args, grant).await,
+            "fetch_url" => self.fetch_url(args, grant).await,
             other => ToolOutput::err(format!("unknown tool: {}", other)),
         }
     }
@@ -862,7 +941,7 @@ stderr: {}",
 
     // ── All tools go through sandbox ─────────────────────────────────
 
-    async fn read_file(&self, args: serde_json::Value) -> ToolOutput {
+    async fn read_file(&self, args: serde_json::Value, grant: &OneShotPolicy) -> ToolOutput {
         let path = match args
             .get("path")
             .or_else(|| args.get("filename"))
@@ -887,7 +966,7 @@ stderr: {}",
             MAX_FILE_SIZE,
             path.replace('\'', "'\\''")
         );
-        let result = self.sandboxed_cmd(&cmd, 10, None).await;
+        let result = self.sandboxed_cmd(&cmd, 10, None, grant).await;
         if result.is_error {
             return result;
         }
@@ -898,7 +977,7 @@ stderr: {}",
         }
     }
 
-    async fn write_file(&self, args: serde_json::Value) -> ToolOutput {
+    async fn write_file(&self, args: serde_json::Value, grant: &OneShotPolicy) -> ToolOutput {
         let path = match args
             .get("path")
             .or_else(|| args.get("filename"))
@@ -923,6 +1002,8 @@ stderr: {}",
         if !self.policy_allowed_paths_rw.is_empty()
             && !self.is_path_in_list(path, &self.policy_allowed_paths_rw)
             && !self.is_file_in_list(path, &self.policy_allowed_files_rw)
+            && !self.is_path_in_list(path, &grant.paths_rw)
+            && !self.is_file_in_list(path, &grant.files_rw)
             && !self.is_path_in_work_dir(path)
         {
             return ToolOutput::err(format!(
@@ -938,7 +1019,7 @@ stderr: {}",
             "mkdir -p $(dirname '{}') && printf '%s' '{}' > '{}'",
             escaped_path, escaped_content, escaped_path
         );
-        let result = self.sandboxed_cmd(&cmd, 10, None).await;
+        let result = self.sandboxed_cmd(&cmd, 10, None, grant).await;
         if result.is_error {
             return result;
         }
@@ -950,7 +1031,7 @@ stderr: {}",
         }
     }
 
-    async fn list_dir(&self, args: serde_json::Value) -> ToolOutput {
+    async fn list_dir(&self, args: serde_json::Value, grant: &OneShotPolicy) -> ToolOutput {
         let path = args
             .get("path")
             .or_else(|| args.get("dir"))
@@ -962,7 +1043,7 @@ stderr: {}",
             .unwrap_or(".");
         info!(path = %path, "list_dir (sandboxed)");
         let cmd = format!("ls -1F '{}'", path.replace('\'', "'\\''"));
-        self.sandboxed_cmd(&cmd, 10, None).await
+        self.sandboxed_cmd(&cmd, 10, None, grant).await
     }
 
     pub fn is_path_in_work_dir(&self, path: &str) -> bool {
@@ -976,7 +1057,7 @@ stderr: {}",
         cand_canon.starts_with(&wd_canon)
     }
 
-    async fn execute_cmd(&self, args: serde_json::Value) -> ToolOutput {
+    async fn execute_cmd(&self, args: serde_json::Value, grant: &OneShotPolicy) -> ToolOutput {
         let cmd = match args.get("cmd").and_then(|v| v.as_str()) {
             Some(c) => c.to_string(),
             None => return ToolOutput::err("missing required argument: cmd"),
@@ -997,7 +1078,9 @@ stderr: {}",
         {
             let binaries = extract_command_binaries(&cmd);
             for binary in &binaries {
-                if !self.policy_allowed_commands.iter().any(|a| a == binary) {
+                if !self.policy_allowed_commands.iter().any(|a| a == binary)
+                    && !grant.commands.iter().any(|a| a == binary)
+                {
                     return ToolOutput::err(format!(
                         "BLOCKED by policy: command '{}' is not in allowed_commands",
                         binary
@@ -1005,10 +1088,11 @@ stderr: {}",
                 }
             }
         }
-        self.sandboxed_cmd(&cmd, timeout_secs, cwd.as_deref()).await
+        self.sandboxed_cmd(&cmd, timeout_secs, cwd.as_deref(), grant)
+            .await
     }
 
-    async fn fetch_url(&self, args: serde_json::Value) -> ToolOutput {
+    async fn fetch_url(&self, args: serde_json::Value, grant: &OneShotPolicy) -> ToolOutput {
         let url = match args.get("url").and_then(|v| v.as_str()) {
             Some(u) => u.trim(),
             None => return ToolOutput::err("missing required argument: url"),
@@ -1030,7 +1114,7 @@ stderr: {}",
 
         // Check domain allowlist (skipped in unrestricted mode)
         if self.policy_mode != "unrestricted" {
-            if !self.is_domain_allowed(&domain) {
+            if !self.is_domain_allowed(&domain) && !grant.is_domain_allowed(&domain) {
                 return ToolOutput::err(format!(
                     "BLOCKED: domain '{}' is not in allowed_domains. \
                      Network access requires explicit allowlist configuration.",
@@ -1067,7 +1151,12 @@ stderr: {}",
 
         info!(url = %url, "fetch_url (native in-process, domain allowed)");
 
-        let allowed_domains = self.allowed_domains.clone();
+        let mut allowed_domains = self.allowed_domains.clone();
+        for d in &grant.domains {
+            if !allowed_domains.iter().any(|existing| existing == d) {
+                allowed_domains.push(d.clone());
+            }
+        }
         let is_unrestricted = self.policy_mode == "unrestricted";
 
         // Custom redirect policy: ensure redirects stay within allowed_domains
@@ -2960,10 +3049,13 @@ mod tests {
         registry.set_policy(&policy);
 
         let out = registry
-            .fetch_url(serde_json::json!({
-                "url": "https://example.com",
-                "save_to": "/etc/shadow"
-            }))
+            .fetch_url(
+                serde_json::json!({
+                    "url": "https://example.com",
+                    "save_to": "/etc/shadow"
+                }),
+                &OneShotPolicy::default(),
+            )
             .await;
         assert!(out.is_error);
         assert!(out.content.contains("BLOCKED: cannot save to denied path"));
@@ -3016,9 +3108,12 @@ mod tests {
         registry.set_policy(&policy);
 
         let res = registry
-            .execute_cmd(serde_json::json!({
-                "cmd": "pwd"
-            }))
+            .execute_cmd(
+                serde_json::json!({
+                    "cmd": "pwd"
+                }),
+                &OneShotPolicy::default(),
+            )
             .await;
         assert_eq!(res.is_error, false, "Execution failed: {}", res.content);
         let real_home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
@@ -3066,9 +3161,12 @@ mod tests {
 
         // Tool 1: write to /tmp/test_session_file.txt inside sandbox
         let res1 = registry
-            .execute_cmd(serde_json::json!({
-                "cmd": "echo 'session_data_123' > /tmp/test_session_file.txt"
-            }))
+            .execute_cmd(
+                serde_json::json!({
+                    "cmd": "echo 'session_data_123' > /tmp/test_session_file.txt"
+                }),
+                &OneShotPolicy::default(),
+            )
             .await;
         assert_eq!(
             res1.is_error, false,
@@ -3078,9 +3176,12 @@ mod tests {
 
         // Tool 2: read /tmp/test_session_file.txt in a subsequent tool invocation
         let res2 = registry
-            .execute_cmd(serde_json::json!({
-                "cmd": "cat /tmp/test_session_file.txt"
-            }))
+            .execute_cmd(
+                serde_json::json!({
+                    "cmd": "cat /tmp/test_session_file.txt"
+                }),
+                &OneShotPolicy::default(),
+            )
             .await;
         assert_eq!(
             res2.is_error, false,
@@ -3228,18 +3329,24 @@ mod tests {
 
         // Invalid scheme
         let res = registry
-            .fetch_url(serde_json::json!({
-                "url": "file:///etc/passwd"
-            }))
+            .fetch_url(
+                serde_json::json!({
+                    "url": "file:///etc/passwd"
+                }),
+                &OneShotPolicy::default(),
+            )
             .await;
         assert!(res.is_error);
         assert!(res.content.contains("must start with http:// or https://"));
 
         // Unauthorized domain
         let res = registry
-            .fetch_url(serde_json::json!({
-                "url": "https://unauthorized.org/data"
-            }))
+            .fetch_url(
+                serde_json::json!({
+                    "url": "https://unauthorized.org/data"
+                }),
+                &OneShotPolicy::default(),
+            )
             .await;
         assert!(res.is_error);
         assert!(res
@@ -3250,9 +3357,12 @@ mod tests {
         let mut ssrf_registry = ToolRegistry::new(vec![]);
         ssrf_registry.set_allowed_domains(vec!["169.254.169.254".to_string()]);
         let res = ssrf_registry
-            .fetch_url(serde_json::json!({
-                "url": "http://169.254.169.254/latest/meta-data"
-            }))
+            .fetch_url(
+                serde_json::json!({
+                    "url": "http://169.254.169.254/latest/meta-data"
+                }),
+                &OneShotPolicy::default(),
+            )
             .await;
         assert!(res.is_error);
         assert!(res.content.contains("SSRF protection"));
@@ -3283,5 +3393,71 @@ mod tests {
             .unwrap();
         assert!(req.iter().any(|v| v == "agent_name"));
         assert!(req.iter().any(|v| v == "prompt"));
+    }
+
+    #[tokio::test]
+    async fn test_execute_with_grant_allows_once_without_mutating_registry() {
+        let mut registry = ToolRegistry::new(vec![]);
+        let mut policy = crate::config::PolicyConfig::default();
+        policy.mode = "confirm".to_string();
+        policy.allowed_tools = vec!["*".to_string()];
+        policy.allowed_commands = vec!["ls".to_string()];
+        registry.set_policy(&policy);
+
+        // Without grant: blocked
+        let blocked = registry
+            .execute("execute_cmd", serde_json::json!({"cmd": "echo hi"}))
+            .await;
+        assert!(blocked.is_error);
+        assert!(blocked.content.contains("not in allowed_commands"));
+
+        // With one-shot grant: allowed
+        let grant = OneShotPolicy {
+            commands: vec!["echo".to_string()],
+            ..Default::default()
+        };
+        let allowed = registry
+            .execute_with_grant("execute_cmd", serde_json::json!({"cmd": "echo hi"}), &grant)
+            .await;
+        assert!(!allowed.is_error, "unexpected error: {}", allowed.content);
+        assert!(allowed.content.contains("hi"));
+
+        // Subsequent call without grant: still blocked (registry not mutated)
+        let blocked_again = registry
+            .execute("execute_cmd", serde_json::json!({"cmd": "echo hi"}))
+            .await;
+        assert!(blocked_again.is_error);
+        assert!(blocked_again.content.contains("not in allowed_commands"));
+    }
+
+    #[tokio::test]
+    async fn test_execute_with_grant_does_not_bypass_denied_paths() {
+        let mut registry = ToolRegistry::new(vec![]);
+        let mut policy = crate::config::PolicyConfig::default();
+        policy.mode = "confirm".to_string();
+        policy.allowed_tools = vec!["*".to_string()];
+        policy.allowed_paths_rw = vec!["/tmp/allowed".to_string()];
+        policy.denied_paths = vec!["/tmp/secret".to_string()];
+        registry.set_policy(&policy);
+
+        let grant = OneShotPolicy {
+            paths_rw: vec!["/tmp/secret/file.txt".to_string()],
+            ..Default::default()
+        };
+        let res = registry
+            .execute_with_grant(
+                "write_file",
+                serde_json::json!({"path": "/tmp/secret/file.txt", "content": "x"}),
+                &grant,
+            )
+            .await;
+        assert!(res.is_error);
+        assert!(res.content.contains("denied_paths"));
+        let sb = registry.sandbox_with_grant(10, &grant);
+        assert!(!sb
+            .config()
+            .read_write_paths
+            .iter()
+            .any(|p| p.to_string_lossy().contains("/tmp/secret")));
     }
 }

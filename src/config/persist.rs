@@ -24,6 +24,49 @@ pub fn persist_path_rw(path: &str) {
     persist_policy_array("allowed_paths_rw", path);
 }
 
+/// Resolve the active config file that owns `[policy]` for persisting confirm-mode approvals.
+///
+/// Precedence matches `load_without_clap_path`: explicit path → `./rune.toml` →
+/// `./.rune/rune.toml` → `~/.rune/rune.toml`. Among existing files, the first one
+/// containing a `[policy]` table wins so we don't accidentally create a shadowing
+/// `[policy]` section in a project config that omitted it.
+pub fn resolve_policy_config_path(explicit_path: Option<&Path>) -> PathBuf {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = explicit_path {
+        candidates.push(p.to_path_buf());
+    }
+    if let Ok(cwd) = env::current_dir() {
+        candidates.push(cwd.join("rune.toml"));
+        candidates.push(cwd.join(".rune").join("rune.toml"));
+    }
+    if let Ok(home) = env::var("HOME") {
+        candidates.push(PathBuf::from(home).join(".rune").join("rune.toml"));
+    }
+
+    if let Some(path) = explicit_path.filter(|p| p.exists()) {
+        return path.to_path_buf();
+    }
+
+    for candidate in &candidates {
+        if let Ok(content) = fs::read_to_string(candidate) {
+            if let Ok(doc) = content.parse::<toml::Table>() {
+                if doc.contains_key("policy") {
+                    return candidate.clone();
+                }
+            }
+        }
+    }
+
+    if let Some(existing) = candidates.iter().find(|p| p.exists()) {
+        return existing.clone();
+    }
+
+    candidates
+        .into_iter()
+        .last()
+        .unwrap_or_else(|| PathBuf::from(".rune").join("rune.toml"))
+}
+
 /// Generic helper to persist a value into a policy array field.
 pub fn persist_policy_array(field: &str, value: &str) {
     let config_path = match env::var("HOME") {

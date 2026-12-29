@@ -199,6 +199,8 @@ pub struct Agent {
     pub tool_status_callback: Option<Arc<dyn Fn(&str, &str) + Send + Sync>>,
     /// Optional worktree path for isolated loop executions.
     pub worktree_path: Option<PathBuf>,
+    /// Active config file path used when persisting confirm-mode approvals.
+    pub config_path: Option<PathBuf>,
 }
 
 impl Agent {
@@ -337,6 +339,7 @@ impl Agent {
             swarm_status_callback: None,
             tool_status_callback: None,
             worktree_path: None,
+            config_path: None,
         }
     }
 
@@ -1968,6 +1971,17 @@ impl Agent {
 
     /// Low-level tool execution handling serve-mode dynamic tools, built-in tools, and MCP tools.
     async fn execute_tool_backend(&self, name: &str, args: &serde_json::Value) -> ToolOutput {
+        self.execute_tool_backend_with_grant(name, args, &crate::tools::OneShotPolicy::default())
+            .await
+    }
+
+    /// Low-level tool execution with optional ephemeral one-shot confirm-mode allowances.
+    async fn execute_tool_backend_with_grant(
+        &self,
+        name: &str,
+        args: &serde_json::Value,
+        grant: &crate::tools::OneShotPolicy,
+    ) -> ToolOutput {
         // Intercept markdown tools (list_markdown / read_markdown / write_markdown) for serve mode
         if let Some(spec_output) = self.handle_markdown_tool(name, args).await {
             let is_error = spec_output.starts_with("Error:") || spec_output.starts_with("Error ");
@@ -2077,7 +2091,10 @@ impl Agent {
             }
         }
 
-        let mut output = self.tools.execute(name, args.clone()).await;
+        let mut output = self
+            .tools
+            .execute_with_grant(name, args.clone(), grant)
+            .await;
         output.content = self.unmap_path_from_worktree(&output.content);
 
         // If built-in tools don't know this tool, try MCP
@@ -2159,6 +2176,7 @@ impl Agent {
         // Confirm mode: ask user before executing dangerous tools
         // Skip confirm if the involved domain/command is already in the allowlist
         // Unrestricted mode skips all confirmation
+        let mut one_shot = crate::tools::OneShotPolicy::default();
         let already_allowed = self.is_already_allowed(&tc.function.name, &args);
         if self.config.policy.mode != "unrestricted"
             && self.config.policy.mode == "confirm"
@@ -2170,7 +2188,9 @@ impl Agent {
             if let Some(ref cb) = self.approval_decision_callback {
                 let id = format!("{}-{}", tc.function.name, uuid_approval());
                 match cb(id, tc.function.name.clone(), args.clone()).await {
-                    ApprovalDecision::AllowOnce => {}
+                    ApprovalDecision::AllowOnce => {
+                        one_shot = self.build_one_shot_grant(&tc.function.name, &mapped_args);
+                    }
                     ApprovalDecision::AllowAlways => {
                         self.record_allow_always(&tc.function.name, &args);
                     }
@@ -2207,7 +2227,10 @@ impl Agent {
                 );
                 std::io::Write::flush(&mut std::io::stderr()).ok();
                 match Self::prompt_confirm() {
-                    ConfirmResult::Yes => eprintln!("{}", "approved".green()),
+                    ConfirmResult::Yes => {
+                        eprintln!("{}", "approved".green());
+                        one_shot = self.build_one_shot_grant(&tc.function.name, &mapped_args);
+                    }
                     ConfirmResult::No => {
                         eprintln!("{}", "denied".red());
                         return Ok("DENIED: user rejected tool execution".to_string());
@@ -2253,7 +2276,7 @@ impl Agent {
         }
 
         let mut output = self
-            .execute_tool_backend(&tc_mapped.function.name, &mapped_args)
+            .execute_tool_backend_with_grant(&tc_mapped.function.name, &mapped_args, &one_shot)
             .await;
 
         if let Some(ref ev_cb) = self.event_callback {
@@ -2271,50 +2294,90 @@ impl Agent {
 
             // Check if it's a domain block we can interactively resolve
             if let Some(domain) = Self::extract_blocked_domain(&output.content) {
-                if self.interactive
-                    && Self::has_tty()
-                    && self.config.policy.mode == "confirm"
-                    && self.approval_decision_callback.is_none()
-                {
-                    eprint!(
-                        "\n  {} Add '{}' to allowed_domains? [Y/n] ",
-                        "🔓".yellow(),
-                        domain
-                    );
-                    std::io::Write::flush(&mut std::io::stderr()).ok();
-                    let answer = Self::prompt_yn();
-                    if answer {
-                        self.tools.add_allowed_domain(&domain);
-                        self.config.policy.allowed_domains.push(domain.clone());
-                        crate::config::persist_domain(&domain);
-                        eprintln!(
-                            "{}",
-                            format!(
-                                "  ✓ '{}' added to allowed_domains (saved to config)",
-                                domain
-                            )
-                            .green()
+                if self.config.policy.mode == "confirm" {
+                    if let Some(ref cb) = self.approval_decision_callback {
+                        let id = format!("domain-allow-{}", domain);
+                        let detail = serde_json::json!({
+                            "action": "Add to allowed_domains",
+                            "domain": domain,
+                            "tool": tc.function.name,
+                        });
+                        match cb(id, "allow_domain".to_string(), detail).await {
+                            ApprovalDecision::AllowOnce => {
+                                if !one_shot.domains.iter().any(|d| d == &domain) {
+                                    one_shot.domains.push(domain.clone());
+                                }
+                                output = self
+                                    .tools
+                                    .execute_with_grant(
+                                        &tc_mapped.function.name,
+                                        mapped_args.clone(),
+                                        &one_shot,
+                                    )
+                                    .await;
+                                output.content = self.unmap_path_from_worktree(&output.content);
+                                continue;
+                            }
+                            ApprovalDecision::AllowAlways => {
+                                self.add_and_persist_domain(&domain);
+                                output = self
+                                    .tools
+                                    .execute_with_grant(
+                                        &tc_mapped.function.name,
+                                        mapped_args.clone(),
+                                        &one_shot,
+                                    )
+                                    .await;
+                                output.content = self.unmap_path_from_worktree(&output.content);
+                                continue;
+                            }
+                            ApprovalDecision::Deny => {}
+                        }
+                    } else if self.interactive
+                        && Self::has_tty()
+                        && self.approval_callback.is_none()
+                    {
+                        eprint!(
+                            "\n  {} Add '{}' to allowed_domains? [Y/n] ",
+                            "🔓".yellow(),
+                            domain
                         );
-                        output = self
-                            .tools
-                            .execute(&tc_mapped.function.name, mapped_args.clone())
-                            .await;
-                        output.content = self.unmap_path_from_worktree(&output.content);
-                        continue;
-                    }
-                } else if self.config.policy.mode == "confirm" {
-                    // Confirm mode without TTY: use approval_callback (web UI)
-                    if let Some(ref cb) = self.approval_callback {
+                        std::io::Write::flush(&mut std::io::stderr()).ok();
+                        let answer = Self::prompt_yn();
+                        if answer {
+                            self.add_and_persist_domain(&domain);
+                            eprintln!(
+                                "{}",
+                                format!(
+                                    "  ✓ '{}' added to allowed_domains (saved to config)",
+                                    domain
+                                )
+                                .green()
+                            );
+                            output = self
+                                .tools
+                                .execute_with_grant(
+                                    &tc_mapped.function.name,
+                                    mapped_args.clone(),
+                                    &one_shot,
+                                )
+                                .await;
+                            output.content = self.unmap_path_from_worktree(&output.content);
+                            continue;
+                        }
+                    } else if let Some(ref cb) = self.approval_callback {
                         let id = format!("domain-allow-{}", domain);
                         let detail = format!("Add '{}' to allowed_domains?", domain);
                         let approved = cb(id, detail).await;
                         if approved {
-                            self.tools.add_allowed_domain(&domain);
-                            self.config.policy.allowed_domains.push(domain.clone());
-                            crate::config::persist_domain(&domain);
+                            self.add_and_persist_domain(&domain);
                             output = self
                                 .tools
-                                .execute(&tc_mapped.function.name, mapped_args.clone())
+                                .execute_with_grant(
+                                    &tc_mapped.function.name,
+                                    mapped_args.clone(),
+                                    &one_shot,
+                                )
                                 .await;
                             output.content = self.unmap_path_from_worktree(&output.content);
                             continue;
@@ -2322,60 +2385,102 @@ impl Agent {
                     }
                 }
                 // allowlist/unrestricted or user denied: soft-fail to LLM
-                eprintln!(
-                    "  {} {}",
-                    "✗".red(),
-                    char_preview(&output.content, 200).dimmed()
-                );
+                if self.event_callback.is_none() {
+                    eprintln!(
+                        "  {} {}",
+                        "✗".red(),
+                        char_preview(&output.content, 200).dimmed()
+                    );
+                }
                 return Ok(output.content);
             }
 
             // Check if it's a command block we can interactively resolve
             if let Some(command) = Self::extract_blocked_command(&output.content) {
-                if self.interactive
-                    && Self::has_tty()
-                    && self.config.policy.mode == "confirm"
-                    && self.approval_decision_callback.is_none()
-                {
-                    eprint!(
-                        "\n  {} Add '{}' to allowed_commands? [Y/n] ",
-                        "🔓".yellow(),
-                        command
-                    );
-                    std::io::Write::flush(&mut std::io::stderr()).ok();
-                    let answer = Self::prompt_yn();
-                    if answer {
-                        self.tools.add_allowed_command(&command);
-                        self.config.policy.allowed_commands.push(command.clone());
-                        crate::config::persist_command(&command);
-                        eprintln!(
-                            "{}",
-                            format!(
-                                "  ✓ '{}' added to allowed_commands (saved to config)",
-                                command
-                            )
-                            .green()
+                if self.config.policy.mode == "confirm" {
+                    if let Some(ref cb) = self.approval_decision_callback {
+                        let id = format!("command-allow-{}", command);
+                        let detail = serde_json::json!({
+                            "action": "Add to allowed_commands",
+                            "command": command,
+                            "tool": tc.function.name,
+                        });
+                        match cb(id, "allow_command".to_string(), detail).await {
+                            ApprovalDecision::AllowOnce => {
+                                if !one_shot.commands.iter().any(|c| c == &command) {
+                                    one_shot.commands.push(command.clone());
+                                }
+                                output = self
+                                    .tools
+                                    .execute_with_grant(
+                                        &tc_mapped.function.name,
+                                        mapped_args.clone(),
+                                        &one_shot,
+                                    )
+                                    .await;
+                                output.content = self.unmap_path_from_worktree(&output.content);
+                                continue;
+                            }
+                            ApprovalDecision::AllowAlways => {
+                                self.add_and_persist_command(&command);
+                                output = self
+                                    .tools
+                                    .execute_with_grant(
+                                        &tc_mapped.function.name,
+                                        mapped_args.clone(),
+                                        &one_shot,
+                                    )
+                                    .await;
+                                output.content = self.unmap_path_from_worktree(&output.content);
+                                continue;
+                            }
+                            ApprovalDecision::Deny => {}
+                        }
+                    } else if self.interactive
+                        && Self::has_tty()
+                        && self.approval_callback.is_none()
+                    {
+                        eprint!(
+                            "\n  {} Add '{}' to allowed_commands? [Y/n] ",
+                            "🔓".yellow(),
+                            command
                         );
-                        output = self
-                            .tools
-                            .execute(&tc_mapped.function.name, mapped_args.clone())
-                            .await;
-                        output.content = self.unmap_path_from_worktree(&output.content);
-                        continue;
-                    }
-                } else if self.config.policy.mode == "confirm" {
-                    // Confirm mode without TTY: use approval_callback (web UI)
-                    if let Some(ref cb) = self.approval_callback {
+                        std::io::Write::flush(&mut std::io::stderr()).ok();
+                        let answer = Self::prompt_yn();
+                        if answer {
+                            self.add_and_persist_command(&command);
+                            eprintln!(
+                                "{}",
+                                format!(
+                                    "  ✓ '{}' added to allowed_commands (saved to config)",
+                                    command
+                                )
+                                .green()
+                            );
+                            output = self
+                                .tools
+                                .execute_with_grant(
+                                    &tc_mapped.function.name,
+                                    mapped_args.clone(),
+                                    &one_shot,
+                                )
+                                .await;
+                            output.content = self.unmap_path_from_worktree(&output.content);
+                            continue;
+                        }
+                    } else if let Some(ref cb) = self.approval_callback {
                         let id = format!("command-allow-{}", command);
                         let detail = format!("Add '{}' to allowed_commands?", command);
                         let approved = cb(id, detail).await;
                         if approved {
-                            self.tools.add_allowed_command(&command);
-                            self.config.policy.allowed_commands.push(command.clone());
-                            crate::config::persist_command(&command);
+                            self.add_and_persist_command(&command);
                             output = self
                                 .tools
-                                .execute(&tc_mapped.function.name, mapped_args.clone())
+                                .execute_with_grant(
+                                    &tc_mapped.function.name,
+                                    mapped_args.clone(),
+                                    &one_shot,
+                                )
                                 .await;
                             output.content = self.unmap_path_from_worktree(&output.content);
                             continue;
@@ -2383,56 +2488,101 @@ impl Agent {
                     }
                 }
                 // allowlist/unrestricted or user denied: soft-fail to LLM
-                eprintln!(
-                    "  {} {}",
-                    "✗".red(),
-                    char_preview(&output.content, 200).dimmed()
-                );
+                if self.event_callback.is_none() {
+                    eprintln!(
+                        "  {} {}",
+                        "✗".red(),
+                        char_preview(&output.content, 200).dimmed()
+                    );
+                }
                 return Ok(output.content);
             }
 
             // Check if it's a network error we can resolve by adding a domain
             if let Some(domain) = Self::extract_network_blocked_domain(&output.content) {
-                if self.interactive
-                    && Self::has_tty()
-                    && self.config.policy.mode == "confirm"
-                    && self.approval_decision_callback.is_none()
-                {
-                    eprint!(
-                        "\n  {} Network blocked for '{}'. Add to allowed_domains? [Y/n] ",
-                        "🔓".yellow(),
-                        domain
-                    );
-                    std::io::Write::flush(&mut std::io::stderr()).ok();
-                    let answer = Self::prompt_yn();
-                    if answer {
-                        self.tools.add_allowed_domain(&domain);
-                        self.config.policy.allowed_domains.push(domain.clone());
-                        crate::config::persist_domain(&domain);
-                        eprintln!(
-                            "{}",
-                            format!(
-                                "  ✓ '{}' added to allowed_domains (saved to config)",
-                                domain
-                            )
-                            .green()
+                if self.config.policy.mode == "confirm" {
+                    if let Some(ref cb) = self.approval_decision_callback {
+                        let id = format!("domain-allow-{}", domain);
+                        let detail = serde_json::json!({
+                            "action": "Add to allowed_domains",
+                            "domain": domain,
+                            "reason": "network blocked",
+                            "tool": tc.function.name,
+                        });
+                        match cb(id, "allow_domain".to_string(), detail).await {
+                            ApprovalDecision::AllowOnce => {
+                                if !one_shot.domains.iter().any(|d| d == &domain) {
+                                    one_shot.domains.push(domain.clone());
+                                }
+                                output = self
+                                    .tools
+                                    .execute_with_grant(
+                                        &tc_mapped.function.name,
+                                        mapped_args.clone(),
+                                        &one_shot,
+                                    )
+                                    .await;
+                                output.content = self.unmap_path_from_worktree(&output.content);
+                                continue;
+                            }
+                            ApprovalDecision::AllowAlways => {
+                                self.add_and_persist_domain(&domain);
+                                output = self
+                                    .tools
+                                    .execute_with_grant(
+                                        &tc_mapped.function.name,
+                                        mapped_args.clone(),
+                                        &one_shot,
+                                    )
+                                    .await;
+                                output.content = self.unmap_path_from_worktree(&output.content);
+                                continue;
+                            }
+                            ApprovalDecision::Deny => {}
+                        }
+                    } else if self.interactive
+                        && Self::has_tty()
+                        && self.approval_callback.is_none()
+                    {
+                        eprint!(
+                            "\n  {} Network blocked for '{}'. Add to allowed_domains? [Y/n] ",
+                            "🔓".yellow(),
+                            domain
                         );
-                        output = self
-                            .tools
-                            .execute(&tc_mapped.function.name, mapped_args.clone())
-                            .await;
-                        output.content = self.unmap_path_from_worktree(&output.content);
-                        continue;
+                        std::io::Write::flush(&mut std::io::stderr()).ok();
+                        let answer = Self::prompt_yn();
+                        if answer {
+                            self.add_and_persist_domain(&domain);
+                            eprintln!(
+                                "{}",
+                                format!(
+                                    "  ✓ '{}' added to allowed_domains (saved to config)",
+                                    domain
+                                )
+                                .green()
+                            );
+                            output = self
+                                .tools
+                                .execute_with_grant(
+                                    &tc_mapped.function.name,
+                                    mapped_args.clone(),
+                                    &one_shot,
+                                )
+                                .await;
+                            output.content = self.unmap_path_from_worktree(&output.content);
+                            continue;
+                        }
                     }
                 }
             }
 
             // Check if it's a file/binary permission error — use strace probing
             if contains_permission_denied(&output.content) {
-                if self.interactive
-                    && Self::has_tty()
-                    && self.config.policy.mode == "confirm"
-                    && self.approval_decision_callback.is_none()
+                if self.config.policy.mode == "confirm"
+                    && (self.approval_decision_callback.is_some()
+                        || (self.interactive
+                            && Self::has_tty()
+                            && self.approval_callback.is_none()))
                 {
                     // Extract the original command from args for strace re-run
                     let cmd_for_strace = mapped_args
@@ -2445,101 +2595,93 @@ impl Agent {
                             .get("cwd")
                             .and_then(|v| v.as_str())
                             .map(|s| s.to_string());
-                        eprintln!(
-                            "  {} Permission denied — probing with strace...",
-                            "🔍".dimmed()
-                        );
-                        let blocked_files = Self::strace_probe_eacces(&cmd, cwd.as_deref()).await;
+                        if self.event_callback.is_none() {
+                            eprintln!(
+                                "  {} Permission denied — probing with strace...",
+                                "🔍".dimmed()
+                            );
+                        }
+                        let mut blocked_files =
+                            Self::strace_probe_eacces(&cmd, cwd.as_deref()).await;
 
                         if blocked_files.is_empty() {
                             // Fallback to legacy pattern matching
                             if let Some(file_path) =
                                 Self::extract_permission_denied_path(&output.content)
                             {
-                                let already_allowed = self
-                                    .config
-                                    .policy
-                                    .allowed_files_ro
-                                    .iter()
-                                    .any(|f| f == &file_path)
-                                    || self
-                                        .config
-                                        .policy
-                                        .allowed_paths_ro
-                                        .iter()
-                                        .any(|p| file_path.starts_with(p));
-                                if !already_allowed {
-                                    eprint!(
-                                        "\n  {} File access blocked: '{}'.\n      Add to allowed_files_ro? [Y/n] ",
-                                        "🔓".yellow(),
-                                        file_path
-                                    );
-                                    std::io::Write::flush(&mut std::io::stderr()).ok();
-                                    if Self::prompt_yn() {
-                                        self.config.policy.allowed_files_ro.push(file_path.clone());
-                                        self.tools.add_allowed_file_ro(&file_path);
-                                        crate::config::persist_policy_array(
-                                            "allowed_files_ro",
-                                            &file_path,
-                                        );
-                                        eprintln!(
-                                            "{}",
-                                            format!(
-                                                "  ✓ '{}' added to allowed_files_ro (saved)",
-                                                file_path
-                                            )
-                                            .green()
-                                        );
-                                        output = self
-                                            .tools
-                                            .execute(&tc_mapped.function.name, mapped_args.clone())
-                                            .await;
-                                        output.content =
-                                            self.unmap_path_from_worktree(&output.content);
-                                        continue;
-                                    }
-                                }
+                                blocked_files.push((file_path, "ro".to_string()));
                             }
-                        } else {
-                            // strace found blocked files — prompt for each
-                            let mut any_added = false;
-                            for (path, mode) in &blocked_files {
-                                let already_allowed = match mode.as_str() {
-                                    "rw" => {
-                                        self.config
-                                            .policy
-                                            .allowed_files_rw
-                                            .iter()
-                                            .any(|f| f == path)
-                                            || self
-                                                .config
-                                                .policy
-                                                .allowed_paths_rw
-                                                .iter()
-                                                .any(|p| path.starts_with(p))
-                                    }
-                                    _ => {
-                                        self.config
-                                            .policy
-                                            .allowed_files_ro
-                                            .iter()
-                                            .any(|f| f == path)
-                                            || self
-                                                .config
-                                                .policy
-                                                .allowed_paths_ro
-                                                .iter()
-                                                .any(|p| path.starts_with(p))
-                                    }
+                        }
+
+                        // Prompt for each blocked file not already allowed
+                        let mut any_added = false;
+                        for (path, mode) in &blocked_files {
+                            let already_allowed = self.is_file_already_allowed(path, mode)
+                                || match mode.as_str() {
+                                    "rw" => one_shot.files_rw.iter().any(|f| f == path),
+                                    _ => one_shot.files_ro.iter().any(|f| f == path),
                                 };
-                                if already_allowed {
-                                    continue;
+                            if already_allowed {
+                                continue;
+                            }
+                            let field = if mode == "rw" {
+                                "allowed_files_rw"
+                            } else {
+                                "allowed_files_ro"
+                            };
+                            if let Some(ref cb) = self.approval_decision_callback {
+                                let id = format!("file-allow-{}", uuid_approval());
+                                let detail = serde_json::json!({
+                                    "action": format!("Add to {}", field),
+                                    "path": path,
+                                    "mode": mode,
+                                    "tool": tc.function.name,
+                                });
+                                match cb(id, "allow_file".to_string(), detail).await {
+                                    ApprovalDecision::AllowOnce => {
+                                        if mode == "rw" {
+                                            one_shot.files_rw.push(path.clone());
+                                        } else {
+                                            one_shot.files_ro.push(path.clone());
+                                        }
+                                        any_added = true;
+                                    }
+                                    ApprovalDecision::AllowAlways => {
+                                        if mode == "rw" {
+                                            if !self
+                                                .config
+                                                .policy
+                                                .allowed_files_rw
+                                                .iter()
+                                                .any(|f| f == path)
+                                            {
+                                                self.config
+                                                    .policy
+                                                    .allowed_files_rw
+                                                    .push(path.clone());
+                                            }
+                                            self.tools.add_allowed_file_rw(path);
+                                        } else {
+                                            if !self
+                                                .config
+                                                .policy
+                                                .allowed_files_ro
+                                                .iter()
+                                                .any(|f| f == path)
+                                            {
+                                                self.config
+                                                    .policy
+                                                    .allowed_files_ro
+                                                    .push(path.clone());
+                                            }
+                                            self.tools.add_allowed_file_ro(path);
+                                        }
+                                        self.persist_policy_value(field, path);
+                                        any_added = true;
+                                    }
+                                    ApprovalDecision::Deny => {}
                                 }
-                                let field = if mode == "rw" {
-                                    "allowed_files_rw"
-                                } else {
-                                    "allowed_files_ro"
-                                };
+                            } else {
                                 eprint!(
                                     "\n  {} Access blocked: '{}' ({}).\n      Add to {}? [Y/n] ",
                                     "🔓".yellow(),
@@ -2554,14 +2696,29 @@ impl Agent {
                                 std::io::Write::flush(&mut std::io::stderr()).ok();
                                 if Self::prompt_yn() {
                                     if mode == "rw" {
-                                        self.config.policy.allowed_files_rw.push(path.clone());
+                                        if !self
+                                            .config
+                                            .policy
+                                            .allowed_files_rw
+                                            .iter()
+                                            .any(|f| f == path)
+                                        {
+                                            self.config.policy.allowed_files_rw.push(path.clone());
+                                        }
                                         self.tools.add_allowed_file_rw(path);
-                                        crate::config::persist_policy_array(field, path);
                                     } else {
-                                        self.config.policy.allowed_files_ro.push(path.clone());
+                                        if !self
+                                            .config
+                                            .policy
+                                            .allowed_files_ro
+                                            .iter()
+                                            .any(|f| f == path)
+                                        {
+                                            self.config.policy.allowed_files_ro.push(path.clone());
+                                        }
                                         self.tools.add_allowed_file_ro(path);
-                                        crate::config::persist_policy_array(field, path);
                                     }
+                                    self.persist_policy_value(field, path);
                                     eprintln!(
                                         "{}",
                                         format!("  ✓ '{}' added to {} (saved)", path, field)
@@ -2570,14 +2727,18 @@ impl Agent {
                                     any_added = true;
                                 }
                             }
-                            if any_added {
-                                output = self
-                                    .tools
-                                    .execute(&tc_mapped.function.name, mapped_args.clone())
-                                    .await;
-                                output.content = self.unmap_path_from_worktree(&output.content);
-                                continue;
-                            }
+                        }
+                        if any_added {
+                            output = self
+                                .tools
+                                .execute_with_grant(
+                                    &tc_mapped.function.name,
+                                    mapped_args.clone(),
+                                    &one_shot,
+                                )
+                                .await;
+                            output.content = self.unmap_path_from_worktree(&output.content);
+                            continue;
                         }
                     }
                 }
@@ -2638,33 +2799,43 @@ impl Agent {
                 }
             }
         }
+        // Pattern: "BLOCKED: redirect to unauthorized domain 'xxx'"
+        const REDIRECT_PREFIX: &str = "redirect to unauthorized domain '";
+        if let Some(start) = content.find(REDIRECT_PREFIX) {
+            let after = &content[start + REDIRECT_PREFIX.len()..];
+            if let Some(end) = after.find('\'') {
+                return Some(after[..end].to_string());
+            }
+        }
         None
     }
 
     /// Extract domain from network error messages (DNS failure, connection refused, etc.)
     fn extract_network_blocked_domain(content: &str) -> Option<String> {
-        // Patterns:
+        // Patterns (matched case-insensitively):
         // "lookup api.launchpad.net on 127.0.0.53:53: ... network is unreachable"
         // "dial tcp: lookup example.com: no such host"
         // "Could not resolve host: example.com"
         // "Failed to connect to example.com port 443"
-        // 'Get "https://domain.com/...": dial tcp ...: connect: operation not permitted'
-        if content.contains("network is unreachable")
-            || content.contains("no such host")
-            || content.contains("Could not resolve host")
-            || content.contains("Failed to connect to")
-            || content.contains("Connection refused")
-            || content.contains("Name or service not known")
-            || content.contains("operation not permitted")
+        // 'Get "https://domain.com/...": dial tcp ...: connect: Operation not permitted'
+        let lower = content.to_lowercase();
+        if lower.contains("network is unreachable")
+            || lower.contains("no such host")
+            || lower.contains("could not resolve host")
+            || lower.contains("failed to connect to")
+            || lower.contains("connection refused")
+            || lower.contains("name or service not known")
+            || lower.contains("temporary failure in name resolution")
+            || lower.contains("operation not permitted")
         {
             // Try URL pattern: Get "https://<domain>/..." or "http://<domain>/..."
-            if let Some(start) = content.find("https://").or_else(|| content.find("http://")) {
-                let scheme_end = if content[start..].starts_with("https://") {
+            if let Some(start) = lower.find("https://").or_else(|| lower.find("http://")) {
+                let scheme_end = if lower[start..].starts_with("https://") {
                     start + 8
                 } else {
                     start + 7
                 };
-                let after = &content[scheme_end..];
+                let after = &lower[scheme_end..];
                 if let Some(end) =
                     after.find(|c: char| c == '/' || c == '"' || c == ':' || c == ' ')
                 {
@@ -2680,8 +2851,8 @@ impl Agent {
                 }
             }
             // Try "lookup <domain> on" pattern
-            if let Some(start) = content.find("lookup ") {
-                let after = &content[start + 7..];
+            if let Some(start) = lower.find("lookup ") {
+                let after = &lower[start + 7..];
                 if let Some(end) = after.find(|c: char| c == ' ' || c == ':') {
                     let domain = &after[..end];
                     if domain.contains('.') && !domain.contains('/') {
@@ -2690,8 +2861,8 @@ impl Agent {
                 }
             }
             // Try "resolve host: <domain>" pattern
-            if let Some(start) = content.find("resolve host: ") {
-                let after = &content[start + 14..];
+            if let Some(start) = lower.find("resolve host: ") {
+                let after = &lower[start + 14..];
                 let end = after
                     .find(|c: char| !c.is_alphanumeric() && c != '.' && c != '-')
                     .unwrap_or(after.len());
@@ -2702,8 +2873,8 @@ impl Agent {
             }
 
             // Try "connect to <domain> port" or "connect to <domain>:" pattern
-            if let Some(start) = content.find("connect to ") {
-                let after = &content[start + 11..];
+            if let Some(start) = lower.find("connect to ") {
+                let after = &lower[start + 11..];
                 if let Some(end) = after.find(|c: char| c == ' ' || c == ':') {
                     let domain = &after[..end];
                     if domain.contains('.') && !domain.contains('/') {
@@ -3124,35 +3295,126 @@ impl Agent {
             || s.contains("command '") && s.contains("is not in allowed_commands")
     }
 
-    /// Persist an `AllowAlways` approval decision into the active runtime policy.
+    /// Persist a policy array entry to the active config file (or `~/.rune/rune.toml` if unset).
+    /// In unit tests without an explicit `config_path`, persistence is skipped to avoid mutating
+    /// the developer's home config.
+    fn persist_policy_value(&self, field: &str, value: &str) {
+        if let Some(ref path) = self.config_path {
+            crate::config::persist_policy_array_at(path, field, value);
+        } else if !cfg!(test) {
+            crate::config::persist_policy_array(field, value);
+        }
+    }
+
+    fn add_and_persist_domain(&mut self, domain: &str) {
+        self.tools.add_allowed_domain(domain);
+        if !self
+            .config
+            .policy
+            .allowed_domains
+            .iter()
+            .any(|d| d == domain)
+        {
+            self.config.policy.allowed_domains.push(domain.to_string());
+        }
+        self.persist_policy_value("allowed_domains", domain);
+    }
+
+    fn add_and_persist_command(&mut self, command: &str) {
+        self.tools.add_allowed_command(command);
+        if !self
+            .config
+            .policy
+            .allowed_commands
+            .iter()
+            .any(|c| c == command)
+        {
+            self.config
+                .policy
+                .allowed_commands
+                .push(command.to_string());
+        }
+        self.persist_policy_value("allowed_commands", command);
+    }
+
+    fn is_file_already_allowed(&self, path: &str, mode: &str) -> bool {
+        match mode {
+            "rw" => {
+                self.config
+                    .policy
+                    .allowed_files_rw
+                    .iter()
+                    .any(|f| f == path)
+                    || self
+                        .config
+                        .policy
+                        .allowed_paths_rw
+                        .iter()
+                        .any(|p| path.starts_with(p))
+            }
+            _ => {
+                self.config
+                    .policy
+                    .allowed_files_ro
+                    .iter()
+                    .any(|f| f == path)
+                    || self
+                        .config
+                        .policy
+                        .allowed_paths_ro
+                        .iter()
+                        .any(|p| path.starts_with(p))
+            }
+        }
+    }
+
+    /// Build an ephemeral one-shot policy grant covering only the approved tool call.
+    fn build_one_shot_grant(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> crate::tools::OneShotPolicy {
+        let mut grant = crate::tools::OneShotPolicy::default();
+        match tool_name {
+            "execute_cmd" => {
+                grant.commands = Self::extract_all_command_binaries(args);
+            }
+            "fetch_url" => {
+                if let Some(domain) = Self::extract_domain_from_args(tool_name, args) {
+                    grant.domains.push(domain);
+                }
+            }
+            "write_file" => {
+                if let Some(path) = args
+                    .get("path")
+                    .or_else(|| args.get("filename"))
+                    .or_else(|| args.get("file_path"))
+                    .or_else(|| args.get("filepath"))
+                    .and_then(|v| v.as_str())
+                {
+                    let resolved = self.resolve_tool_path(path);
+                    grant.paths_rw.push(resolved);
+                    if path != grant.paths_rw[0] {
+                        grant.paths_rw.push(path.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+        grant
+    }
+
+    /// Persist an `AllowAlways` approval decision into the active runtime policy and config file.
     fn record_allow_always(&mut self, tool_name: &str, args: &serde_json::Value) {
         match tool_name {
             "execute_cmd" => {
                 for bin in Self::extract_all_command_binaries(args) {
-                    if !self
-                        .config
-                        .policy
-                        .allowed_commands
-                        .iter()
-                        .any(|c| c == &bin)
-                    {
-                        self.config.policy.allowed_commands.push(bin.clone());
-                    }
-                    self.tools.add_allowed_command(&bin);
+                    self.add_and_persist_command(&bin);
                 }
             }
             "fetch_url" => {
                 if let Some(domain) = Self::extract_domain_from_args(tool_name, args) {
-                    if !self
-                        .config
-                        .policy
-                        .allowed_domains
-                        .iter()
-                        .any(|d| d == &domain)
-                    {
-                        self.config.policy.allowed_domains.push(domain.clone());
-                    }
-                    self.tools.add_allowed_domain(&domain);
+                    self.add_and_persist_domain(&domain);
                 }
             }
             "read_file" => {
@@ -3174,6 +3436,7 @@ impl Agent {
                         self.config.policy.allowed_paths_ro.push(resolved.clone());
                     }
                     self.tools.add_allowed_path_ro(&resolved);
+                    self.persist_policy_value("allowed_paths_ro", &resolved);
                 }
             }
             "write_file" => {
@@ -3195,6 +3458,7 @@ impl Agent {
                         self.config.policy.allowed_paths_rw.push(resolved.clone());
                     }
                     self.tools.add_allowed_path_rw(&resolved);
+                    self.persist_policy_value("allowed_paths_rw", &resolved);
                 }
             }
             "delete_markdown" => {
@@ -3210,6 +3474,7 @@ impl Agent {
                         .allowed_tools
                         .push("delete_markdown".to_string());
                 }
+                self.persist_policy_value("allowed_tools", "delete_markdown");
             }
             _ => {}
         }
@@ -6957,5 +7222,304 @@ read(3, "root:x:0:0:...", 4096) = 1234"#;
             .await
             .unwrap_err();
         assert!(matches!(err_busy, StopReason::Error(ref m) if m.contains("agent busy")));
+    }
+
+    #[test]
+    fn test_extract_blocked_domain_redirect() {
+        let msg = "HTTP request failed: error following redirect: BLOCKED: redirect to unauthorized domain 'cdn.example.com'";
+        assert_eq!(
+            Agent::extract_blocked_domain(msg),
+            Some("cdn.example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn test_extract_network_blocked_domain_case_insensitive() {
+        let eperm = r#"Get "https://api.example.com/v1": dial tcp 1.2.3.4:443: connect: Operation not permitted"#;
+        assert_eq!(
+            Agent::extract_network_blocked_domain(eperm),
+            Some("api.example.com".to_string())
+        );
+
+        let unreach =
+            "curl: (7) Failed to connect to foo.example.org port 443: Network is unreachable";
+        assert_eq!(
+            Agent::extract_network_blocked_domain(unreach),
+            Some("foo.example.org".to_string())
+        );
+
+        let dns = "curl: (6) Could not resolve host: bar.example.net; Temporary failure in name resolution";
+        assert_eq!(
+            Agent::extract_network_blocked_domain(dns),
+            Some("bar.example.net".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_confirm_mode_allow_once_executes_command_without_persisting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("rune.toml");
+        std::fs::write(
+            &cfg_path,
+            "[policy]\nmode = \"confirm\"\nallowed_tools = [\"*\"]\nallowed_commands = [\"ls\"]\n",
+        )
+        .unwrap();
+
+        let mut config = RuneConfig::default();
+        config.policy.mode = "confirm".to_string();
+        config.policy.allowed_tools = vec!["*".to_string()];
+        config.policy.allowed_commands = vec!["ls".to_string()];
+
+        let mut agent = Agent::new(config, ProviderRegistry::new(), true, None);
+        agent.config_path = Some(cfg_path.clone());
+        agent.approval_decision_callback = Some(Arc::new(|_id, _name, _args| {
+            Box::pin(async { ApprovalDecision::AllowOnce })
+        }));
+
+        let tc = LlmToolCall {
+            id: "tc-once".to_string(),
+            call_type: "function".to_string(),
+            function: crate::provider::LlmFunction {
+                name: "execute_cmd".to_string(),
+                arguments: r#"{"cmd":"echo once-ok"}"#.to_string(),
+            },
+        };
+
+        let out = agent.execute_tool_call(&tc).await.unwrap();
+        assert!(
+            out.contains("once-ok"),
+            "expected command output, got: {}",
+            out
+        );
+        assert!(
+            !agent
+                .config
+                .policy
+                .allowed_commands
+                .contains(&"echo".to_string()),
+            "AllowOnce must not add command to runtime allowlist"
+        );
+        let saved = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(
+            !saved.contains("echo"),
+            "AllowOnce must not persist command to config: {}",
+            saved
+        );
+    }
+
+    #[tokio::test]
+    async fn test_confirm_mode_allow_always_persists_to_config_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("rune.toml");
+        std::fs::write(
+            &cfg_path,
+            "[policy]\nmode = \"confirm\"\nallowed_tools = [\"*\"]\nallowed_commands = [\"ls\"]\n",
+        )
+        .unwrap();
+
+        let mut config = RuneConfig::default();
+        config.policy.mode = "confirm".to_string();
+        config.policy.allowed_tools = vec!["*".to_string()];
+        config.policy.allowed_commands = vec!["ls".to_string()];
+
+        let mut agent = Agent::new(config, ProviderRegistry::new(), true, None);
+        agent.config_path = Some(cfg_path.clone());
+        agent.approval_decision_callback = Some(Arc::new(|_id, _name, _args| {
+            Box::pin(async { ApprovalDecision::AllowAlways })
+        }));
+
+        let tc = LlmToolCall {
+            id: "tc-always".to_string(),
+            call_type: "function".to_string(),
+            function: crate::provider::LlmFunction {
+                name: "execute_cmd".to_string(),
+                arguments: r#"{"cmd":"echo always-ok"}"#.to_string(),
+            },
+        };
+
+        let out = agent.execute_tool_call(&tc).await.unwrap();
+        assert!(
+            out.contains("always-ok"),
+            "expected command output, got: {}",
+            out
+        );
+        assert!(agent
+            .config
+            .policy
+            .allowed_commands
+            .contains(&"echo".to_string()));
+        let saved = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(
+            saved.contains("\"echo\""),
+            "AllowAlways must persist command to config_path: {}",
+            saved
+        );
+    }
+
+    #[tokio::test]
+    async fn test_allowlist_mode_ignores_approval_decision_callback() {
+        let mut config = RuneConfig::default();
+        config.policy.mode = "allowlist".to_string();
+        config.policy.allowed_tools = vec!["*".to_string()];
+        config.policy.allowed_commands = vec!["ls".to_string()];
+
+        let mut agent = Agent::new(config, ProviderRegistry::new(), true, None);
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_clone = called.clone();
+        agent.approval_decision_callback = Some(Arc::new(move |_id, _name, _args| {
+            called_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { ApprovalDecision::AllowAlways })
+        }));
+
+        let tc = LlmToolCall {
+            id: "tc-allowlist".to_string(),
+            call_type: "function".to_string(),
+            function: crate::provider::LlmFunction {
+                name: "execute_cmd".to_string(),
+                arguments: r#"{"cmd":"echo blocked"}"#.to_string(),
+            },
+        };
+
+        let out = agent.execute_tool_call(&tc).await.unwrap();
+        assert!(out.contains("BLOCKED by policy"));
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_confirm_mode_allow_once_write_file_and_persist_domain_on_allow_always() {
+        let tmp = tempfile::tempdir_in("/var/tmp").unwrap();
+        let cfg_path = tmp.path().join("rune.toml");
+        std::fs::write(
+            &cfg_path,
+            "[policy]\nmode = \"confirm\"\nallowed_tools = [\"*\"]\nallowed_paths_rw = [\"/tmp/other\"]\n",
+        )
+        .unwrap();
+
+        let target_file = tmp.path().join("note.txt");
+        let mut config = RuneConfig::default();
+        config.policy.mode = "confirm".to_string();
+        config.policy.allowed_tools = vec!["*".to_string()];
+        config.policy.allowed_paths_rw = vec!["/tmp/other".to_string()];
+
+        let mut agent = Agent::new(config, ProviderRegistry::new(), true, None);
+        agent.config_path = Some(cfg_path.clone());
+        agent.approval_decision_callback = Some(Arc::new(|_id, _name, _args| {
+            Box::pin(async { ApprovalDecision::AllowOnce })
+        }));
+
+        let tc_write = LlmToolCall {
+            id: "tc-write".to_string(),
+            call_type: "function".to_string(),
+            function: crate::provider::LlmFunction {
+                name: "write_file".to_string(),
+                arguments: serde_json::json!({
+                    "path": target_file.to_string_lossy(),
+                    "content": "hello once"
+                })
+                .to_string(),
+            },
+        };
+
+        let out = agent.execute_tool_call(&tc_write).await.unwrap();
+        assert!(
+            out.contains("Written"),
+            "expected write success, got: {}",
+            out
+        );
+        assert_eq!(std::fs::read_to_string(&target_file).unwrap(), "hello once");
+        assert!(!agent
+            .config
+            .policy
+            .allowed_paths_rw
+            .iter()
+            .any(|p| p == &target_file.to_string_lossy().to_string()));
+
+        // AllowAlways on fetch_url persists the domain without hitting the network (SSRF/unreachable doesn't matter for checking persistence)
+        agent.approval_decision_callback = Some(Arc::new(|_id, _name, _args| {
+            Box::pin(async { ApprovalDecision::AllowAlways })
+        }));
+        let tc_fetch = LlmToolCall {
+            id: "tc-fetch".to_string(),
+            call_type: "function".to_string(),
+            function: crate::provider::LlmFunction {
+                name: "fetch_url".to_string(),
+                arguments: r#"{"url":"https://127.0.0.1/test"}"#.to_string(),
+            },
+        };
+        let _ = agent.execute_tool_call(&tc_fetch).await;
+        let saved = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(
+            saved.contains("\"127.0.0.1\""),
+            "AllowAlways on fetch_url must persist domain: {}",
+            saved
+        );
+    }
+
+    #[tokio::test]
+    async fn test_confirm_mode_tui_network_block_prompts_allow_domain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("rune.toml");
+        std::fs::write(
+            &cfg_path,
+            "[policy]\nmode = \"confirm\"\nallowed_tools = [\"*\"]\nallowed_commands = [\"sh\"]\n",
+        )
+        .unwrap();
+
+        let mut config = RuneConfig::default();
+        config.policy.mode = "confirm".to_string();
+        config.policy.allowed_tools = vec!["*".to_string()];
+        config.policy.allowed_commands = vec!["sh".to_string()];
+
+        let mut agent = Agent::new(config, ProviderRegistry::new(), true, None);
+        agent.config_path = Some(cfg_path.clone());
+
+        let prompts = Arc::new(std::sync::Mutex::new(
+            Vec::<(String, serde_json::Value)>::new(),
+        ));
+        let prompts_clone = prompts.clone();
+        agent.approval_decision_callback = Some(Arc::new(move |_id, name, args| {
+            let count = {
+                let mut p = prompts_clone.lock().unwrap();
+                p.push((name, args));
+                p.len()
+            };
+            Box::pin(async move {
+                if count == 1 {
+                    ApprovalDecision::AllowAlways
+                } else {
+                    ApprovalDecision::Deny
+                }
+            })
+        }));
+
+        // Emit a realistic net_guard/glibc capitalized Operation not permitted stderr
+        let tc = LlmToolCall {
+            id: "tc-net".to_string(),
+            call_type: "function".to_string(),
+            function: crate::provider::LlmFunction {
+                name: "execute_cmd".to_string(),
+                arguments: serde_json::json!({
+                    "cmd": "sh -c 'echo \"Get \\\"https://blocked.example.com/\\\": Operation not permitted\" >&2; exit 1'"
+                })
+                .to_string(),
+            },
+        };
+
+        let _ = agent.execute_tool_call(&tc).await;
+        let seen = prompts.lock().unwrap().clone();
+        assert!(
+            seen.iter().any(|(name, args)| {
+                name == "allow_domain"
+                    && args.get("domain").and_then(|d| d.as_str()) == Some("blocked.example.com")
+            }),
+            "expected TUI allow_domain prompt, got: {:?}",
+            seen
+        );
+        let saved = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(
+            saved.contains("\"blocked.example.com\""),
+            "expected blocked.example.com persisted to config: {}",
+            saved
+        );
     }
 }
