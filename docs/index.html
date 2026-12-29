@@ -61,22 +61,22 @@
                 <div class="feature-icon">📚</div>
                 <h3 data-lang="en">Skills System</h3>
                 <h3 data-lang="zh">Skills 技能系統</h3>
-                <p data-lang="en">Load contextual abilities via @skill_name. Frontmatter-driven, multi-path search.</p>
-                <p data-lang="zh">透過 @skill_name 動態載入專屬技能。支援 Frontmatter 配置與多路徑搜尋。</p>
+                <p data-lang="en">Load contextual abilities via <code>+skill_name</code> or preload with <code>--skills</code>. Frontmatter-driven, multi-path search.</p>
+                <p data-lang="zh">透過 <code>+skill_name</code> 動態載入專屬技能，或以 <code>--skills</code> 預先載入。支援 Frontmatter 配置與多路徑搜尋。</p>
             </div>
             <div class="feature-card fade-in">
                 <div class="feature-icon">🤖</div>
                 <h3 data-lang="en">Multi-Provider</h3>
                 <h3 data-lang="zh">多模型供應商</h3>
-                <p data-lang="en">GitHub Copilot (auto refresh), OpenRouter, Google Gemini, any OpenAI-compatible endpoint.</p>
-                <p data-lang="zh">支援 GitHub Copilot（自動刷新憑證）、OpenRouter、Google Gemini 與任何相容 OpenAI 的 API 端點。</p>
+                <p data-lang="en">GitHub Copilot (auto refresh), OpenRouter (Cost tier &amp; ZDR), Google Gemini, Anthropic, Ollama, and any OpenAI-compatible endpoint with optional monthly budget caps.</p>
+                <p data-lang="zh">支援 GitHub Copilot（自動刷新憑證）、OpenRouter（Cost 分級與 ZDR）、Google Gemini、Anthropic、Ollama 與任何相容 OpenAI 的端點，並可設定每月預算上限。</p>
             </div>
             <div class="feature-card fade-in">
                 <div class="feature-icon">🔌</div>
-                <h3 data-lang="en">MCP Client</h3>
-                <h3 data-lang="zh">MCP 客戶端</h3>
-                <p data-lang="en">Stdio JSON-RPC client for Model Context Protocol servers. Extend without recompiling.</p>
-                <p data-lang="zh">內建 Stdio JSON-RPC Model Context Protocol 客戶端，無需重新編譯即可無縫擴展第三方工具。</p>
+                <h3 data-lang="en">MCP Client &amp; Server</h3>
+                <h3 data-lang="zh">MCP 客戶端與伺服器</h3>
+                <p data-lang="en">Built-in stdio JSON-RPC client (<code>[[mcp]]</code>) plus Streamable HTTP MCP server (<code>POST/GET/DELETE /mcp</code>) in Rune Notes with Swarm tools and Guest visibility checks.</p>
+                <p data-lang="zh">內建 Stdio JSON-RPC 客戶端（<code>[[mcp]]</code>），以及 Rune Notes 的 Streamable HTTP MCP 伺服器（<code>POST/GET/DELETE /mcp</code>），支援 Swarm 工具與 Guest 可見度檢查。</p>
             </div>
             <div class="feature-card fade-in">
                 <div class="feature-icon">🚀</div>
@@ -96,8 +96,8 @@
                 <div class="feature-icon">🔍</div>
                 <h3 data-lang="en">Semantic Skill Search</h3>
                 <h3 data-lang="zh">語意技能搜尋</h3>
-                <p data-lang="en">Embedding-powered skill discovery. Skills matched by meaning, not just @name references.</p>
-                <p data-lang="zh">以向量嵌入（Embedding）驅動技能發現，依據語意自動匹配合適技能，不限於純名稱引用。</p>
+                <p data-lang="en">Embedding-powered skill discovery. Skills matched by meaning, not just <code>+name</code> references.</p>
+                <p data-lang="zh">以向量嵌入（Embedding）驅動技能發現，依據語意自動匹配合適技能，不限於純 <code>+name</code> 名稱引用。</p>
             </div>
             <div class="feature-card fade-in">
                 <div class="feature-icon">🧩</div>
@@ -114,32 +114,46 @@
                 <p data-lang="zh">可透過 CLI 參數、環境變數或設定檔自訂系統提示詞；預設會從目前目錄載入 <code>AGENTS.md</code>（可用 <code>--no-agents-md</code> 停用）。</p>
             </div>
             <div class="feature-card fade-in">
+                <div class="feature-icon">🔁</div>
+                <h3 data-lang="en">/loop &amp; /goal Workflows</h3>
+                <h3 data-lang="zh">/loop 與 /goal 自動化工作流</h3>
+                <p data-lang="en">Persistent iterative execution with verification thresholds, custom <code>[agents.*]</code> profiles, and <code>/agent</code> switching.</p>
+                <p data-lang="zh">支援持續迭代執行與信心度驗證門檻，可自訂 <code>[agents.*]</code> 設定檔並透過 <code>/agent</code> 隨時切換。</p>
+            </div>
+            <div class="feature-card fade-in">
+                <div class="feature-icon">🐝</div>
+                <h3 data-lang="en">Remote Agents &amp; Swarm</h3>
+                <h3 data-lang="zh">遠端代理與 Swarm 協作</h3>
+                <p data-lang="en">Connect local <code>rune tui</code> nodes as <code>[remote_agent]</code> workers over SSE (<code>!agent</code>), or orchestrate multi-agent runs with <code>/swarm &lt;goal&gt;</code>, role routing, and bounded peer delegation.</p>
+                <p data-lang="zh">透過 SSE 將本地 <code>rune tui</code> 註冊為 <code>[remote_agent]</code>（支援 <code>!agent</code> 路由），或以 <code>/swarm &lt;goal&gt;</code> 啟動多代理協作、角色派工與受控對等委派。</p>
+            </div>
+            <div class="feature-card fade-in">
                 <div class="feature-icon">🖥️</div>
                 <h3 data-lang="en">Rune TUI Workspace</h3>
                 <h3 data-lang="zh">Rune TUI 工作區介面</h3>
-                <p data-lang="en">Full-screen ratatui interface (<code>--features tui</code>) using Rune Notes notebooks or local directories as Markdown storage, with persistent history, Readline editing, and /model &amp; /thinking pickers.</p>
-                <p data-lang="zh">全螢幕終端介面（<code>--features tui</code>），以 Rune Notes 筆記本或本地目錄作為 Markdown 儲存空間，支援對話與 token 紀錄持久化、Readline 快捷鍵與 /model、/thinking 互動選單。</p>
+                <p data-lang="en">Full-screen ratatui interface (<code>--features tui</code>) with Rune Notes or local Markdown storage, <code>!</code> local shell (incognito <code>! &lt;cmd&gt;</code>), Copilot quota meter, Device Flow login, <code>/queue</code>, and <code>/model</code> &amp; <code>/thinking</code> pickers.</p>
+                <p data-lang="zh">全螢幕終端介面（<code>--features tui</code>），支援 Rune Notes 或本地目錄、<code>!</code> 本機 Shell（<code>! &lt;cmd&gt;</code> 無痕模式）、Copilot 額度指示條、Device Flow 登入、<code>/queue</code> 與 <code>/model</code>、<code>/thinking</code> 互動選單。</p>
             </div>
             <div class="feature-card fade-in">
                 <div class="feature-icon">📝</div>
                 <h3 data-lang="en">Rune Notes Hub</h3>
                 <h3 data-lang="zh">Rune Notes 筆記中樞</h3>
-                <p data-lang="en">AI-native Markdown Data Exchange Hub served from the same single binary. Exposes Web UI, MCP endpoint, and REST API.</p>
-                <p data-lang="zh">由同一二進位檔直接啟動的 AI 原生 Markdown 資料交換中心，提供 Web UI、MCP 端點與 REST API。</p>
+                <p data-lang="en">AI-native Markdown hub with first-run Web Setup Wizard, hot-reload Admin Settings, Swarm Board, persona files, cron jobs, and optional LINE Bot webhook (<code>--features line</code>).</p>
+                <p data-lang="zh">AI 原生 Markdown 交換中樞，內建首次啟動 Web 設定精靈、熱重載管理設定、Swarm Board、Persona 檔案、排程任務，並可選配 LINE Bot Webhook（<code>--features line</code>）。</p>
             </div>
             <div class="feature-card fade-in">
                 <div class="feature-icon">🧩</div>
                 <h3 data-lang="en">Rune Chat Extension</h3>
                 <h3 data-lang="zh">Rune Chat 瀏覽器擴充</h3>
-                <p data-lang="en">First-party browser extension for Chrome & Firefox side panel. Chat about active pages and update shared notes directly.</p>
-                <p data-lang="zh">Chrome 與 Firefox 側邊欄專屬擴充套件，能針對當前瀏覽網頁進行 AI 對話並直接記錄至筆記中樞。</p>
+                <p data-lang="en">First-party browser extension for Chrome &amp; Firefox side panel. Multi-session chat with stop control, active page context, and direct note updates.</p>
+                <p data-lang="zh">Chrome 與 Firefox 側邊欄專屬擴充套件，支援多 Session 對話、停止生成按鈕、當前網頁脈絡討論與直接寫入筆記中樞。</p>
             </div>
             <div class="feature-card fade-in">
                 <div class="feature-icon">⚡</div>
-                <h3 data-lang="en">Vim & Neovim Plugin</h3>
+                <h3 data-lang="en">Vim &amp; Neovim Plugin</h3>
                 <h3 data-lang="zh">Vim 與 Neovim 整合</h3>
-                <p data-lang="en">Native FIM ghost text completion and interactive commands (:RuneAsk, :RuneEdit, :RuneStatus, :RuneLog) built in via <code>--features vim</code>.</p>
-                <p data-lang="zh">以 <code>--features vim</code> 內建原生 FIM 幽靈文字補全與互動式指令（:RuneAsk、:RuneEdit 等）。</p>
+                <p data-lang="en">Native FIM ghost text completion and interactive commands (<code>:RuneAsk</code>, <code>:RuneEdit</code>, <code>:RuneModel</code>, <code>:RuneThink</code>, <code>:RuneStatus</code>, <code>:RuneLog</code>) built in via <code>--features vim</code>.</p>
+                <p data-lang="zh">以 <code>--features vim</code> 內建原生 FIM 幽靈文字補全與互動式指令（<code>:RuneAsk</code>、<code>:RuneEdit</code>、<code>:RuneModel</code>、<code>:RuneThink</code> 等）。</p>
             </div>
         </div>
     </section>
@@ -532,22 +546,57 @@
                 <div class="feature-icon">🏰</div>
                 <h3 data-lang="en">Single Binary</h3>
                 <h3 data-lang="zh">單一二進位檔</h3>
-                <p data-lang="en">Zero runtime dependencies on Linux. Ultra-compact single binary (~1.6MB / ~4.0MB UPX compressed). A single process serves the full web UI, built-in AI assistant, MCP server endpoint (<code>POST /mcp</code>), and REST API.</p>
-                <p data-lang="zh">在 Linux 下完全零依賴。極致輕量二進位檔（UPX 壓縮後僅 ~1.6MB / ~4.0MB）。單一程序即可提供完整 Web UI、內建 AI 助理、MCP 伺服器端點（<code>POST /mcp</code>）以及 REST API。</p>
+                <p data-lang="en">Zero runtime dependencies on Linux, UPX-compressed in release builds. One process serves the web UI, built-in AI assistant, Streamable HTTP MCP endpoint (<code>POST/GET/DELETE /mcp</code>), and REST API.</p>
+                <p data-lang="zh">在 Linux 下完全零依賴，發行版本皆以 UPX 壓縮。單一程序即可同時提供完整 Web UI、內建 AI 助理、Streamable HTTP MCP 端點（<code>POST/GET/DELETE /mcp</code>）以及 REST API。</p>
+            </div>
+            <div class="feature-card fade-in">
+                <div class="feature-icon">🧙</div>
+                <h3 data-lang="en">Setup Wizard &amp; Hot-Reload</h3>
+                <h3 data-lang="zh">設定精靈與熱重載</h3>
+                <p data-lang="en">When <code>rune.toml</code> is missing, a browser-based first-run wizard verifies providers (incl. Copilot device flow) and detects models. Admins can edit settings later with live hot-reload.</p>
+                <p data-lang="zh">缺乏 <code>rune.toml</code> 時自動啟動瀏覽器首次設定精靈（支援供應商驗證、Copilot Device Flow 與模型偵測），管理員之後也能直接於 Web UI 熱重載設定。</p>
+            </div>
+            <div class="feature-card fade-in">
+                <div class="feature-icon">🐝</div>
+                <h3 data-lang="en">Agent Swarm &amp; Board</h3>
+                <h3 data-lang="zh">Agent Swarm 與觀測面板</h3>
+                <p data-lang="en">Launch multi-agent runs via <code>/swarm &lt;goal&gt;</code>. Features an observer <strong>Board / Tasks</strong> modal, <code>roles</code> async dispatch, 16 KB <code>artifact_ref</code> files, bounded peer delegation, <code>expected_rev</code> optimistic locking, and Mermaid <code>.md</code> report export.</p>
+                <p data-lang="zh">以 <code>/swarm &lt;goal&gt;</code> 啟動多代理協作，內建唯讀 <strong>Board / Tasks</strong> 面板、角色非同步派工、16 KB <code>artifact_ref</code> 檔案、受控對等委派、<code>expected_rev</code> 樂觀鎖與含 Mermaid 時序圖的 <code>.md</code> 匯出。</p>
+            </div>
+            <div class="feature-card fade-in">
+                <div class="feature-icon">🖥️</div>
+                <h3 data-lang="en">Remote Agents (<code>!agent</code>)</h3>
+                <h3 data-lang="zh">遠端代理（<code>!agent</code>）</h3>
+                <p data-lang="en">Pair local <code>rune tui</code> workspaces over SSE to execute delegated tasks in isolation with <code>allow_ai</code> / <code>allow_others</code> access controls, per-agent <code>task_timeout_secs</code>, queue cancellation, and a live Agents status popover.</p>
+                <p data-lang="zh">透過 SSE 連接本地 <code>rune tui</code> 工作區以隔離執行委派任務，支援 <code>allow_ai</code> / <code>allow_others</code> 權限、個別 <code>task_timeout_secs</code>、佇列取消與即時狀態彈窗。</p>
             </div>
             <div class="feature-card fade-in">
                 <div class="feature-icon">🔌</div>
                 <h3 data-lang="en">Universal MCP Hub</h3>
                 <h3 data-lang="zh">通用 MCP 資料中樞</h3>
-                <p data-lang="en">External agents (Antigravity, OpenClaw, Hermes, Copilot, OpenCode) connect via Model Context Protocol to read, search, and edit notebooks in real-time.</p>
-                <p data-lang="zh">外部 Agent（Antigravity、OpenClaw、Hermes、Copilot、OpenCode）可透過 Model Context Protocol 即時讀取、搜尋與編輯筆記本。</p>
+                <p data-lang="en">External agents (Antigravity, OpenClaw, Hermes, Copilot, OpenCode) connect via MCP with atomic <code>append_note_file</code> / <code>patch_note_file</code>, Swarm tools (<code>swarm_list</code>, <code>swarm_read</code>, <code>swarm_post</code>, <code>swarm_dispatch</code>, <code>swarm_await</code>), and Guest visibility checks.</p>
+                <p data-lang="zh">外部 Agent（Antigravity、OpenClaw、Hermes、Copilot、OpenCode）可透過 MCP 使用原子寫入工具（<code>append_note_file</code> / <code>patch_note_file</code>）、Swarm 工具，並強制執行 Guest 可見度檢查。</p>
+            </div>
+            <div class="feature-card fade-in">
+                <div class="feature-icon">💬</div>
+                <h3 data-lang="en">LINE Bot, Personas &amp; Cron</h3>
+                <h3 data-lang="zh">LINE Bot、Persona 與排程</h3>
+                <p data-lang="en">Optional HMAC-verified LINE Bot webhooks (<code>--features line</code>, multi-bot <code>[[notes.line]]</code>), opt-in notebook persona files (<code>AGENTS.md</code>, <code>SOUL.md</code>, etc.), and scheduled cron jobs with execution logs.</p>
+                <p data-lang="zh">可選配 HMAC 驗證的 LINE Bot Webhook（<code>--features line</code>、多機器人 <code>[[notes.line]]</code>）、筆記本 Persona 檔案（<code>AGENTS.md</code>、<code>SOUL.md</code> 等）與含執行紀錄的排程任務。</p>
+            </div>
+            <div class="feature-card fade-in">
+                <div class="feature-icon">🗂️</div>
+                <h3 data-lang="en">Multi-Session Chat &amp; Search</h3>
+                <h3 data-lang="zh">多 Session 對話與搜尋</h3>
+                <p data-lang="en">Named chat sessions per note with archive/restore and stop control, cross-note file move with collision checks, full-text Markdown search with preview highlights, and print-friendly output.</p>
+                <p data-lang="zh">支援每本筆記多組命名對話、封存/還原與停止生成、跨筆記搬移檔案與衝突確認、全文 Markdown 搜尋高亮，以及友善列印樣式。</p>
             </div>
             <div class="feature-card fade-in">
                 <div class="feature-icon">🧩</div>
                 <h3 data-lang="en">Rune Chat Browser Extension</h3>
                 <h3 data-lang="zh">Rune Chat 瀏覽器擴充</h3>
-                <p data-lang="en">First-party extension for Chrome & Firefox side panel. Discuss the current browsing page and push notes directly into the hub over REST API.</p>
-                <p data-lang="zh">Chrome 與 Firefox 側邊欄官方擴充套件，能針對當前網頁即時討論並透過 REST API 將重點寫入筆記中樞。</p>
+                <p data-lang="en">First-party extension for Chrome &amp; Firefox side panel. Multi-session chat with stop control, active page context, and direct note updates over REST API.</p>
+                <p data-lang="zh">Chrome 與 Firefox 側邊欄官方擴充套件，支援多 Session 對話、停止生成按鈕、針對當前網頁即時討論並透過 REST API 寫入筆記中樞。</p>
             </div>
             <div class="feature-card fade-in">
                 <div class="feature-icon">📱</div>
@@ -565,18 +614,21 @@
             </div>
             <div class="feature-card fade-in">
                 <div class="feature-icon">🔒</div>
-                <h3 data-lang="en">Flexible Auth & Visibility</h3>
+                <h3 data-lang="en">Flexible Auth &amp; Visibility</h3>
                 <h3 data-lang="zh">多元身分驗證與權限控制</h3>
-                <p data-lang="en">GitHub OAuth 2.0, standard OIDC (Google/Okta/Authentik), and standalone local accounts. Granular public/private sharing for individual files.</p>
-                <p data-lang="zh">支援 GitHub OAuth 2.0、標準 OIDC（Google / Okta / Authentik）與本機獨立帳號。個別檔案可自訂公開或私有存取權限。</p>
+                <p data-lang="en">GitHub OAuth 2.0, standard OIDC (Google/Okta/Authentik), local accounts, plus OAuth 2.1 PKCE &amp; RFC 8628 Device Flow for CLI/extensions. Granular public/private sharing per file.</p>
+                <p data-lang="zh">支援 GitHub OAuth 2.0、標準 OIDC（Google / Okta / Authentik）、本機帳號，以及供 CLI / 擴充使用的 OAuth 2.1 PKCE 與 RFC 8628 Device Flow；個別檔案可自訂公開或私有權限。</p>
             </div>
         </div>
 
         <div class="install-steps" style="max-width: 800px; margin: 2rem auto;">
             <div class="code-block">
-                <div class="code-header" data-lang="en">Start Rune Notes Server</div>
-                <div class="code-header" data-lang="zh">啟動 Rune Notes 伺服器</div>
-                <pre><code># Run locally
+                <div class="code-header" data-lang="en">Build &amp; Start Rune Notes Server</div>
+                <div class="code-header" data-lang="zh">編譯與啟動 Rune Notes 伺服器</div>
+                <pre><code># Build with notes (add ,line for LINE Bot webhooks)
+cargo build --release --features notes,line
+
+# Run locally (first run opens the Web Setup Wizard)
 rune notes --bind 0.0.0.0 --port 9527
 
 # Or run with Docker
@@ -586,6 +638,8 @@ docker run -d --name rune-notes \
   -p 9527:9527 \
   ghcr.io/fourdollars/rune notes --bind 0.0.0.0 --port 9527</code></pre>
             </div>
+            <p class="section-desc" style="margin-bottom: 0;" data-lang="en">Full routes, SSE events, Swarm &amp; MCP docs: <a href="https://github.com/fourdollars/rune/blob/main/guides/rune-notes.md" style="color: var(--cyan);">guides/rune-notes.md</a></p>
+            <p class="section-desc" style="margin-bottom: 0;" data-lang="zh">完整路由、SSE 事件、Swarm 與 MCP 說明請見：<a href="https://github.com/fourdollars/rune/blob/main/guides/rune-notes.md" style="color: var(--cyan);">guides/rune-notes.md</a></p>
         </div>
     </section>
 
@@ -653,15 +707,15 @@ docker pull ghcr.io/fourdollars/rune:debian
 # Ubuntu (24.04) — familiar environment
 docker pull ghcr.io/fourdollars/rune:ubuntu
 
-# Latest tag (defaults to Debian)
+# Latest tag (defaults to Alpine)
 docker pull ghcr.io/fourdollars/rune:latest</code></pre>
             </div>
             <div class="code-block">
                 <div class="code-header" data-lang="en">First-time setup (rune init via Docker)</div>
                 <div class="code-header" data-lang="zh">初次設定（透過 Docker 執行 rune init）</div>
-                <pre><code># Initialize config — mounts ~/.config/rune for persistence
+                <pre><code># Initialize config — mounts ~/.rune for persistence
 docker run -it --rm \
-  -v ~/.config/rune:/home/rune/.config/rune \
+  -v ~/.rune:/home/rune/.rune \
   ghcr.io/fourdollars/rune init</code></pre>
             </div>
             <div class="code-block">
@@ -669,7 +723,7 @@ docker run -it --rm \
                 <div class="code-header" data-lang="zh">互動模式</div>
                 <pre><code># Start an interactive session
 docker run -it --rm \
-  -v ~/.config/rune:/home/rune/.config/rune \
+  -v ~/.rune:/home/rune/.rune \
   -v "$PWD":/workspace -w /workspace \
   ghcr.io/fourdollars/rune</code></pre>
             </div>
@@ -687,7 +741,7 @@ docker run -it --rm \
                 <div class="code-header" data-lang="zh">管道模式（腳本批次處理）</div>
                 <pre><code># One-shot query without local installation
 echo "Explain what Landlock is" | docker run -i --rm \
-  -v ~/.config/rune:/home/rune/.config/rune \
+  -v ~/.rune:/home/rune/.rune \
   ghcr.io/fourdollars/rune --json --yes</code></pre>
             </div>
             <div class="code-block">
@@ -695,7 +749,7 @@ echo "Explain what Landlock is" | docker run -i --rm \
                 <div class="code-header" data-lang="zh">設定 Shell 別名以方便日常調用</div>
                 <pre><code># Add to ~/.bashrc or ~/.zshrc
 alias rune='docker run -it --rm \
-  -v ~/.config/rune:/home/rune/.config/rune \
+  -v ~/.rune:/home/rune/.rune \
   -v "$PWD":/workspace -w /workspace \
   ghcr.io/fourdollars/rune'</code></pre>
             </div>
@@ -711,33 +765,37 @@ alias rune='docker run -it --rm \
                 <div class="code-header" data-lang="zh">原始碼編譯與安裝</div>
                 <pre><code>git clone https://github.com/fourdollars/rune.git
 cd rune
-./scripts/release.sh    # Builds and compresses binary with UPX
+./scripts/release.sh                                # Default: tui,vim (+ optional UPX)
+./scripts/release.sh --features notes,line,tui,vim  # Full feature binary
 cp target/release/rune ~/.local/bin/</code></pre>
             </div>
             <div class="code-block">
                 <div class="code-header" data-lang="en">First-time setup</div>
                 <div class="code-header" data-lang="zh">初次初始化設定</div>
-                <pre><code>rune init</code></pre>
+                <pre><code>rune init    # Generates ~/.rune/rune.toml</code></pre>
             </div>
             <div class="code-block">
                 <div class="code-header" data-lang="en">Pipe mode (scripting)</div>
                 <div class="code-header" data-lang="zh">管道模式</div>
                 <pre><code>echo "Get weather for Tokyo" | rune --json --yes</code></pre>
             </div>
+            <p class="section-desc" style="margin-bottom: 0;" data-lang="en">Full config reference: <a href="https://github.com/fourdollars/rune/blob/main/guides/configuration.md" style="color: var(--cyan);">guides/configuration.md</a></p>
+            <p class="section-desc" style="margin-bottom: 0;" data-lang="zh">完整設定檔參考：<a href="https://github.com/fourdollars/rune/blob/main/guides/configuration.md" style="color: var(--cyan);">guides/configuration.md</a></p>
         </div>
     </section>
 
     <section class="install" id="tui">
         <h2 class="section-title" data-lang="en">🖥️ Rune TUI — Workspace Terminal UI</h2>
         <h2 class="section-title" data-lang="zh">🖥️ Rune TUI — 工作區終端介面</h2>
-        <p class="section-desc" data-lang="en">Run the local sandboxed agent in a full-screen TUI while using Rune Notes notebooks or local folders as Markdown workspace storage.</p>
-        <p class="section-desc" data-lang="zh">在全螢幕終端機中執行本地沙盒 Agent，並直接將 Rune Notes 筆記本或本地目錄作為 Markdown 工作區儲存空間。</p>
+        <p class="section-desc" data-lang="en">Run the local sandboxed agent in a full-screen TUI with Rune Notes or local Markdown storage, <code>!</code> local shell, Copilot quota meter, and optional <code>[remote_agent]</code> / Swarm participation.</p>
+        <p class="section-desc" data-lang="zh">在全螢幕終端機中執行本地沙盒 Agent，結合 Rune Notes 或本地目錄、<code>!</code> 本機 Shell、Copilot 額度指示條，並可選配參與 <code>[remote_agent]</code> 與 Swarm 協作。</p>
         <div class="install-steps">
             <div class="code-block">
                 <div class="code-header" data-lang="en">Build, Login &amp; Launch</div>
                 <div class="code-header" data-lang="zh">編譯、登入與啟動</div>
                 <pre><code>cargo build --release --features notes,tui
-rune tui login --notes-url https://notes.example.com
+rune tui login --notes-url https://notes.example.com              # PKCE or Device Flow
+rune tui login --notes-url https://notes.example.com --no-browser # Force device flow
 rune tui</code></pre>
             </div>
             <div class="code-block">
@@ -746,11 +804,15 @@ rune tui</code></pre>
                 <pre><code>Ctrl+W / /ws     Open Workspace Manager (new / edit / delete / switch)
 Ctrl+F / /files  Browse workspace Markdown files (@note or $EDITOR)
 Ctrl+R           Reconnect / re-check Rune Notes server
+!&lt;cmd&gt; / ! &lt;cmd&gt; Unsandboxed local shell (leading space = incognito)
+/queue           Inspect or cancel queued remote agent tasks
 /model           Searchable, scrollable LLM model picker
 /thinking        Reasoning effort picker
 Ctrl+C           Cancel active turn (press twice when idle to quit)
 ?                Color-coded scrollable help modal</code></pre>
             </div>
+            <p class="section-desc" style="margin-bottom: 0;" data-lang="en">CLI, TUI, Remote Agent, Vim &amp; CI guide: <a href="https://github.com/fourdollars/rune/blob/main/guides/modes.md" style="color: var(--cyan);">guides/modes.md</a></p>
+            <p class="section-desc" style="margin-bottom: 0;" data-lang="zh">CLI、TUI、Remote Agent、Vim 與 CI 說明：<a href="https://github.com/fourdollars/rune/blob/main/guides/modes.md" style="color: var(--cyan);">guides/modes.md</a></p>
         </div>
     </section>
 
@@ -772,8 +834,10 @@ rune vim install</code></pre>
                 <pre><code>:RuneAsk &lt;prompt&gt;   " Ask AI questions (opens side markdown view)
 :RuneExplain         " Detailed code explanation
 :RuneEdit &lt;prompt&gt;  " Refactor or edit current buffer
-:RuneFix            " Auto fix bugs & issues
-:RuneStatus         " Inspect provider, model & rate budget
+:RuneFix            " Auto fix bugs &amp; issues
+:RuneModel [name]   " Show or switch active model
+:RuneThink [level]  " Show or switch thinking level
+:RuneStatus         " Inspect provider, model &amp; rate budget
 :RuneLog            " Open side debug window (__Rune_Log__)
 :RuneToggle(!)      " Toggle inline completion on/off
 :RuneEnable(!)      " Enable inline completion
@@ -792,6 +856,8 @@ rune vim install</code></pre>
         <div class="rune-border dim">ᛟ ᚺ ᛊ ᛏ ᛒ ᛖ ᚹ ᛗ ᛚ ᛝ ᛟ</div>
         <p>
             <a href="https://github.com/fourdollars/rune">GitHub</a> ·
+            <a href="https://github.com/fourdollars/rune/tree/main/guides" data-lang="en">Guides</a>
+            <a href="https://github.com/fourdollars/rune/tree/main/guides" data-lang="zh">使用指南</a> ·
             <a href="privacy/" data-lang="en">Privacy Policy</a>
             <a href="privacy/" data-lang="zh">隱私權政策</a> ·
             <span data-lang="en">MIT License · Built with 🦀 Rust</span>
